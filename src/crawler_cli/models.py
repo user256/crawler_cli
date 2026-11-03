@@ -359,6 +359,10 @@ class CrawlJobResult:
     """Adaptive-rate calibration, throttling history and origin pressure
     metrics (ticket 261). ``None`` unless ``--adaptive-rate`` was enabled, and
     then omitted from artifacts so the default artifact shape is unchanged."""
+    sidecar_path: str | None = None
+    """Filesystem path to the companion run-metadata JSON sidecar (ticket 400)."""
+    run_metadata: dict[str, Any] | None = None
+    """Companion run-metadata document loaded from the sidecar (ticket 400)."""
 
     @property
     def crawled_count(self) -> int:
