@@ -34,6 +34,8 @@ S=~/resources/skills/url-discovery-controls/scripts/discovery_controls.py
 R=~/GitRepos/crawler_cli/runs/example-discovery-20261130
 ORIGIN=https://example.com
 
+mkdir -p "$R"
+
 # 1. Full crawl to an NDJSON artifact (see the crawler-cli skill). -q goes
 #    before the subcommand. --max-pages 0 means unbounded: only on sites you
 #    are authorised to crawl. Add --js for JavaScript-built links.
@@ -60,8 +62,10 @@ optional: without them the sitemap and Google sections are empty.
 
 The probe requests each URL that Google knows about but the crawl never
 reached, without following redirects, and caches the result in
-`$R/probe-status.json`. It runs against the live site, so keep it to sites you
-are authorised to audit.
+`$R/probe-status.json`. It only requests same-site URLs that robots.txt allows
+for Googlebot, and stops after repeated 429/503 responses (honouring
+`Retry-After`). It runs against the live site, so keep it to sites you are
+authorised to audit.
 
 ## Outputs (`$R/discovery-controls/`)
 
@@ -71,10 +75,13 @@ are authorised to audit.
 | `summary.json` | All headline numbers |
 | `link-patterns.csv` | Internal links to non-indexable URLs grouped by source section, template module (XPath without indices) and target pattern, with a candidate action |
 | `link-to-nonindexable.csv`, `link-nofollow-…`, `canonical-…`, `hreflang-…`, `redirect-…`, `sitemap-…` | Every offending edge, per mechanism |
+| `indexable-only-via-nonindexable.csv` | Indexable pages whose only followed inlinks come from non-indexable pages. Check it before removing or masking links on non-indexable pages (pagination especially): these pages would be stranded |
 | `urls-outside-href.csv` | Non-indexable or unlinked same-site URLs found in `data-*`, inline handlers, form `action`/`value`, or inline scripts |
 | `google-join.csv` | Each Index Monitor URL with coverage state, crawl state, which mechanisms expose it today, Google's referring URLs and sitemaps, and the live probe status |
 
-A URL is **non-indexable** when it is blocked by robots.txt, redirects, returns
+A URL is **non-indexable** when it is blocked by robots.txt (the Googlebot
+group if there is one, else `*`, plus the crawl's own robots decision),
+redirects, returns
 4xx/5xx, carries noindex (meta or `X-Robots-Tag`), or has a canonical pointing
 elsewhere. Non-HTML files are left out. Self-links (skip links), self-canonicals
 and self-hreflang are not discovery edges and are excluded; noindex pages with
@@ -147,12 +154,16 @@ sure every item is linked from an indexable page or listed in the sitemap.
   should not be exposed (go back to the link work), or it is an indexable
   page that Google has not crawled or chose not to index. That second group is
   a quality or crawl-priority question, not a discovery fault.
-- Not indexed and **`none-observed`**: Google knows the URL from history,
-  external links or an old sitemap. Use the probe status: `301->indexable` is
-  correct and will clear over time; `410` is correct; `200-orphan` is a live
-  page nothing links to (link it or retire it); `200-noindex` is fine;
-  `301->non-indexable` and `404` want a decision (301 to an indexable
-  equivalent, or 410).
+- Not indexed and **`not-observed`**: no edge to the URL was seen in the
+  crawl or sitemap snapshot. If those inputs are complete (check the Inputs
+  line at the top of the report), Google knows it from history, external
+  links or an old sitemap. Use the probe status: `301->indexable` is correct
+  and will clear over time; `410` is correct; `200-not-linked` is a live page
+  nothing links to (link it or retire it); `200-noindex` is fine;
+  `200-unverified` (body truncated before `</head>`) and `not-probed` need a
+  manual look; `301->non-indexable` and `404` want a decision (301 to an
+  indexable equivalent, or 410). Absence of evidence is not proof: do not
+  retire a URL on `not-observed` alone after an incomplete crawl.
 - Index Monitor's tracked set is not the full GSC Page Indexing report, and
   referring URLs are a bounded sample of Google's hints, not a link graph.
 - "Not indexed" in GSC is not the same as non-indexable: it includes pages the
