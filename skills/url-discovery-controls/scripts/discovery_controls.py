@@ -231,7 +231,7 @@ def leaked_urls(raw_html: str, base: str, site_hosts: set[str]):
 
 
 URLISH_ATTR = re.compile(r"url|href|link|path|src|target|action", re.I)
-RELATIVE_PATH = re.compile(r"^(?![a-z][a-z0-9+.-]*:)[\w.~-]+(/[\w.~%-]*)+/?(\?[^\s]*)?$", re.I)
+RELATIVE_PATH = re.compile(r"^(?![a-z][a-z0-9+.-]*:)[\w.~-]+(/[\w.~%-]*)*/?(\?[^\s]*)?$", re.I)
 
 
 def _leaked_urls(raw_html: str, base: str, site_hosts: set[str]):
@@ -245,7 +245,8 @@ def _leaked_urls(raw_html: str, base: str, site_hosts: set[str]):
         for cand in cands:
             absolute = cand.startswith(("/", "http://", "https://"))
             # bare relative paths only from attributes whose name says they hold a URL
-            relative = (attr.startswith("data-") and URLISH_ATTR.search(attr[5:]) and RELATIVE_PATH.match(cand))
+            relative = RELATIVE_PATH.match(cand) and (
+                (attr.startswith("data-") and URLISH_ATTR.search(attr[5:])) or attr in ("action", "formaction"))
             if not (absolute or relative):
                 continue
             u = norm(cand, base)
@@ -292,6 +293,21 @@ def meta_noindex(body: str) -> bool:
     return False
 
 
+def retry_after_seconds(value: str | None) -> float:
+    """Retry-After as delta-seconds or HTTP-date; 10 s when absent or unreadable."""
+    if not value:
+        return 10.0
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        from email.utils import parsedate_to_datetime
+        import datetime
+        return max(0.0, (parsedate_to_datetime(value) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return 10.0
+
+
 def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed) -> dict:
     """Status of each URL without following redirects; cached in probe-status.json.
 
@@ -315,7 +331,11 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
                 ni = meta_noindex(text) or bool(re.search(r"\b(noindex|none)\b", xrt))
                 # a truncated body without </head> cannot prove the absence of a meta noindex
                 uncertain = not ni and len(body) >= PROBE_BYTES and "</head>" not in text.lower()
-                cache[u] = {"status": r.status, "noindex": ni, "uncertain": uncertain}
+                ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype and ctype != "text/html":
+                    cache[u] = {"status": r.status, "non_html": ctype, "noindex": bool(re.search(r"\b(noindex|none)\b", xrt))}
+                else:
+                    cache[u] = {"status": r.status, "noindex": ni, "uncertain": uncertain}
         except urllib.error.HTTPError as e:
             loc = e.headers.get("Location")
             cache[u] = {"status": e.code, "location": urllib.parse.urljoin(u, loc) if loc else None}
@@ -325,8 +345,11 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
                 if throttled >= 3:
                     print("probe: stopped after repeated throttling (429/503)", file=sys.stderr)
                     break
-                ra = e.headers.get("Retry-After") or "10"
-                time.sleep(min(60, int(ra)) if ra.isdigit() else 10)
+                wait = retry_after_seconds(e.headers.get("Retry-After"))
+                if wait > 60:
+                    print(f"probe: server asked to wait {wait:.0f}s; stopping", file=sys.stderr)
+                    break
+                time.sleep(wait)
                 continue
         except Exception as e:  # network error: record, do not guess
             cache[u] = {"status": 0, "error": type(e).__name__}
@@ -340,6 +363,8 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
 def status_label(pr: dict, classify) -> str:
     st = pr["status"]
     if st == 200:
+        if pr.get("non_html"):
+            return "200-non-html"
         if pr.get("noindex"):
             return "200-noindex"
         return "200-unverified" if pr.get("uncertain") else "200-not-linked"
@@ -376,6 +401,36 @@ def cmd_analyse(a):
     external_targets = collections.Counter()
     n_html = 0
     processed_docs = set()
+    deferred_aliases = []  # documents reached through a redirect; used only if never fetched directly
+
+    def process_doc(d, fin, st, ex):
+        nonlocal n_html
+        processed_docs.add(fin)
+        n_html += 1
+        for lk in d.get("discovered_links") or []:
+            t = norm(lk.get("href"), fin)
+            if not t or host_of(t) not in site_hosts or t == fin:
+                continue
+            edges.append((fin, t, "link" if lk.get("follow", True) else "link-nofollow",
+                          {"module": module_of(lk.get("xpath")), "anchor": (lk.get("anchor_text") or "")[:80]}))
+        if st["canonical"] and st["canonical"] != fin and host_of(st["canonical"]) not in site_hosts:
+            external_targets["canonical"] += 1
+        elif st["canonical"] and st["canonical"] != fin:
+            edges.append((fin, st["canonical"], "canonical", {}))
+        elif st["canonical"] and st["noindex"]:
+            self_canon_noindex.add(fin)
+        for hl in ex.get("hreflang_links") or []:
+            t = norm(hl.get("href"), fin)
+            if t and t != fin and host_of(t) not in site_hosts:
+                external_targets["hreflang"] += 1
+            elif t and t != fin:
+                edges.append((fin, t, "hreflang", {"lang": hl.get("hreflang"), "src": hl.get("source")}))
+        raw = d.get("raw_html") or ""
+        if raw and not a.no_leak_scan:
+            for u, where in leaked_urls(raw, fin, site_hosts):
+                if u != fin:
+                    leaks[u].add((where, fin))
+
     with open(a.crawl) as f:
         for line in f:
             d = json.loads(line)
@@ -388,7 +443,7 @@ def cmd_analyse(a):
             ctype = (d.get("content_type") or "").split(";")[0].strip().lower()
             chain = d.get("redirect_chain") or []
             crawl_robots = d.get("allowed_by_robots")
-            if crawl_robots is False and robots_ok(req) or crawl_robots is True and not robots_ok(req):
+            if have_robots and (crawl_robots is False and robots_ok(req) or crawl_robots is True and not robots_ok(req)):
                 robots_disagree += 1
             st = {"status": d.get("status"), "final": fin, "ctype": ctype, "chain_len": len(chain),
                   "noindex": is_noindex(ex.get("meta_robots")) or is_noindex(ex.get("x_robots_tag")),
@@ -399,7 +454,7 @@ def cmd_analyse(a):
                 redirect_to[req] = fin
                 pages[req] = {"status": (chain[0].get("status") if chain and isinstance(chain[0], dict) else 301),
                               "final": fin, "ctype": "", "noindex": False, "canonical": None,
-                              "crawl_blocked": False, "skip": None, "chain_len": len(chain)}
+                              "crawl_blocked": crawl_robots is False, "skip": None, "chain_len": len(chain)}
                 edges.append((req, fin, "redirect", {"hops": len(chain)}))
                 # the final document's own state; robots for it is judged on its own URL
                 if fin not in pages or fin in redirect_to:
@@ -408,31 +463,14 @@ def cmd_analyse(a):
                 pages[req] = st
             if ctype != "text/html" or not ex or fin in processed_docs:
                 continue
-            processed_docs.add(fin)
-            n_html += 1
-            for lk in d.get("discovered_links") or []:
-                t = norm(lk.get("href"), fin)
-                if not t or host_of(t) not in site_hosts or t == fin:
-                    continue
-                edges.append((fin, t, "link" if lk.get("follow", True) else "link-nofollow",
-                              {"module": module_of(lk.get("xpath")), "anchor": (lk.get("anchor_text") or "")[:80]}))
-            if st["canonical"] and st["canonical"] != fin and host_of(st["canonical"]) not in site_hosts:
-                external_targets["canonical"] += 1
-            elif st["canonical"] and st["canonical"] != fin:
-                edges.append((fin, st["canonical"], "canonical", {}))
-            elif st["canonical"] and st["noindex"]:
-                self_canon_noindex.add(fin)
-            for hl in ex.get("hreflang_links") or []:
-                t = norm(hl.get("href"), fin)
-                if t and t != fin and host_of(t) not in site_hosts:
-                    external_targets["hreflang"] += 1
-                elif t and t != fin:
-                    edges.append((fin, t, "hreflang", {"lang": hl.get("hreflang"), "src": hl.get("source")}))
-            raw = d.get("raw_html") or ""
-            if raw and not a.no_leak_scan:
-                for u, where in leaked_urls(raw, fin, site_hosts):
-                    if u != fin:
-                        leaks[u].add((where, fin))
+            if fin != req:
+                deferred_aliases.append((d, fin, st, ex))
+            else:
+                process_doc(d, fin, st, ex)
+    for d, fin, st, ex in deferred_aliases:
+        if fin not in processed_docs:
+            process_doc(d, fin, st, ex)
+    del deferred_aliases
 
     # sitemap entries
     sm_path = os.path.join(run, "sitemap-urls.tsv")
@@ -572,7 +610,8 @@ def cmd_analyse(a):
     probe_targets = [g["url"] for g in g_rows if g["crawl_state"] == "not-crawled"
                      and g["coverage_state"] not in ("URL is unknown to Google", "(not yet inspected)")]
     live = probe_status(run, probe_targets, a.probe_limit, a.probe_rate,
-                        lambda u: host_of(u) in site_hosts and robots_ok(u)) if a.probe_limit else {}
+                        lambda u: host_of(u) == host_of(origin) and robots_ok(u)) \
+        if a.probe_limit and have_robots else {}
     probe_set = set(probe_targets)
     for g in g_rows:
         pr = live.get(g["url"])
@@ -690,7 +729,8 @@ def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, googl
 
     p(f"Indexable pages whose only followed inlinks come from non-indexable pages: "
       f"**{s['indexable_only_linked_from_nonindexable']}** ({s['indexable_only_linked_from_nonindexable_not_in_sitemap']} "
-      "of them not in the sitemap either). Removing or masking links on non-indexable pages strands these; "
+      "of them not in the sitemap either). These lose every observed followed inlink if links on non-indexable pages are removed or masked "
+      "(the sitemap column shows which keep a sitemap path; a partial crawl can under-count inlinks); "
       "see `indexable-only-via-nonindexable.csv`.\n")
     p("## Internal link patterns feeding non-indexable URLs\n")
     p("Each row is one template module (source section + de-indexed XPath) linking to one target pattern. "
@@ -742,7 +782,8 @@ def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, googl
         p("`not-observed` means no edge to the URL was seen in the inputs supplied (this crawl, the sitemap snapshot). "
           "If those inputs are complete, Google knows it from history, external links or an old sitemap, and it wants "
           "a status decision (301 to an indexable equivalent, or 410), not link work. It is absence of evidence, not "
-          "proof: check the inputs line at the top before retiring anything. `State today` for those rows comes from a direct status probe without following redirects.\n")
+          "proof: check the inputs line at the top before retiring anything. `State today` shows a direct status probe (no redirects followed) "
+          "where one ran; `not-probed`, `200-unverified` and `error:` rows have no verified status and get no disposition until checked.\n")
         if gg.get("tracked_unknown_to_google_and_not_exposed"):
             p(f"{gg['tracked_unknown_to_google_and_not_exposed']} tracked URLs are unknown to Google and not observed in "
               "this crawl or sitemap: Google never discovered them, so there is nothing to clean up on Google's side; consider "

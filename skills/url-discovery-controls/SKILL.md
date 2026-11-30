@@ -62,9 +62,11 @@ optional: without them the sitemap and Google sections are empty.
 
 The probe requests each URL that Google knows about but the crawl never
 reached, without following redirects, and caches the result in
-`$R/probe-status.json`. It only requests same-site URLs that robots.txt allows
-for Googlebot, and stops after repeated 429/503 responses (honouring
-`Retry-After`). It runs against the live site, so keep it to sites you are
+`$R/probe-status.json`. It only runs when the robots.txt snapshot exists, only
+requests URLs on the origin host that robots.txt allows for Googlebot, and
+stops after repeated 429/503 responses or a `Retry-After` longer than 60 s.
+Robots rules for extra `--site-hosts` hosts are not fetched: those hosts are
+judged against the origin's robots.txt and never probed. It runs against the live site, so keep it to sites you are
 authorised to audit.
 
 ## Outputs (`$R/discovery-controls/`)
