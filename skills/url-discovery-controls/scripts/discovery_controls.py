@@ -118,10 +118,16 @@ def is_noindex(values) -> bool:
 def cmd_snapshot(a):
     os.makedirs(a.run_dir, exist_ok=True)
     origin = a.origin.rstrip("/")
-    status, body, _ = http_get(origin + "/robots.txt")
+    try:
+        status, body, _ = http_get(origin + "/robots.txt")
+    except Exception as e:  # unreachable: RFC 9309 treats this as disallow-all
+        status, body = 0, b""
+        print(f"robots.txt unreachable: {type(e).__name__}", file=sys.stderr)
     robots_txt = body.decode("utf-8", "replace") if status == 200 else ""
     with open(os.path.join(a.run_dir, "robots.txt"), "w") as f:
         f.write(robots_txt)
+    with open(os.path.join(a.run_dir, "robots-meta.json"), "w") as f:
+        json.dump({"url": origin + "/robots.txt", "status": status}, f)
     sitemaps = [l.split(":", 1)[1].strip() for l in robots_txt.splitlines() if l.lower().startswith("sitemap:")]
     if not sitemaps:
         sitemaps = [origin + "/sitemap.xml"]
@@ -332,7 +338,9 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
                 # a truncated body without </head> cannot prove the absence of a meta noindex
                 uncertain = not ni and len(body) >= PROBE_BYTES and "</head>" not in text.lower()
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if ctype and ctype != "text/html":
+                if not ctype:
+                    cache[u] = {"status": r.status, "noindex": ni, "uncertain": not ni}
+                elif ctype != "text/html":
                     cache[u] = {"status": r.status, "non_html": ctype, "noindex": bool(re.search(r"\b(noindex|none)\b", xrt))}
                 else:
                     cache[u] = {"status": r.status, "noindex": ni, "uncertain": uncertain}
@@ -384,9 +392,16 @@ def cmd_analyse(a):
     rp = load_robots(run, origin)
 
     have_robots = os.path.exists(os.path.join(run, "robots.txt"))
+    meta_path = os.path.join(run, "robots-meta.json")
+    robots_status = json.load(open(meta_path)).get("status") if os.path.exists(meta_path) else 200
+    # RFC 9309: 4xx means allow-all (valid evidence); 5xx or unreachable means disallow-all
+    robots_unreadable = have_robots and not (robots_status == 200 or 400 <= (robots_status or 0) < 500)
 
     def robots_ok(u: str) -> bool:
-        # RobotFileParser applies the Googlebot group when there is one, else the * group
+        # RobotFileParser applies the Googlebot group when there is one, else the * group.
+        # Without a snapshot only the crawl's own robots decision is used (see classify).
+        if robots_unreadable:
+            return False
         return rp.can_fetch("Googlebot", u) if have_robots else True
 
     robots_disagree = 0
@@ -610,8 +625,8 @@ def cmd_analyse(a):
     probe_targets = [g["url"] for g in g_rows if g["crawl_state"] == "not-crawled"
                      and g["coverage_state"] not in ("URL is unknown to Google", "(not yet inspected)")]
     live = probe_status(run, probe_targets, a.probe_limit, a.probe_rate,
-                        lambda u: host_of(u) == host_of(origin) and robots_ok(u)) \
-        if a.probe_limit and have_robots else {}
+                        lambda u: u.startswith(origin + "/") and robots_ok(u)) \
+        if a.probe_limit and have_robots and not robots_unreadable else {}
     probe_set = set(probe_targets)
     for g in g_rows:
         pr = live.get(g["url"])
@@ -677,7 +692,7 @@ def cmd_analyse(a):
         "noindex_pages_with_self_canonical": len(self_canon_noindex),
         "external_targets_excluded": dict(external_targets),
         "robots_crawl_vs_snapshot_disagreements": robots_disagree,
-        "inputs": {"robots_snapshot": have_robots, "sitemap_snapshot": os.path.exists(sm_path),
+        "inputs": {"robots_snapshot": have_robots, "robots_status": robots_status, "sitemap_snapshot": os.path.exists(sm_path),
                    "index_monitor": bool(im), "leak_scan": not a.no_leak_scan,
                    "probe_targets": len(probe_targets), "probed": len(live)},
         "google": {"tracked_urls": len(im), "coverage": dict(cov.most_common()),
@@ -780,8 +795,9 @@ def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, googl
             p(f"| {c} | {e} | {st} | {n} |")
         p("")
         p("`not-observed` means no edge to the URL was seen in the inputs supplied (this crawl, the sitemap snapshot). "
-          "If those inputs are complete, Google knows it from history, external links or an old sitemap, and it wants "
-          "a status decision (301 to an indexable equivalent, or 410), not link work. It is absence of evidence, not "
+          "If those inputs are complete, Google knows it from history, external links or an old sitemap, and once "
+          "the probe has verified its current status it may want a status decision (301 to an indexable "
+          "equivalent, or 410) rather than link work. It is absence of evidence, not "
           "proof: check the inputs line at the top before retiring anything. `State today` shows a direct status probe (no redirects followed) "
           "where one ran; `not-probed`, `200-unverified` and `error:` rows have no verified status and get no disposition until checked.\n")
         if gg.get("tracked_unknown_to_google_and_not_exposed"):

@@ -39,8 +39,18 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
       action/value, inline scripts), excluding assets, templates and
       speculation rules.
 - [x] The Index Monitor token is never printed or written to the run folder.
-- [ ] Independent review by a model family other than the builder's (Claude).
+- [x] Independent review by a model family other than the builder's: Codex (GPT), three rounds.
+      Round 1 on `1f85bba`: 12 findings (10 major). Round 2 on `1f2b8c4`: 5 resolved, 7 partial, 5 new.
+      Round 3 on `582a280`: no blocker or major regressions; 5 minor items left, fixed in the
+      following commit (robots.txt 5xx/unreachable treated as disallow-all and no probing, probe limited
+      to the origin's scheme and host, 200 without a content type marked unverified, report and SKILL
+      wording). That last commit was checked by the builder (uisge rerun, synthetic edge-case run), not
+      re-reviewed.
 - [ ] Merged, and linked with `link-skill` from the master checkout.
+
+## Run on uisgebeatha.co.uk
+
+`runs/uisge-discovery-20261130/` (gitignored): `findings.md` and `discovery-controls/`.
 
 ## Builder
 

@@ -62,8 +62,8 @@ optional: without them the sitemap and Google sections are empty.
 
 The probe requests each URL that Google knows about but the crawl never
 reached, without following redirects, and caches the result in
-`$R/probe-status.json`. It only runs when the robots.txt snapshot exists, only
-requests URLs on the origin host that robots.txt allows for Googlebot, and
+`$R/probe-status.json`. It only runs when the robots.txt snapshot exists and was readable (200 or 4xx; a 5xx or unreachable robots.txt is treated as disallow-all, per RFC 9309), only
+requests URLs on the origin (same scheme and host) that robots.txt allows for Googlebot, and
 stops after repeated 429/503 responses or a `Retry-After` longer than 60 s.
 Robots rules for extra `--site-hosts` hosts are not fetched: those hosts are
 judged against the origin's robots.txt and never probed. It runs against the live site, so keep it to sites you are
@@ -77,7 +77,7 @@ authorised to audit.
 | `summary.json` | All headline numbers |
 | `link-patterns.csv` | Internal links to non-indexable URLs grouped by source section, template module (XPath without indices) and target pattern, with a candidate action |
 | `link-to-nonindexable.csv`, `link-nofollow-…`, `canonical-…`, `hreflang-…`, `redirect-…`, `sitemap-…` | Every offending edge, per mechanism |
-| `indexable-only-via-nonindexable.csv` | Indexable pages whose only followed inlinks come from non-indexable pages. Check it before removing or masking links on non-indexable pages (pagination especially): these pages would be stranded |
+| `indexable-only-via-nonindexable.csv` | Indexable pages whose only followed inlinks come from non-indexable pages. Check it before removing or masking links on non-indexable pages (pagination especially): these pages would lose every followed internal link seen in the crawl (the sitemap column shows which keep a sitemap path) |
 | `urls-outside-href.csv` | Non-indexable or unlinked same-site URLs found in `data-*`, inline handlers, form `action`/`value`, or inline scripts |
 | `google-join.csv` | Each Index Monitor URL with coverage state, crawl state, which mechanisms expose it today, Google's referring URLs and sitemaps, and the live probe status |
 
