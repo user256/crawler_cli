@@ -1,0 +1,47 @@
+# Ticket 429: URL discovery controls skill
+
+## Problem
+
+The user asked for a skill that applies Eoghan Henn's "URL discovery controls"
+method (rebelytics, November 2026) using crawler_cli crawl data and Index
+Monitor URL Inspection data, and for it to be run on uisgebeatha.co.uk.
+
+The method: control which URLs a site feeds to crawlers (internal links,
+canonical tags, hreflang, redirects, XML sitemaps, IndexNow) before relying on
+robots.txt, noindex and canonicals. Links to non-indexable URLs are removed,
+replaced with indexable targets, or masked so the URL leaves the raw and
+rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
+
+## Delivered
+
+- `skills/url-discovery-controls/SKILL.md`: method, run steps, how to read the
+  outputs, remove/replace/mask workflow, masking rules, migrations.
+- `skills/url-discovery-controls/scripts/discovery_controls.py` (stdlib only):
+  - `snapshot`: robots.txt and recursive sitemap snapshot into the run folder;
+  - `im-pull`: Index Monitor `/urls` export keeping `inspection_diagnostics`
+    (referring URLs, sitemaps, Google canonical);
+  - `analyse`: joins a `crawl-artifact/8` NDJSON crawl, the snapshot and the
+    Index Monitor export; writes `report.md`, `summary.json`,
+    `link-patterns.csv`, per-mechanism CSVs, `urls-outside-href.csv`,
+    `google-join.csv`; status-probes (no redirect following, cached) the URLs
+    Google knows that the crawl never reached.
+
+## Acceptance criteria
+
+- [x] Runs end to end on uisgebeatha.co.uk from a fresh `--max-pages 0` crawl,
+      the live sitemap and Index Monitor property 482.
+- [x] Self-links, self-canonicals and self-hreflang are not counted as
+      discovery edges; noindex + self-canonical is reported separately.
+- [x] Internal-link findings are grouped by source section, template module
+      and target pattern, each with a candidate action; pagination gets its
+      own advice.
+- [x] URLs left in HTML outside `href` are listed (data-*, handlers, form
+      action/value, inline scripts), excluding assets, templates and
+      speculation rules.
+- [x] The Index Monitor token is never printed or written to the run folder.
+- [ ] Independent review by a model family other than the builder's (Claude).
+- [ ] Merged, and linked with `link-skill` from the master checkout.
+
+## Builder
+
+Claude Opus 5.5, 2026-11-30.
