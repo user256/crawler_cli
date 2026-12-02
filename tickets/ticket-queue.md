@@ -870,3 +870,7 @@ reuses either range; the next unreserved number after both lineages is **410**.
 - `407` `proposed` [Register publisher review nits](./ticket-407-register-review-nits.md) — **P3.**
 - `408` `proposed` [Port the question runner and stream collectors onto master's audit contract](./ticket-408-port-question-runner-onto-master-contract.md) — **P1:** the `feature/technical-audit-183` lineage cannot merge textually; per-check port with the Rainbet evidence matrix.
 - `409` `merged; follow-ups open` [Replace the old technical audit with the three-stream audit](./ticket-409-new-audit-replaces-old.md) — **P0:** PR #118 merged; deletion and saved Rainbet replay complete. Missing probe producers remain follow-up work.
+
+### Skills (2026-11-30)
+
+- `429` `in progress` [URL discovery controls skill](./ticket-429-url-discovery-controls-skill.md) — **P2**.
