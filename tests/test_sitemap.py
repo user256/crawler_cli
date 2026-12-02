@@ -71,3 +71,11 @@ def test_sitemap_rejects_internal_dtd_before_processing(compressed):
     url = "https://example.com/sitemap.xml.gz" if compressed else "https://example.com/sitemap.xml"
     with pytest.raises(DTDForbidden):
         SitemapParser().parse(url, body)
+
+
+@pytest.mark.parametrize(
+    "doctype", [b"<!DOCTYPE urlset>", b'<!DOCTYPE urlset SYSTEM "https://example.com/sitemap.dtd">']
+)
+def test_sitemap_rejects_simple_and_external_doctypes(doctype):
+    with pytest.raises(DTDForbidden):
+        SitemapParser().parse("https://example.com/sitemap.xml", doctype + b"<urlset/>")
