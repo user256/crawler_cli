@@ -65,7 +65,7 @@ class SitemapParser:
         return SitemapDocument(url=url, kind="text", urls=urls)
 
     def _parse_xml(self, url: str, xml_text: str) -> SitemapDocument:
-        root = ET.fromstring(xml_text.encode("utf-8"))
+        root = ET.fromstring(xml_text.encode("utf-8"), forbid_dtd=True)
         root_name = _strip_namespace(root.tag).lower()
         if root_name == "sitemapindex":
             children = []

@@ -1,5 +1,8 @@
 import gzip
 
+import pytest
+from defusedxml.common import DTDForbidden
+
 from crawler_cli.sitemap import SitemapParser, discover_sitemap_paths, validate_sitemap_path
 
 
@@ -51,3 +54,20 @@ def test_parse_sitemap_txt():
         "https://example.com/",
         "https://example.com/about",
     ]
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_sitemap_rejects_internal_dtd_before_processing(compressed):
+    xml = b"<!DOCTYPE urlset [<!ATTLIST url a CDATA #IMPLIED><!ATTLIST url a CDATA #IMPLIED>]><urlset><url/></urlset>"
+    body = gzip.compress(xml) if compressed else xml
+    url = "https://example.com/sitemap.xml.gz" if compressed else "https://example.com/sitemap.xml"
+    with pytest.raises(DTDForbidden):
+        SitemapParser().parse(url, body)
+
+
+@pytest.mark.parametrize(
+    "doctype", [b"<!DOCTYPE urlset>", b'<!DOCTYPE urlset SYSTEM "https://example.com/sitemap.dtd">']
+)
+def test_sitemap_rejects_simple_and_external_doctypes(doctype):
+    with pytest.raises(DTDForbidden):
+        SitemapParser().parse("https://example.com/sitemap.xml", doctype + b"<urlset/>")
