@@ -66,7 +66,7 @@ def test_compressed_sitemap_is_bounded_after_inflation():
 
 @pytest.mark.parametrize("compressed", [False, True])
 def test_sitemap_rejects_internal_dtd_before_processing(compressed):
-    xml = b'<!DOCTYPE urlset [<!ATTLIST url a CDATA #IMPLIED><!ATTLIST url a CDATA #IMPLIED>]><urlset><url/></urlset>'
+    xml = b"<!DOCTYPE urlset [<!ATTLIST url a CDATA #IMPLIED><!ATTLIST url a CDATA #IMPLIED>]><urlset><url/></urlset>"
     body = gzip.compress(xml) if compressed else xml
     url = "https://example.com/sitemap.xml.gz" if compressed else "https://example.com/sitemap.xml"
     with pytest.raises(DTDForbidden):
