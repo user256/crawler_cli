@@ -1,5 +1,8 @@
 import gzip
 
+import pytest
+from defusedxml.common import DTDForbidden
+
 from crawler_cli.sitemap import SitemapParser, discover_sitemap_paths, validate_sitemap_path
 
 
@@ -57,7 +60,14 @@ def test_compressed_sitemap_is_bounded_after_inflation():
     xml = b"<?xml version='1.0'?><urlset>" + (b" " * 1000) + b"</urlset>"
     parser = SitemapParser(max_uncompressed_bytes=100)
 
-    import pytest
-
     with pytest.raises(ValueError, match="exceeds 100 uncompressed bytes"):
         parser.parse("https://example.com/sitemap.xml.gz", gzip.compress(xml), "application/gzip")
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_sitemap_rejects_internal_dtd_before_processing(compressed):
+    xml = b'<!DOCTYPE urlset [<!ATTLIST url a CDATA #IMPLIED><!ATTLIST url a CDATA #IMPLIED>]><urlset><url/></urlset>'
+    body = gzip.compress(xml) if compressed else xml
+    url = "https://example.com/sitemap.xml.gz" if compressed else "https://example.com/sitemap.xml"
+    with pytest.raises(DTDForbidden):
+        SitemapParser().parse(url, body)
