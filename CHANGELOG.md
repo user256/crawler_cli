@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
+### Security
+
+- Reject XML document type declarations in sitemaps. A sitemap containing a
+  DOCTYPE, including a benign one, is skipped by the crawl. This reduces DTD
+  parser exposure but does not address other XML entry points.
+
 ## [0.3.0] - 2026-08-10
 
 ### Added
