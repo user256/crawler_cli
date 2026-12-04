@@ -1054,3 +1054,16 @@ are unavailable. Consumers must treat missing legacy inventories as unavailable.
 
 Per-page completeness does not prove whole-site coverage: v0.3.0 does not
 record all frontier drops or certify that a resumed run covers the entire site.
+
+Open-crawl summaries also carry `frontier_coverage` (`frontier-coverage/1`).
+`frontier_drained` describes only whether the recorded frontier has queued or
+pending rows at termination; it is not a site-coverage verdict. The summary
+records session-only observed link-candidate occurrences omitted at the page
+limit (which can include duplicates or previously queued URLs), exclusions
+observed by frontier scope checks, failed enqueue batches, pages without a
+complete static inventory, interruptions, refresh skips and budget stops.
+Host filtering occurs before frontier scope checks; sitemap discovery can stop
+early or omit entries, so those counts are not an exhaustive omission census.
+`scope_coverage` therefore remains `unknown`, even when the frontier is drained.
+Resumed output contains this session's observations, not a complete run history.
+List crawls and older artifacts do not provide this summary.

@@ -221,6 +221,9 @@ async def test_open_crawl_default_limit_is_safe_bound_and_saves_metadata(tmp_pat
     assert summary["schema_version"] == "crawler-cli/crawl-artifact/3"
     assert summary["max_urls"] == 200
     assert summary["crawled_count"] == 200
+    assert summary["frontier_coverage"]["frontier_drained"] is True
+    assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 1
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 200
     assert store.saved_metadata["crawl_open"]["crawled_count"] == 200
 
@@ -358,6 +361,8 @@ async def test_open_crawl_marks_run_complete_with_errors_when_mark_done_fails():
 
     assert job.crawl_run_status == "complete_with_errors"
     assert job.frontier_mark_done_failed_urls == [url]
+    assert job.frontier_coverage["frontier_drained"] is False
+    assert job.frontier_coverage["frontier_pending"] == 1
     run = await store.get_crawl_run("mark-done-failed-run")
     assert run is not None
     assert run["status"] == "complete_with_errors"
@@ -385,6 +390,8 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
     assert first_job.run_id == "resume-run"
     assert len(first_job.results) == 1
     assert await store.frontier_stats(run_id="resume-run") == (1, 0, 1)
+    assert first_job.frontier_coverage["frontier_drained"] is False
+    assert first_job.frontier_coverage["resumed"] is False
 
     second = CrawlEngine(config, store=store)
     second.backend = FakeBackend(pages)
@@ -393,6 +400,9 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
     assert second_job.run_id == "resume-run"
     assert len(second_job.results) == 1
     assert await store.frontier_stats(run_id="resume-run") == (0, 0, 2)
+    assert second_job.frontier_coverage["frontier_drained"] is True
+    assert second_job.frontier_coverage["resumed"] is True
+    assert second_job.frontier_coverage["scope_coverage"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -665,6 +675,9 @@ async def test_unlimited_open_crawl_follows_discovered_links(tmp_path):
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
     assert summary["max_urls"] == 0
+    assert summary["frontier_coverage"]["frontier_drained"] is True
+    assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 0
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 0
 
 
@@ -786,6 +799,8 @@ async def test_open_crawl_jsonl_includes_skipped_results(tmp_path):
     blocked_lines = [ln for ln in result_lines if ln["skip_reason"] == "robots_txt_disallow"]
     assert len(blocked_lines) == 1, "blocked result missing from JSONL file"
     assert summary["blocked_count"] == len(blocked_lines)
+    assert summary["frontier_coverage"]["noncomplete_static_inventory_pages"] == 1
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
 
 
 @pytest.mark.asyncio

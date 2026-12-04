@@ -179,6 +179,7 @@ class CrawlJobResult:
     persisted, but their frontier bookkeeping was not completed.
     """
     crawl_run_status: str | None = None
+    frontier_coverage: dict[str, Any] | None = None
     """Final status recorded for the open crawl run, when applicable."""
     budget_requests_started: int = 0
     budget_wire_bytes: int = 0

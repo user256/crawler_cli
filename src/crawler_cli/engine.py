@@ -1057,12 +1057,14 @@ class CrawlEngine:
             done_count,
         )
 
+        seed_scope_excluded = 0
         if not resume:
             # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching)
             seed_enqueue = [
                 (url, 0, None, self._priority_score(url, 0)) for url in seeds if self.config.should_crawl_url(url)
             ]
             seed_skip = [url for url in seeds if not self.config.should_crawl_url(url)]
+            seed_scope_excluded = len(seed_skip)
             if seed_skip:
                 await self._record_out_of_scope_urls(seed_skip, source="seed", detail="path_out_of_scope")
             if seed_enqueue:
@@ -1077,6 +1079,9 @@ class CrawlEngine:
 
         session_crawled = 0
         session_retry_attempts = 0
+        budget_omitted_candidates = 0
+        scope_excluded_candidates = seed_scope_excluded
+        enqueue_failed_batches = 0
         frontier_mark_done_failed_urls: list[str] = []
         # in_flight maps task → (url, depth, parent_url, retry_count)
         in_flight: dict[asyncio.Task, tuple[str, int, str | None, int]] = {}
@@ -1086,6 +1091,9 @@ class CrawlEngine:
         ) -> None:
             nonlocal session_crawled
             nonlocal session_retry_attempts
+            nonlocal budget_omitted_candidates
+            nonlocal scope_excluded_candidates
+            nonlocal enqueue_failed_batches
             nonlocal _jsonl_fh
             nonlocal frontier_mark_done_failed_urls
             discovered_to_enqueue: list[tuple[str, int, str | None, float]] = []
@@ -1159,6 +1167,7 @@ class CrawlEngine:
                     result.extracted = None
                     result.discovered_links = []
 
+            scope_excluded_candidates += len(out_of_scope_discovered)
             if out_of_scope_discovered:
                 await self._record_out_of_scope_urls(
                     list(dict.fromkeys(out_of_scope_discovered)),
@@ -1177,11 +1186,13 @@ class CrawlEngine:
                     else:
                         queued_count, pending_count, done_count = await self.store.frontier_stats()
                         remaining_frontier_budget = max(0, limit - (queued_count + pending_count + done_count))
+                        budget_omitted_candidates += max(0, len(discovered_to_enqueue) - remaining_frontier_budget)
                         if remaining_frontier_budget > 0:
                             await self._enqueue_frontier(
                                 discovered_to_enqueue[:remaining_frontier_budget], source="link"
                             )
                 except Exception as exc:  # noqa: BLE001 - link enqueue is best-effort
+                    enqueue_failed_batches += 1
                     logger.warning(
                         "Failed to enqueue %d discovered links (%s) — they will be rediscovered from sibling pages",
                         len(discovered_to_enqueue),
@@ -1263,6 +1274,7 @@ class CrawlEngine:
                             in_flight[task] = item
                         else:
                             path_skipped.append(url)
+                    scope_excluded_candidates += len(path_skipped)
                     if path_skipped:
                         await self._record_out_of_scope_urls(path_skipped, source="link", detail="path_out_of_scope")
 
@@ -1288,6 +1300,33 @@ class CrawlEngine:
                 frontier_mark_done_failed_urls=frontier_mark_done_failed_urls,
             )
             await self._apply_budget_summary(job)
+            queued_count, pending_count, done_count = await self.store.frontier_stats()
+            noncomplete_pages = sum(
+                1
+                for result in results
+                if not result.static_link_inventory or result.static_link_inventory.get("state") != "complete"
+            )
+            job.frontier_coverage = {
+                "version": "frontier-coverage/1",
+                "scope_coverage": "unknown",
+                "scope_coverage_reason": "source_scope_not_certified",
+                "session_only": True,
+                "resumed": resume,
+                "frontier_drained": queued_count == 0 and pending_count == 0,
+                "frontier_queued": queued_count,
+                "frontier_pending": pending_count,
+                "frontier_done": done_count,
+                "link_candidate_occurrences_omitted_by_limit": budget_omitted_candidates,
+                "scope_excluded_candidate_occurrences": scope_excluded_candidates,
+                "enqueue_failed_batches": enqueue_failed_batches,
+                "noncomplete_static_inventory_pages": noncomplete_pages,
+                "sitemap_coverage": "unknown"
+                if self.config.discover_sitemaps and not self.config.skip_sitemaps
+                else "not_requested",
+                "refresh_skipped_count": self._refresh_skipped,
+                "interrupted": interrupted,
+                "budget_stop_reason": job.budget_stop_reason,
+            }
             if interrupted:
                 logger.warning("Crawl interrupted: %d URLs crawled before stop", session_crawled)
             if job.persist_error_count:

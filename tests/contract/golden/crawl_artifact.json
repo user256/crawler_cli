@@ -15,6 +15,7 @@
   "frontier_mark_done_error_count": 0,
   "frontier_mark_done_failed_urls": [],
   "crawl_run_status": null,
+  "frontier_coverage": null,
   "retry_attempts": 0,
   "interrupted": false,
   "refresh_skipped_count": 0,

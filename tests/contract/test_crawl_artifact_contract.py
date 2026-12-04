@@ -66,6 +66,7 @@ EXPECTED_JOB_KEYS = {
     "frontier_mark_done_error_count",
     "frontier_mark_done_failed_urls",
     "crawl_run_status",
+    "frontier_coverage",
     "retry_attempts",
     "interrupted",
     "refresh_skipped_count",

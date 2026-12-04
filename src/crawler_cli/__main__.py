@@ -1630,6 +1630,7 @@ class _SavedJob(TypedDict, total=False):
     run_id: str | None
     frontier_mark_done_failed_urls: list[str]
     crawl_run_status: str | None
+    frontier_coverage: dict[str, Any] | None
     budget_requests_started: int
     budget_wire_bytes: int
     budget_decoded_bytes: int
@@ -1903,6 +1904,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             interrupted=bool(summary.get("interrupted", False)),
             frontier_mark_done_failed_urls=list(summary.get("frontier_mark_done_failed_urls", []) or []),
             crawl_run_status=summary.get("crawl_run_status"),
+            frontier_coverage=summary.get("frontier_coverage"),
             budget_requests_started=int(summary.get("budget_requests_started", 0) or 0),
             budget_wire_bytes=int(summary.get("budget_wire_bytes", 0) or 0),
             budget_decoded_bytes=int(summary.get("budget_decoded_bytes", 0) or 0),
@@ -1927,6 +1929,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             interrupted=bool(job.get("interrupted", False)),
             frontier_mark_done_failed_urls=list(job.get("frontier_mark_done_failed_urls", []) or []),
             crawl_run_status=job.get("crawl_run_status"),
+            frontier_coverage=job.get("frontier_coverage"),
             budget_requests_started=int(job.get("budget_requests_started", 0) or 0),
             budget_wire_bytes=int(job.get("budget_wire_bytes", 0) or 0),
             budget_decoded_bytes=int(job.get("budget_decoded_bytes", 0) or 0),
