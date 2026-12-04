@@ -1038,3 +1038,19 @@ print(len(result.missing_urls), len(result.legacy_issues))
 ```bash
 python -m pytest -q
 ```
+
+### Static anchor inventory in saved crawl artifacts
+
+Crawl artifact schema `crawler-cli/crawl-artifact/3` adds `static_link_inventory`
+per result. Version `static-anchor-inventory/1` records deduplicated absolute
+HTTP(S) anchor destinations, including off-host destinations. It resolves the
+first HTML base URL and removes fragments. It does not change frontier policy.
+At most 5,000 destinations of at most 2,048 UTF-8 bytes each are retained;
+exceeding either limit makes the inventory partial. Complete and empty means
+no HTTP(S) anchors were found in a complete static response. Truncated bodies,
+invalid bases and invalid or oversized destinations are partial. Skipped,
+non-HTML, unsuccessful and browser-rendered responses without a raw baseline
+are unavailable. Consumers must treat missing legacy inventories as unavailable.
+
+Per-page completeness does not prove whole-site coverage: v0.3.0 does not
+record all frontier drops or certify that a resumed run covers the entire site.

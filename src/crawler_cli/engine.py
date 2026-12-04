@@ -21,7 +21,7 @@ from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitStat
 from .config import CrawlConfig
 from .custom_extract import CustomExtractor
 from .detection import CMSDetector, AnalyticsDetector
-from .extract import extract_links, extract_page_data, parse_html
+from .extract import extract_links, extract_page_data, extract_static_anchor_inventory, parse_html
 from .hashing import sha256_hash, simhash64
 from .models import BrowserRuntime, CrawlJobResult, CrawlResult, DiscoveredLink, ExtractedContent
 from .persistence import AsyncpgStore, MemoryStore
@@ -281,6 +281,14 @@ class CrawlEngine:
                 else (True if self.config.respect_robots_txt else None)
             ),
             skip_reason=reason,
+            static_link_inventory={
+                "version": "static-anchor-inventory/1",
+                "state": "unavailable",
+                "reason": reason,
+                "destinations": [],
+                "extraction_cap": 5000,
+                "truncated": False,
+            },
         )
 
     async def _apply_budget_summary(self, job: CrawlJobResult) -> None:
@@ -334,6 +342,7 @@ class CrawlEngine:
                 # a plain max_response_bytes prefix; this feature must not
                 # silently change ordinary crawls.
                 body_opaque = response.body_truncated and response.body_truncation_reason is not None
+                original_response = response
                 if self.config.detect_challenges and not body_opaque:
                     response, challenge_kind = await self._handle_challenge(url, response)
                 # Case-insensitive header lookup (Playwright returns lowercase keys)
@@ -385,6 +394,28 @@ class CrawlEngine:
                     if self._custom_extractor is not None:
                         custom_data = self._custom_extractor.extract(response.text)
 
+                static_link_inventory: dict[str, object] = {
+                    "version": "static-anchor-inventory/1",
+                    "state": "unavailable",
+                    "reason": skip_reason or "not_html_or_successful",
+                    "destinations": [],
+                    "extraction_cap": 5000,
+                    "truncated": False,
+                }
+                if challenge_kind is None and response.body_truncated:
+                    static_link_inventory.update(state="partial", reason="body_truncated", truncated=True)
+                elif challenge_kind is None and 200 <= response.status < 300 and raw_html is not None:
+                    if (
+                        self._is_browser_backend(self.backend)
+                        or self.config.backend == "playwright"
+                        or response is not original_response
+                    ):
+                        static_link_inventory["reason"] = "raw_baseline_unavailable"
+                    else:
+                        static_link_inventory = await asyncio.to_thread(
+                            extract_static_anchor_inventory, response.text, response.url
+                        )
+
                 browser_runtime = self._build_browser_runtime()
                 result = CrawlResult(
                     requested_url=response.requested_url,
@@ -403,6 +434,7 @@ class CrawlEngine:
                     content_hash_sha256=content_hash_sha256,
                     content_hash_simhash=content_hash_simhash,
                     discovered_links=discovered_links,
+                    static_link_inventory=static_link_inventory,
                     allowed_by_robots=True if self.config.respect_robots_txt else None,
                     skip_reason=skip_reason,
                     challenge=challenge_kind,

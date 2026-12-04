@@ -195,6 +195,7 @@ async def test_crawl_respects_robots_txt_disallow():
     assert result.allowed_by_robots is False
     assert result.skip_reason == "robots_txt_disallow"
     assert result.status == 0
+    assert result.static_link_inventory["state"] == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -217,7 +218,7 @@ async def test_open_crawl_default_limit_is_safe_bound_and_saves_metadata(tmp_pat
     assert len(job.results) == 200
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
-    assert summary["schema_version"] == "crawler-cli/crawl-artifact/2"
+    assert summary["schema_version"] == "crawler-cli/crawl-artifact/3"
     assert summary["max_urls"] == 200
     assert summary["crawled_count"] == 200
     assert store.saved_metadata["crawl_open"]["max_urls"] == 200
@@ -285,7 +286,7 @@ async def test_open_crawl_explicit_finite_limit_saves_output(tmp_path):
     # open crawls now produce JSONL: one result per line, final line is summary
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
-    assert summary["schema_version"] == "crawler-cli/crawl-artifact/2"
+    assert summary["schema_version"] == "crawler-cli/crawl-artifact/3"
     assert summary["mode"] == "open"
     assert summary["max_urls"] == 3
     assert summary["crawled_count"] == 3
@@ -816,3 +817,25 @@ async def test_open_crawl_allowed_hosts_enqueues_cross_host_links():
 
     crawled_urls = {r.final_url for r in job.results}
     assert "https://blog.example.com/post" in crawled_urls, "allowed_hosts link was not followed"
+
+
+@pytest.mark.asyncio
+async def test_static_inventory_is_independent_of_frontier_and_rejects_truncation():
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
+    engine.backend = FakeBackend({url: '<a href="https://other.example/x">off-host</a><a href="/inside">inside</a>'})
+    result = await engine.crawl(url)
+    assert [link.href for link in result.discovered_links] == ["https://example.com/inside"]
+    assert result.static_link_inventory["state"] == "complete"
+    assert result.static_link_inventory["destinations"] == ["https://other.example/x", "https://example.com/inside"]
+
+    class TruncatedBackend(FakeBackend):
+        async def fetch(self, url):
+            response = await super().fetch(url)
+            response.body_truncated = True
+            return response
+
+    engine.backend = TruncatedBackend({url: "<a href='/partial'>partial</a>"})
+    result = await engine.crawl(url)
+    assert result.static_link_inventory["state"] == "partial"
+    assert result.static_link_inventory["reason"] == "body_truncated"

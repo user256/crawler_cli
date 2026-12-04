@@ -1605,6 +1605,7 @@ class _SavedResult(TypedDict, total=False):
     content_hash_sha256: str | None
     content_hash_simhash: int | None
     discovered_links: list[_SavedDiscoveredLink]
+    static_link_inventory: dict[str, Any] | None
     allowed_by_robots: bool | None
     skip_reason: str | None
     persist_error: str | None
@@ -1852,6 +1853,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             content_hash_sha256=item.get("content_hash_sha256"),
             content_hash_simhash=item.get("content_hash_simhash"),
             discovered_links=_load_discovered_links(item.get("discovered_links")),
+            static_link_inventory=item.get("static_link_inventory"),
             allowed_by_robots=item.get("allowed_by_robots"),
             skip_reason=item.get("skip_reason"),
             persist_error=item.get("persist_error"),
@@ -1869,7 +1871,11 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
     def _validate_schema_version(payload: Mapping[str, object]) -> None:
         """Accept legacy unstamped JSONL, but reject a stamped unknown schema."""
         schema_version = payload.get("schema_version")
-        if schema_version is not None and schema_version != CRAWL_ARTIFACT_SCHEMA_VERSION:
+        if schema_version is not None and schema_version not in {
+            "crawler-cli/crawl-artifact/1",
+            "crawler-cli/crawl-artifact/2",
+            CRAWL_ARTIFACT_SCHEMA_VERSION,
+        }:
             raise ValueError(
                 f"Unsupported crawl artifact schema version: {schema_version!r} "
                 f"(expected {CRAWL_ARTIFACT_SCHEMA_VERSION})"

@@ -4,7 +4,7 @@ from typing import Any
 
 from .models import BrowserRuntime, CrawlJobResult, CrawlResult, ExtractedContent, FetchResponse
 
-CRAWL_ARTIFACT_SCHEMA_VERSION = "crawler-cli/crawl-artifact/2"
+CRAWL_ARTIFACT_SCHEMA_VERSION = "crawler-cli/crawl-artifact/3"
 """Schema identifier stamped on saved crawl artifacts (ticket 3344).
 
 Downstream consumers (e.g. the portal migration worker) pin on this string;
@@ -81,6 +81,7 @@ def serialize_crawl_result(result: CrawlResult) -> dict[str, object]:
         "body_truncation_reason": result.body_truncation_reason,
         "content_hash_sha256": result.content_hash_sha256,
         "content_hash_simhash": result.content_hash_simhash,
+        "static_link_inventory": result.static_link_inventory,
         "discovered_links": [
             {
                 "href": link.href,

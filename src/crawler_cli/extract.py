@@ -207,6 +207,58 @@ def _anchor_text_for_link(anchor: Tag, href: str) -> str | None:
     return anchor_text or None
 
 
+def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, object]:
+    """Extract bounded static HTTP(S) destinations without changing crawl scope."""
+    soup = parse_html(html)
+    base = document_url
+    base_tag = soup.find("base", href=True)
+    try:
+        if base_tag is not None:
+            base = urljoin(document_url, str(base_tag.get("href", "")))
+        parsed_base = urlparse(base)
+        if parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
+            raise ValueError("unsupported base")
+    except ValueError:
+        return {
+            "version": "static-anchor-inventory/1",
+            "state": "partial",
+            "reason": "invalid_base",
+            "destinations": [],
+            "extraction_cap": 5000,
+            "truncated": True,
+        }
+    destinations: list[str] = []
+    seen: set[str] = set()
+    reason = None
+    for anchor in soup.find_all("a", href=True):
+        try:
+            resolved = urljoin(base, str(anchor.get("href", "")).strip())
+            parsed = urlparse(resolved)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                continue
+            destination = parsed._replace(fragment="").geturl()
+            if len(destination.encode("utf-8")) > 2048:
+                reason = "destination_too_long"
+                continue
+            if destination in seen:
+                continue
+            if len(destinations) >= 5000:
+                reason = "destination_cap"
+                break
+            seen.add(destination)
+            destinations.append(destination)
+        except (ValueError, UnicodeError):
+            reason = "invalid_destination"
+    return {
+        "version": "static-anchor-inventory/1",
+        "state": "partial" if reason else "complete",
+        "reason": reason,
+        "destinations": destinations,
+        "extraction_cap": 5000,
+        "truncated": reason is not None,
+    }
+
+
 def extract_links(
     html: str,
     base_url: str,

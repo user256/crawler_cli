@@ -130,6 +130,7 @@ class CrawlResult:
     content_hash_sha256: str | None = None
     content_hash_simhash: int | None = None
     discovered_links: list[DiscoveredLink] = field(default_factory=list)
+    static_link_inventory: dict[str, Any] | None = None
     allowed_by_robots: bool | None = None
     skip_reason: str | None = None
     persist_error: str | None = None
