@@ -343,7 +343,9 @@ async def test_run_crawl_reports_incomplete_coverage(monkeypatch, capsys):
     monkeypatch.setattr("crawler_cli.__main__.CrawlEngine", StubEngine)
     args = _build_parser().parse_args(["crawl", "https://x.com", "--max-pages", "1"])
     assert await _run_crawl(args) == EXIT_FAILURE
-    assert "Crawl incomplete:" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Crawl incomplete:" in output
+    assert "1 link candidates omitted by limit" in output
 
 
 @pytest.mark.asyncio

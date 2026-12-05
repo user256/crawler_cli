@@ -1204,6 +1204,18 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             f"{label}: {job.crawled_count} crawled, {job.blocked_count} blocked by robots, "
             f"durability={durability_label}"
         )
+        coverage = job.frontier_coverage or {}
+        for key, description in (
+            ("link_candidate_occurrences_omitted_by_limit", "link candidates omitted by limit"),
+            ("enqueue_failed_batches", "frontier enqueue failures"),
+            ("noncomplete_static_inventory_pages", "pages with unverified static links"),
+            ("frontier_queued", "URLs still queued"),
+            ("frontier_pending", "URLs still pending"),
+        ):
+            if coverage.get(key):
+                summary += f", {coverage[key]} {description}"
+        if coverage.get("resumed") is True:
+            summary += ", previous-session evidence unverified"
         if job.refresh_skipped_count:
             summary += f", {job.refresh_skipped_count} skipped (fresh within --refresh-days)"
         if job.retry_attempts:
