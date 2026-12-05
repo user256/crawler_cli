@@ -230,6 +230,24 @@ async def test_sitemap_rejects_external_page_urls_under_same_host():
 
 
 @pytest.mark.asyncio
+async def test_sitemap_depth_limit_is_reported_as_incomplete(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    pages = {
+        root + "sitemap.xml": (_sitemap_index(root + "child.xml"), "application/xml"),
+        root + "child.xml": (_sitemap_index(root + "grandchild.xml"), "application/xml"),
+        root: (b"<html>home</html>", "text/html"),
+    }
+    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True, sitemap_max_depth=1,
+                                     respect_robots_txt=False), store=TrackingStore())
+    engine.backend = TrackingBackend(pages)
+    engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
+    job = await engine.crawl_open([root], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_limited"] is True
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
 async def test_sitemap_budget_stop_is_reported_as_incomplete(monkeypatch):
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
     root = "https://example.com/"
@@ -243,6 +261,8 @@ async def test_sitemap_budget_stop_is_reported_as_incomplete(monkeypatch):
     engine.backend = TrackingBackend(pages)
     engine._robots = FakeRobots(sitemaps=["https://example.com/sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=2)
+    assert root + "a" in {result.final_url for result in job.results}
+    assert any(url == root and source == "sitemap" for url, source, _ in store.recorded)
     assert job.frontier_coverage["sitemap_discovery_limited"] is True
     assert job.frontier_coverage["scope_coverage"] == "unknown"
     assert job.crawl_run_status == "complete_with_errors"

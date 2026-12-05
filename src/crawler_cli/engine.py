@@ -803,7 +803,11 @@ class CrawlEngine:
         # frontier budget. A sitemap index can repeat a shard and individual
         # urlsets commonly repeat locs; letting those duplicates into
         # ``all_page_urls`` would spend slots that the frontier later rejects.
-        seen_page_urls: set[str] = set()
+        # Seeds are already in the frontier and consume budget there. Do not
+        # reserve a second slot when a sitemap lists one of them.
+        seen_page_urls: set[str] = set(seeds)
+        seed_sources: list[tuple[str, str]] = []
+        seed_hreflang_seen: set[str] = set()
         hreflang_data: list[tuple[str, list]] = []  # (page_url, hreflang_links)
         page_budget = await self._remaining_frontier_budget(limit)
 
@@ -816,6 +820,9 @@ class CrawlEngine:
             if page_budget is not None and len(all_page_urls) >= page_budget:
                 limited = True
                 break
+            if any(sm_url not in fetched and depth > self.config.sitemap_max_depth
+                   for sm_url, _, depth in current_level):
+                limited = True
             # Filter out already-fetched or too-deep items.
             to_fetch_now = [
                 (sm_url, source_kind, depth)
@@ -874,6 +881,19 @@ class CrawlEngine:
                                 rejects.append((su.loc, reason))
                                 continue
                             if su.loc in seen_page_urls:
+                                if su.loc in seeds:
+                                    seed_sources.append((su.loc, sm_url))
+                                    if su.loc not in seed_hreflang_seen:
+                                        seed_hreflang_seen.add(su.loc)
+                                        kept_hreflang = []
+                                        for hl in su.hreflang_links:
+                                            hl_reason = self._sitemap_url_reject_reason(hl.href, seeds, check_path=True)
+                                            if hl_reason is not None:
+                                                rejects.append((hl.href, hl_reason))
+                                            else:
+                                                kept_hreflang.append(hl)
+                                        if kept_hreflang:
+                                            hreflang_data.append((su.loc, kept_hreflang))
                                 continue
                             seen_page_urls.add(su.loc)
                             if page_budget is not None and len(all_page_urls) >= page_budget:
@@ -915,6 +935,8 @@ class CrawlEngine:
             in_scope_pairs = [(url, sm_url) for url, sm_url in all_page_urls if url in enqueued_urls]
             if in_scope_pairs:
                 await self.store.record_sources_bulk(in_scope_pairs, source="sitemap")
+        if seed_sources:
+            await self.store.record_sources_bulk(seed_sources, source="sitemap")
 
         # Persist hreflang from sitemap in one bulk call (ticket-065).
         if hreflang_data and self.store is not None:
