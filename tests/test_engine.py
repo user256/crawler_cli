@@ -844,6 +844,12 @@ async def test_static_inventory_is_independent_of_frontier_and_rejects_truncatio
     assert result.static_link_inventory["state"] == "complete"
     assert result.static_link_inventory["destinations"] == ["https://other.example/x", "https://example.com/inside"]
 
+    unchecked = CrawlEngine(CrawlConfig(respect_robots_txt=False, detect_challenges=False))
+    unchecked.backend = FakeBackend({url: "<html><body>checking your browser</body></html>"})
+    unchecked_result = await unchecked.crawl(url)
+    assert unchecked_result.static_link_inventory["state"] == "unavailable"
+    assert unchecked_result.static_link_inventory["reason"] == "challenge_detection_disabled"
+
     class TruncatedBackend(FakeBackend):
         async def fetch(self, url):
             response = await super().fetch(url)

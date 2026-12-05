@@ -10,3 +10,8 @@ The follow-up `frontier-coverage/1` summary reports the terminal frontier,
 observed admission-limit omissions and scope/operational signals. It always
 leaves source scope coverage unknown: sitemap discovery, off-host filtering,
 resume history and unobserved pages prevent a full census. Review pending.
+
+The producer must leave the static inventory unavailable when challenge
+detection is disabled: an HTTP 200 interstitial is not proof of a source page.
+This does not guarantee detection of every possible challenge; review and
+end-to-end evidence remain required.

@@ -404,6 +404,11 @@ class CrawlEngine:
                 }
                 if challenge_kind is None and response.body_truncated:
                     static_link_inventory.update(state="partial", reason="body_truncated", truncated=True)
+                elif not self.config.detect_challenges:
+                    # A challenge response can be a 200 HTML page. Without the
+                    # detector, an empty interstitial must never certify that
+                    # the requested source page has no matching anchors.
+                    static_link_inventory["reason"] = "challenge_detection_disabled"
                 elif challenge_kind is None and 200 <= response.status < 300 and raw_html is not None:
                     if (
                         self._is_browser_backend(self.backend)
