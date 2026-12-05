@@ -57,16 +57,17 @@ class SitemapParser:
         return self._parse_xml(url, inflated.decode("utf-8", errors="replace"))
 
     def _parse_text(self, url: str, text: str) -> SitemapDocument:
-        urls = [
-            SitemapUrl(loc=line.strip())
-            for line in text.splitlines()
-            if line.strip() and line.strip().startswith(("http://", "https://"))
-        ]
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if any(not line.startswith(("http://", "https://")) for line in lines):
+            raise ValueError("Invalid text sitemap entry")
+        urls = [SitemapUrl(loc=line) for line in lines]
         return SitemapDocument(url=url, kind="text", urls=urls)
 
     def _parse_xml(self, url: str, xml_text: str) -> SitemapDocument:
         root = ET.fromstring(xml_text.encode("utf-8"))
         root_name = _strip_namespace(root.tag).lower()
+        if root.tag not in {f"{{{SITEMAP_XML_NS['sm']}}}sitemapindex", f"{{{SITEMAP_XML_NS['sm']}}}urlset"}:
+            raise ValueError("Unsupported sitemap XML root or namespace")
         if root_name == "sitemapindex":
             children = []
             for node in root.findall(".//sm:sitemap/sm:loc", SITEMAP_XML_NS):

@@ -1,5 +1,7 @@
 import gzip
 
+import pytest
+
 from crawler_cli.sitemap import SitemapParser, discover_sitemap_paths, validate_sitemap_path
 
 
@@ -51,3 +53,14 @@ def test_parse_sitemap_txt():
         "https://example.com/",
         "https://example.com/about",
     ]
+
+
+@pytest.mark.parametrize("body", [b"<html><body>challenge</body></html>", b"<urlset><url><loc>https://example.com/</loc></url></urlset>"])
+def test_xml_sitemap_rejects_unrecognized_roots_and_namespaces(body):
+    with pytest.raises(ValueError):
+        SitemapParser().parse("https://example.com/sitemap.xml", body, "text/xml")
+
+
+def test_text_sitemap_rejects_unrecognized_lines():
+    with pytest.raises(ValueError):
+        SitemapParser().parse("https://example.com/sitemap.txt", b"<html>interstitial</html>", "text/plain")

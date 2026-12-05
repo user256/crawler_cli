@@ -230,6 +230,21 @@ async def test_sitemap_rejects_external_page_urls_under_same_host():
 
 
 @pytest.mark.asyncio
+async def test_html_interstitial_for_declared_sitemap_is_incomplete(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    pages = {root + "sitemap.xml": (b"<html><body>interstitial</body></html>", "text/html"),
+             root: (b"<html>home</html>", "text/html")}
+    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
+                                     respect_robots_txt=False), store=TrackingStore())
+    engine.backend = TrackingBackend(pages)
+    engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
+    job = await engine.crawl_open([root], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_failed"] is True
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
 async def test_truncated_declared_sitemap_is_reported_as_incomplete(monkeypatch):
     class TruncatedSitemapBackend(TrackingBackend):
         async def fetch(self, url):
