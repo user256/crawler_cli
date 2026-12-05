@@ -652,10 +652,17 @@ class CrawlEngine:
         host-scope violations, and (when *check_path*) path exclusions
         (ticket 087).
         """
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname
+            _ = parsed.port  # urllib validates port syntax lazily.
+        except ValueError:
+            return "malformed_url"
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname:
             if parsed.scheme and parsed.scheme not in {"http", "https"}:
                 return "unsupported_scheme"
+            return "malformed_url"
+        if any(ch.isspace() or ord(ch) < 32 for ch in hostname):
             return "malformed_url"
         if parsed.username is not None or parsed.password is not None:
             return "credential_url"
@@ -878,6 +885,8 @@ class CrawlEngine:
                                 continue
                             reason = self._sitemap_url_reject_reason(child, seeds, check_path=False)
                             if reason is not None:
+                                if reason in {"malformed_url", "unsupported_scheme", "credential_url"}:
+                                    failed = True
                                 rejects.append((child, reason))
                                 continue
                             next_level.append((child, source_kind, depth + 1))
@@ -887,6 +896,8 @@ class CrawlEngine:
                         for su in doc.urls[: self.config.sitemap_max_urls]:
                             reason = self._sitemap_url_reject_reason(su.loc, seeds, check_path=True)
                             if reason is not None:
+                                if reason in {"malformed_url", "unsupported_scheme", "credential_url"}:
+                                    failed = True
                                 rejects.append((su.loc, reason))
                                 continue
                             if su.loc in seen_page_urls:
