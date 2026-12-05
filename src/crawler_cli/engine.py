@@ -1378,7 +1378,7 @@ class CrawlEngine:
                 else "partial_budget_exhausted"
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
-                if (job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
+                if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
                     or budget_omitted_candidates or noncomplete_pages or queued_count or pending_count)
                 else "complete"
             )

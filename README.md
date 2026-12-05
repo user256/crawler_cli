@@ -1069,5 +1069,6 @@ sitemap discovery can omit entries, so these counts are not an exhaustive
 omission census. Known admission failures, limits, noncomplete page inventories
 or pending frontier rows produce `complete_with_errors`, not `complete`.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
-Resumed output contains this session's observations, not a complete run history.
+Resumed output contains this session's observations, not a complete run history;
+until prior-session evidence can be reconciled it reports `complete_with_errors`.
 List crawls and older artifacts do not provide this summary.

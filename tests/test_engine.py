@@ -402,7 +402,8 @@ async def test_open_crawl_marks_run_complete_with_errors_when_mark_done_fails():
 
 
 @pytest.mark.asyncio
-async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
+async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     store = MemoryStore()
     pages = {
         "https://resume.example/a": "<html><body>a</body></html>",
@@ -435,6 +436,9 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
     assert second_job.frontier_coverage["frontier_drained"] is True
     assert second_job.frontier_coverage["resumed"] is True
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"
+    assert second_job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
+    assert second_job.crawl_run_status == "complete_with_errors"
+    assert (await store.get_crawl_run("resume-run"))["status"] == "complete_with_errors"
 
 
 @pytest.mark.asyncio
