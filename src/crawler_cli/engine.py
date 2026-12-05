@@ -413,7 +413,8 @@ class CrawlEngine:
                     # A partial-content response is not a complete
                     # representation even when the transport read all bytes.
                     static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
-                elif challenge_kind is None and response.status == 200 and raw_html is not None:
+                elif (challenge_kind is None and response.status == 200 and raw_html is not None
+                      and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"):
                     if (
                         type(self.backend) not in (AiohttpBackend, CurlCffiBackend)
                         or self.config.backend == "playwright"
