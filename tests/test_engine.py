@@ -850,6 +850,17 @@ async def test_static_inventory_is_independent_of_frontier_and_rejects_truncatio
     assert unchecked_result.static_link_inventory["state"] == "unavailable"
     assert unchecked_result.static_link_inventory["reason"] == "challenge_detection_disabled"
 
+    class PartialContentBackend(FakeBackend):
+        async def fetch(self, url):
+            response = await super().fetch(url)
+            response.status = 206
+            return response
+
+    engine.backend = PartialContentBackend({url: "<html><body>partial response</body></html>"})
+    partial = await engine.crawl(url)
+    assert partial.static_link_inventory["state"] == "partial"
+    assert partial.static_link_inventory["reason"] == "partial_content"
+
     class TruncatedBackend(FakeBackend):
         async def fetch(self, url):
             response = await super().fetch(url)

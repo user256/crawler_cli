@@ -409,7 +409,11 @@ class CrawlEngine:
                     # detector, an empty interstitial must never certify that
                     # the requested source page has no matching anchors.
                     static_link_inventory["reason"] = "challenge_detection_disabled"
-                elif challenge_kind is None and 200 <= response.status < 300 and raw_html is not None:
+                elif challenge_kind is None and response.status == 206:
+                    # A partial-content response is not a complete
+                    # representation even when the transport read all bytes.
+                    static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
+                elif challenge_kind is None and response.status == 200 and raw_html is not None:
                     if (
                         self._is_browser_backend(self.backend)
                         or self.config.backend == "playwright"
