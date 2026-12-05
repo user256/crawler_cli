@@ -261,6 +261,22 @@ async def test_noncomplete_page_cannot_produce_complete_run():
 
 
 @pytest.mark.asyncio
+async def test_list_crawl_requires_static_evidence_for_complete_status(monkeypatch):
+    from crawler_cli.exit_codes import EXIT_FAILURE, EXIT_SUCCESS, resolve_crawl_exit_code
+
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
+    engine.backend = FakeBackend({url: "<html></html>"})
+    unknown = await engine.crawl_list([url])
+    assert unknown.crawl_run_status == "complete_with_errors"
+    assert resolve_crawl_exit_code(unknown) == EXIT_FAILURE
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    complete = await engine.crawl_list([url])
+    assert complete.crawl_run_status == "complete"
+    assert resolve_crawl_exit_code(complete) == EXIT_SUCCESS
+
+
+@pytest.mark.asyncio
 async def test_skip_amp_variants_does_not_enqueue_amp_shapes(tmp_path):
     """--skip-amp-variants keeps AMP URL shapes out of the frontier (ticket 103)."""
     pages = {

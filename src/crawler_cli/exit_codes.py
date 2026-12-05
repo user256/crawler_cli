@@ -49,9 +49,20 @@ def resolve_crawl_exit_code(
         return EXIT_INTERRUPTED
     if job.frontier_mark_done_error_count:
         return EXIT_FAILURE
+    if (job.mode == "list" and job.crawl_run_status == "complete_with_errors"
+        and (len(job.results) != len(job.seed_urls)
+             or any(not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results))):
+        return EXIT_FAILURE
     coverage = job.frontier_coverage or {}
+    # Persist failures deliberately leave their own frontier rows pending.
+    # The opt-in override applies only when those are the *only* pending rows.
+    pending_only_for_allowed_persistence = (
+        allow_persist_failures and job.persist_error_count > 0
+        and coverage.get("frontier_queued") == 0
+        and coverage.get("frontier_pending") == job.persist_error_count
+    )
     if (job.budget_stop_reason is not None or coverage.get("resumed") is True
-        or coverage.get("frontier_drained") is False
+        or (coverage.get("frontier_drained") is False and not pending_only_for_allowed_persistence)
         or coverage.get("link_candidate_occurrences_omitted_by_limit", 0)
         or coverage.get("enqueue_failed_batches", 0)
         or coverage.get("noncomplete_static_inventory_pages", 0)):

@@ -282,6 +282,18 @@ async def test_terminal_persist_error_leaves_frontier_pending(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_allow_persistence_failure_with_only_its_pending_row(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    url = "https://example.com/"
+    store = ControllableStore(persist_fail_urls={url})
+    job = await _engine(store, _page(url)).crawl_open([url])
+    assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
+    assert job.frontier_coverage["frontier_pending"] == 1
+    assert resolve_crawl_exit_code(job) == EXIT_FAILURE
+    assert resolve_crawl_exit_code(job, allow_persist_failures=True) == EXIT_SUCCESS
+
+
+@pytest.mark.asyncio
 async def test_mixed_persist_success_and_failure(tmp_path: Path):
     ok_url = "https://example.com/"
     bad_url = "https://example.com/bad"

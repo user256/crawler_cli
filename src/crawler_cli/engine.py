@@ -567,6 +567,7 @@ class CrawlEngine:
         if save_to:
             job = CrawlJobResult(mode="list", seed_urls=url_list, results=results, interrupted=self._stop_requested)
             await self._apply_budget_summary(job)
+            self._apply_list_evidence_status(job)
             await self._save_results(job, save_to)
         return results
 
@@ -606,6 +607,7 @@ class CrawlEngine:
             interrupted=self._stop_requested,
         )
         await self._apply_budget_summary(job)
+        self._apply_list_evidence_status(job)
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -622,6 +624,20 @@ class CrawlEngine:
         if save_to:
             await self._save_results(job, save_to)
         return job
+
+    @staticmethod
+    def _apply_list_evidence_status(job: CrawlJobResult) -> None:
+        """List artifacts cannot certify sources whose static evidence is missing."""
+        if job.interrupted:
+            job.crawl_run_status = "interrupted"
+        elif job.budget_stop_reason is not None:
+            job.crawl_run_status = "partial_budget_exhausted"
+        elif (len(job.results) != len(job.seed_urls)
+              or any(not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results)
+              or job.persist_error_count):
+            job.crawl_run_status = "complete_with_errors"
+        else:
+            job.crawl_run_status = "complete"
 
     def _sitemap_url_reject_reason(
         self,
