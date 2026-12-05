@@ -3,7 +3,7 @@
 | Code | Meaning |
 |------|---------|
 | 0    | Complete success — crawl finished and required persistence succeeded |
-| 1    | Persistence or frontier-bookkeeping incompleteness, or total crawl failure |
+| 1    | Incomplete crawl evidence, persistence or frontier bookkeeping, or total crawl failure |
 | 2    | Validation / usage error (bad args, missing config, run selection) |
 | 3    | Findings gate tripped — the run itself succeeded, but ``--fail-on`` matched (``compare-urls``, ``intent-overlap``) |
 | 130  | Interrupted by signal (SIGINT/SIGTERM drain) |
@@ -42,11 +42,19 @@ def resolve_crawl_exit_code(
     Otherwise failed frontier completion always yields ``EXIT_FAILURE`` (1),
     because the affected URLs remain pending for ``--resume``. Required
     persistence failures also yield ``EXIT_FAILURE`` unless
-    ``allow_persist_failures`` is set.
+    ``allow_persist_failures`` is set. Incomplete coverage and budget stops
+    are failures even when best-effort persistence is allowed.
     """
     if job.interrupted:
         return EXIT_INTERRUPTED
     if job.frontier_mark_done_error_count:
+        return EXIT_FAILURE
+    coverage = job.frontier_coverage or {}
+    if (job.budget_stop_reason is not None or coverage.get("resumed") is True
+        or coverage.get("frontier_drained") is False
+        or coverage.get("link_candidate_occurrences_omitted_by_limit", 0)
+        or coverage.get("enqueue_failed_batches", 0)
+        or coverage.get("noncomplete_static_inventory_pages", 0)):
         return EXIT_FAILURE
     if job.persist_error_count and not allow_persist_failures:
         return EXIT_FAILURE

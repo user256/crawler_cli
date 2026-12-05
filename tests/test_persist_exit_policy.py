@@ -230,6 +230,17 @@ def test_resolve_crawl_exit_code_precedence():
     assert resolve_crawl_exit_code(frontier_incomplete) == EXIT_FAILURE
     assert resolve_crawl_exit_code(frontier_incomplete, allow_persist_failures=True) == EXIT_FAILURE
 
+    for signal in (
+        {"frontier_drained": False},
+        {"link_candidate_occurrences_omitted_by_limit": 1},
+        {"enqueue_failed_batches": 1},
+        {"noncomplete_static_inventory_pages": 1},
+        {"resumed": True},
+    ):
+        incomplete = CrawlJobResult(mode="open", seed_urls=[], results=[], frontier_coverage=signal)
+        assert resolve_crawl_exit_code(incomplete) == EXIT_FAILURE
+        assert resolve_crawl_exit_code(incomplete, allow_persist_failures=True) == EXIT_FAILURE
+
     interrupted = CrawlJobResult(
         mode="list",
         seed_urls=[],
@@ -310,6 +321,29 @@ async def test_mark_done_failure_after_persist_is_signaled_and_leaves_pending(tm
     assert summary["frontier_mark_done_error_count"] == 1
     assert summary["frontier_mark_done_failed_urls"] == [url]
     assert summary["crawl_run_status"] == "complete_with_errors"
+
+
+@pytest.mark.asyncio
+async def test_run_crawl_reports_incomplete_coverage(monkeypatch, capsys):
+    class StubEngine:
+        def __init__(self, config, store=None) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        async def crawl_open(self, *args, **kwargs):
+            return CrawlJobResult(mode="open", seed_urls=["https://x.com"], results=[],
+                                  crawl_run_status="complete_with_errors",
+                                  frontier_coverage={"link_candidate_occurrences_omitted_by_limit": 1})
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("crawler_cli.__main__.CrawlEngine", StubEngine)
+    args = _build_parser().parse_args(["crawl", "https://x.com", "--max-pages", "1"])
+    assert await _run_crawl(args) == EXIT_FAILURE
+    assert "Crawl incomplete:" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio

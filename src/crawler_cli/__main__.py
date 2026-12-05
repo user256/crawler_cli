@@ -1192,7 +1192,9 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             allow_persist_failures=bool(getattr(args, "allow_persist_failures", False)),
         )
         persist_errors = job.persist_error_count
-        label = "Crawl interrupted" if job.interrupted else "Crawl complete"
+        label = ("Crawl interrupted" if job.interrupted else
+                 "Crawl incomplete" if job.crawl_run_status in {"complete_with_errors", "partial_budget_exhausted"}
+                 else "Crawl complete")
         durability_label = {
             "durable": "durable",
             "partially_durable": "partially durable",
