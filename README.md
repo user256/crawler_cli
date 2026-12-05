@@ -1068,6 +1068,9 @@ destinations excluded by host policy; unavailable or partial inventories and
 sitemap discovery can omit entries, so these counts are not an exhaustive
 omission census. Known admission failures, limits, noncomplete page inventories
 or pending frontier rows produce `complete_with_errors`, not `complete`.
+`sitemap_discovery_limited` is conservative: exhausting the sitemap budget
+before the discovery work is exhausted marks the run incomplete even when the
+unvisited documents might not contain any new URLs.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 Resumed output contains this session's observations, not a complete run history;
 until prior-session evidence can be reconciled it reports `complete_with_errors`.

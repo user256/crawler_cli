@@ -230,6 +230,25 @@ async def test_sitemap_rejects_external_page_urls_under_same_host():
 
 
 @pytest.mark.asyncio
+async def test_sitemap_budget_stop_is_reported_as_incomplete(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    pages = {
+        "https://example.com/sitemap.xml": (_urlset(root, root + "a", root + "b"), "application/xml"),
+        root: (b"<html>home</html>", "text/html"),
+        root + "a": (b"<html>a</html>", "text/html"),
+    }
+    store = TrackingStore()
+    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=store)
+    engine.backend = TrackingBackend(pages)
+    engine._robots = FakeRobots(sitemaps=["https://example.com/sitemap.xml"])
+    job = await engine.crawl_open([root], max_urls=2)
+    assert job.frontier_coverage["sitemap_discovery_limited"] is True
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
 async def test_sitemap_allowed_hosts_admits_cross_host_entries():
     sitemap_body = _urlset(
         "https://example.com/",

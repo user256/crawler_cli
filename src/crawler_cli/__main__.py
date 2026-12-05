@@ -1216,6 +1216,8 @@ async def _run_crawl(args: argparse.Namespace) -> int:
                 summary += f", {coverage[key]} {description}"
         if coverage.get("resumed") is True:
             summary += ", previous-session evidence unverified"
+        if coverage.get("sitemap_discovery_limited") is True:
+            summary += ", sitemap discovery limited"
         if job.mode == "list":
             unverified = sum(1 for result in job.results if not result.static_link_inventory
                              or result.static_link_inventory.get("state") != "complete")

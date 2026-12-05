@@ -765,7 +765,7 @@ class CrawlEngine:
         self,
         seeds: list[str],
         limit: int,
-    ) -> list[tuple[str, int, str | None, float]]:
+    ) -> tuple[list[tuple[str, int, str | None, float]], bool]:
         """Fetch robots.txt + well-known sitemaps, parse them, enqueue URLs.
 
         Applies the same host-scope, URL-safety, frontier-budget, and
@@ -774,6 +774,7 @@ class CrawlEngine:
         sitemap_urls: list[tuple[str, str]] = []
         parser = SitemapParser()
         rejects: list[tuple[str, str]] = []
+        limited = False
         for seed in seeds:
             # 1. robots.txt sitemap directives
             robots_sitemaps = await self._robots.sitemaps(seed)
@@ -813,6 +814,7 @@ class CrawlEngine:
         fetched: set[str] = set()
         while current_level:
             if page_budget is not None and len(all_page_urls) >= page_budget:
+                limited = True
                 break
             # Filter out already-fetched or too-deep items.
             to_fetch_now = [
@@ -840,6 +842,7 @@ class CrawlEngine:
             # Process in bounded batches to respect worker limit.
             for i in range(0, len(to_fetch_now), fetch_limit):
                 if page_budget is not None and len(all_page_urls) >= page_budget:
+                    limited = True
                     break
                 batch = to_fetch_now[i : i + fetch_limit]
                 batch_results = await asyncio.gather(*[_fetch_one(sm_url, sk, depth) for sm_url, sk, depth in batch])
@@ -863,6 +866,8 @@ class CrawlEngine:
                                 continue
                             next_level.append((child, source_kind, depth + 1))
                     else:
+                        if len(doc.urls) > self.config.sitemap_max_urls:
+                            limited = True
                         for su in doc.urls[: self.config.sitemap_max_urls]:
                             reason = self._sitemap_url_reject_reason(su.loc, seeds, check_path=True)
                             if reason is not None:
@@ -872,6 +877,7 @@ class CrawlEngine:
                                 continue
                             seen_page_urls.add(su.loc)
                             if page_budget is not None and len(all_page_urls) >= page_budget:
+                                limited = True
                                 break
                             all_page_urls.append((su.loc, sm_url))
                             if su.hreflang_links:
@@ -895,6 +901,8 @@ class CrawlEngine:
         ]
         remaining = await self._remaining_frontier_budget(limit)
         if remaining is not None:
+            if len(frontier_data) > remaining:
+                limited = True
             frontier_data = frontier_data[:remaining]
         enqueued_urls = {item[0] for item in frontier_data}
 
@@ -912,7 +920,7 @@ class CrawlEngine:
         if hreflang_data and self.store is not None:
             await self.store.persist_sitemap_hreflang_bulk(hreflang_data)
 
-        return frontier_data
+        return frontier_data, limited
 
     def _log_browser_runtime(self) -> None:
         runtime = self._build_browser_runtime()
@@ -1084,6 +1092,7 @@ class CrawlEngine:
         )
 
         seed_scope_excluded = 0
+        sitemap_limited = False
         if not resume:
             # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching)
             seed_enqueue = [
@@ -1096,7 +1105,7 @@ class CrawlEngine:
             if seed_enqueue:
                 await self._enqueue_frontier(seed_enqueue, source="seed")
             if self.config.discover_sitemaps and not self.config.skip_sitemaps:
-                await self._discover_and_enqueue_sitemaps(seeds, limit)
+                _, sitemap_limited = await self._discover_and_enqueue_sitemaps(seeds, limit)
         else:
             # Resume: reset stale pending items back to queued
             reset_count = await self.store.frontier_reset_all_pending_to_queued()
@@ -1359,6 +1368,7 @@ class CrawlEngine:
                 "sitemap_coverage": "unknown"
                 if self.config.discover_sitemaps and not self.config.skip_sitemaps
                 else "not_requested",
+                "sitemap_discovery_limited": sitemap_limited,
                 "refresh_skipped_count": self._refresh_skipped,
                 "interrupted": interrupted,
                 "budget_stop_reason": job.budget_stop_reason,
@@ -1396,7 +1406,7 @@ class CrawlEngine:
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
                 if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
-                    or budget_omitted_candidates or noncomplete_pages or queued_count or pending_count)
+                    or budget_omitted_candidates or sitemap_limited or noncomplete_pages or queued_count or pending_count)
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status

@@ -234,6 +234,7 @@ def test_resolve_crawl_exit_code_precedence():
         {"frontier_drained": False},
         {"link_candidate_occurrences_omitted_by_limit": 1},
         {"enqueue_failed_batches": 1},
+        {"sitemap_discovery_limited": True},
         {"noncomplete_static_inventory_pages": 1},
         {"resumed": True},
     ):
