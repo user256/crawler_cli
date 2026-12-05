@@ -216,7 +216,8 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
         if base_tag is not None:
             base = urljoin(document_url, str(base_tag.get("href", "")))
         parsed_base = urlparse(base)
-        if parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
+        if (parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname
+            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)):
             raise ValueError("unsupported base")
         # urllib parses a malformed or out-of-range port lazily.
         _ = parsed_base.port
@@ -236,7 +237,11 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
         try:
             resolved = urljoin(base, str(anchor.get("href", "")).strip())
             parsed = urlparse(resolved)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            if parsed.scheme not in {"http", "https"}:
+                continue
+            if (not parsed.netloc or not parsed.hostname
+                or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)):
+                reason = "invalid_destination"
                 continue
             _ = parsed.port
             destination = parsed._replace(fragment="").geturl()

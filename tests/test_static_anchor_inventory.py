@@ -32,3 +32,8 @@ def test_invalid_ports_never_certify_complete_extraction():
         '<base href="https://other.example:bad/dir/"><a href="next">x</a>', "https://example.test/"
     )
     assert result["state"] == "partial" and result["reason"] == "invalid_base"
+
+
+def test_http_destination_without_host_is_partial():
+    result = extract_static_anchor_inventory('<a href="http:///broken">x</a>', "https://example.test/")
+    assert result["state"] == "partial" and result["reason"] == "invalid_destination"
