@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
-from .backends import ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import AiohttpBackend, CurlCffiBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -415,7 +415,7 @@ class CrawlEngine:
                     static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
                 elif challenge_kind is None and response.status == 200 and raw_html is not None:
                     if (
-                        self._is_browser_backend(self.backend)
+                        type(self.backend) not in (AiohttpBackend, CurlCffiBackend)
                         or self.config.backend == "playwright"
                         or response is not original_response
                     ):

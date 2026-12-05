@@ -835,12 +835,19 @@ async def test_open_crawl_allowed_hosts_enqueues_cross_host_links():
 
 
 @pytest.mark.asyncio
-async def test_static_inventory_is_independent_of_frontier_and_rejects_truncation():
+async def test_static_inventory_is_independent_of_frontier_and_rejects_truncation(monkeypatch):
     url = "https://example.com/"
     engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
     engine.backend = FakeBackend({url: '<a href="https://other.example/x">off-host</a><a href="/inside">inside</a>'})
     result = await engine.crawl(url)
     assert [link.href for link in result.discovered_links] == ["https://example.com/inside"]
+    assert result.static_link_inventory["state"] == "unavailable"
+    assert result.static_link_inventory["reason"] == "raw_baseline_unavailable"
+
+    # Stand in for an explicitly trusted raw HTTP backend. Arbitrary custom
+    # backends above cannot establish whether their output was rendered.
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    result = await engine.crawl(url)
     assert result.static_link_inventory["state"] == "complete"
     assert result.static_link_inventory["destinations"] == ["https://other.example/x", "https://example.com/inside"]
 
