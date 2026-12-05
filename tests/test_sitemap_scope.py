@@ -260,6 +260,26 @@ async def test_html_interstitial_for_declared_sitemap_is_incomplete(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_later_robots_declaration_upgrades_guessed_sitemap_failure(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    first, second = "https://example.com/a", "https://example.com/b"
+
+    class LaterDeclaration(FakeRobots):
+        async def sitemaps(self, url):
+            return ["https://example.com/sitemap.xml"] if url == second else []
+
+    pages = {first: (b"<html>a</html>", "text/html"),
+             second: (b"<html>b</html>", "text/html")}
+    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
+                                     respect_robots_txt=False), store=TrackingStore())
+    engine.backend = TrackingBackend(pages)
+    engine._robots = LaterDeclaration()
+    job = await engine.crawl_open([first, second], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_failed"] is True
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
 async def test_truncated_declared_sitemap_is_reported_as_incomplete(monkeypatch):
     class TruncatedSitemapBackend(TrackingBackend):
         async def fetch(self, url):

@@ -794,16 +794,18 @@ class CrawlEngine:
 
         # Deduplicate while preserving order; drop out-of-scope sitemap docs
         # before any fetch (ticket 087).
-        seen: set[str] = set()
+        seen: dict[str, int] = {}
         unique_sitemaps: list[tuple[str, str]] = []
         for sm_url, source_kind in sitemap_urls:
             if sm_url in seen:
+                if source_kind == "robots_sitemap":
+                    unique_sitemaps[seen[sm_url]] = (sm_url, source_kind)
                 continue
-            seen.add(sm_url)
             reason = self._sitemap_url_reject_reason(sm_url, seeds, check_path=False)
             if reason is not None:
                 rejects.append((sm_url, reason))
                 continue
+            seen[sm_url] = len(unique_sitemaps)
             unique_sitemaps.append((sm_url, source_kind))
 
         all_page_urls: list[tuple[str, str]] = []  # (url, detail=sitemap_url)
