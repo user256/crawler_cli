@@ -218,6 +218,8 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
         parsed_base = urlparse(base)
         if parsed_base.scheme not in {"http", "https"} or not parsed_base.netloc:
             raise ValueError("unsupported base")
+        # urllib parses a malformed or out-of-range port lazily.
+        _ = parsed_base.port
     except ValueError:
         return {
             "version": "static-anchor-inventory/1",
@@ -236,6 +238,7 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
             parsed = urlparse(resolved)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 continue
+            _ = parsed.port
             destination = parsed._replace(fragment="").geturl()
             if len(destination.encode("utf-8")) > 2048:
                 reason = "destination_too_long"

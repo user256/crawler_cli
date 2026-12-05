@@ -22,3 +22,13 @@ def test_limits_and_bad_base_are_partial():
         extract_static_anchor_inventory('<base href="mailto:x@y"><a href="/x">x</a>', "https://example.test/")["state"]
         == "partial"
     )
+
+
+def test_invalid_ports_never_certify_complete_extraction():
+    for href in ("https://other.example:bad/x", "https://other.example:99999/x"):
+        result = extract_static_anchor_inventory(f'<a href="{href}">x</a>', "https://example.test/")
+        assert result["state"] == "partial" and result["reason"] == "invalid_destination"
+    result = extract_static_anchor_inventory(
+        '<base href="https://other.example:bad/dir/"><a href="next">x</a>', "https://example.test/"
+    )
+    assert result["state"] == "partial" and result["reason"] == "invalid_base"
