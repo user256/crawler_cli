@@ -68,18 +68,23 @@ class SitemapParser:
         root_name = _strip_namespace(root.tag).lower()
         if root.tag not in {f"{{{SITEMAP_XML_NS['sm']}}}sitemapindex", f"{{{SITEMAP_XML_NS['sm']}}}urlset"}:
             raise ValueError("Unsupported sitemap XML root or namespace")
+        expected_entry = "sitemap" if root_name == "sitemapindex" else "url"
+        if any(child.tag != f"{{{SITEMAP_XML_NS['sm']}}}{expected_entry}" for child in root):
+            raise ValueError("Unsupported sitemap XML entry")
         if root_name == "sitemapindex":
             children = []
-            for node in root.findall(".//sm:sitemap/sm:loc", SITEMAP_XML_NS):
-                if node.text:
-                    children.append(node.text.strip())
+            for entry in root.findall("sm:sitemap", SITEMAP_XML_NS):
+                node = entry.find("sm:loc", SITEMAP_XML_NS)
+                if node is None or not node.text or not node.text.strip():
+                    raise ValueError("Sitemap index entry has no location")
+                children.append(node.text.strip())
             return SitemapDocument(url=url, kind="sitemap_index", children=children)
 
         urls: list[SitemapUrl] = []
-        for url_node in root.findall(".//sm:url", SITEMAP_XML_NS):
+        for url_node in root.findall("sm:url", SITEMAP_XML_NS):
             loc_node = url_node.find("sm:loc", SITEMAP_XML_NS)
-            if loc_node is None or not loc_node.text:
-                continue
+            if loc_node is None or not loc_node.text or not loc_node.text.strip():
+                raise ValueError("Sitemap URL entry has no location")
             hreflangs = []
             for alt in url_node.findall("xhtml:link", SITEMAP_XHTML_NS):
                 if alt.get("rel") != "alternate":
