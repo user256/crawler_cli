@@ -223,9 +223,41 @@ async def test_open_crawl_default_limit_is_safe_bound_and_saves_metadata(tmp_pat
     assert summary["crawled_count"] == 200
     assert summary["frontier_coverage"]["frontier_drained"] is True
     assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 1
+    assert job.crawl_run_status == "complete_with_errors"
     assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 200
     assert store.saved_metadata["crawl_open"]["crawled_count"] == 200
+
+
+@pytest.mark.asyncio
+async def test_frontier_summary_reports_offhost_and_failed_admission(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+
+    class FailingLinkStore(FakeStore):
+        async def enqueue_frontier(self, frontier_data, *, source=None, source_detail=None):
+            if source == "link":
+                raise RuntimeError("injected enqueue failure")
+            return await super().enqueue_frontier(frontier_data, source=source, source_detail=source_detail)
+
+    url = "https://example.com/"
+    store = FailingLinkStore()
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False, discover_sitemaps=False), store=store)
+    engine.backend = FakeBackend({url: '<a href="/lost">x</a><a href="https://other.example/x">offsite</a>'})
+    job = await engine.crawl_open([url], max_urls=0)
+    assert job.frontier_coverage["enqueue_failed_batches"] == 1
+    assert job.frontier_coverage["observed_static_offhost_exclusions"] == 1
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
+async def test_noncomplete_page_cannot_produce_complete_run():
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False, discover_sitemaps=False), store=FakeStore())
+    engine.backend = FakeBackend({url: "<html></html>"})  # Unknown backend: no trusted raw baseline.
+    job = await engine.crawl_open([url], max_urls=0)
+    assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 1
+    assert job.crawl_run_status == "complete_with_errors"
 
 
 @pytest.mark.asyncio
@@ -763,11 +795,12 @@ async def test_request_stop_drains_crawl_many():
 
 
 @pytest.mark.asyncio
-async def test_open_crawl_jsonl_includes_skipped_results(tmp_path):
+async def test_open_crawl_jsonl_includes_skipped_results(tmp_path, monkeypatch):
     """Robots-blocked results must appear in the JSONL file (ticket-068).
 
     The summary line's blocked_count must reconcile with the actual lines.
     """
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     pages = {
         "https://example.com/": "<html><body>ok</body></html>",
         "https://example.com/blocked": "<html><body>never fetched</body></html>",
@@ -800,6 +833,7 @@ async def test_open_crawl_jsonl_includes_skipped_results(tmp_path):
     assert len(blocked_lines) == 1, "blocked result missing from JSONL file"
     assert summary["blocked_count"] == len(blocked_lines)
     assert summary["frontier_coverage"]["noncomplete_static_inventory_pages"] == 1
+    assert job.crawl_run_status == "complete_with_errors"
     assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
 
 

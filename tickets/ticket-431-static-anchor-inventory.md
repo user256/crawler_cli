@@ -15,3 +15,9 @@ The producer must leave the static inventory unavailable when challenge
 detection is disabled: an HTTP 200 interstitial is not proof of a source page.
 This does not guarantee detection of every possible challenge; review and
 end-to-end evidence remain required.
+
+Kimi's independent review of `4801ed0` found incomplete pages and failed
+frontier admission could still report a complete run, and off-host exclusions
+were absent from omission signals. It also found unrecognised browser backends
+could certify rendered output. Remediation is in progress; exact-head review
+and release/Portal integration remain outstanding.

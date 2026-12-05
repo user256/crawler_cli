@@ -1062,8 +1062,12 @@ records session-only observed link-candidate occurrences omitted at the page
 limit (which can include duplicates or previously queued URLs), exclusions
 observed by frontier scope checks, failed enqueue batches, pages without a
 complete static inventory, interruptions, refresh skips and budget stops.
-Host filtering occurs before frontier scope checks; sitemap discovery can stop
-early or omit entries, so those counts are not an exhaustive omission census.
+Host filtering occurs before frontier scope checks. A separate
+`observed_static_offhost_exclusions` count records retained per-page static
+destinations excluded by host policy; unavailable or partial inventories and
+sitemap discovery can omit entries, so these counts are not an exhaustive
+omission census. Known admission failures, limits, noncomplete page inventories
+or pending frontier rows produce `complete_with_errors`, not `complete`.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 Resumed output contains this session's observations, not a complete run history.
 List crawls and older artifacts do not provide this summary.

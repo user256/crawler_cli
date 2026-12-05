@@ -1315,6 +1315,15 @@ class CrawlEngine:
                 for result in results
                 if not result.static_link_inventory or result.static_link_inventory.get("state") != "complete"
             )
+            # Frontier extraction has already discarded disallowed hosts.
+            # Count retained static destinations separately; partial inventories
+            # can still undercount, and the metric is not a whole-site census.
+            observed_offhost_exclusions = sum(
+                1
+                for result in results
+                for destination in (result.static_link_inventory or {}).get("destinations", [])
+                if self.config.same_host_only and not self.config.is_host_allowed(destination, seeds)
+            )
             job.frontier_coverage = {
                 "version": "frontier-coverage/1",
                 "scope_coverage": "unknown",
@@ -1327,6 +1336,7 @@ class CrawlEngine:
                 "frontier_done": done_count,
                 "link_candidate_occurrences_omitted_by_limit": budget_omitted_candidates,
                 "scope_excluded_candidate_occurrences": scope_excluded_candidates,
+                "observed_static_offhost_exclusions": observed_offhost_exclusions,
                 "enqueue_failed_batches": enqueue_failed_batches,
                 "noncomplete_static_inventory_pages": noncomplete_pages,
                 "sitemap_coverage": "unknown"
@@ -1368,7 +1378,8 @@ class CrawlEngine:
                 else "partial_budget_exhausted"
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
-                if job.persist_error_count or job.frontier_mark_done_error_count
+                if (job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
+                    or budget_omitted_candidates or noncomplete_pages or queued_count or pending_count)
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status
