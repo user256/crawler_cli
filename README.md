@@ -1072,6 +1072,9 @@ or pending frontier rows produce `complete_with_errors`, not `complete`.
 before the discovery work is exhausted marks the run incomplete even when the
 unvisited documents might not contain any new URLs. Exceeding the configured
 sitemap nesting or URL limits also marks discovery incomplete.
+`sitemap_discovery_failed` marks fetch failures, truncated or unparseable
+documents, and non-success responses from explicitly declared or indexed
+sitemaps. A missing guessed well-known sitemap alone is not a failure.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 Resumed output contains this session's observations, not a complete run history;
 until prior-session evidence can be reconciled it reports `complete_with_errors`.

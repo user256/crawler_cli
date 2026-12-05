@@ -66,6 +66,7 @@ def resolve_crawl_exit_code(
         or coverage.get("link_candidate_occurrences_omitted_by_limit", 0)
         or coverage.get("enqueue_failed_batches", 0)
         or coverage.get("sitemap_discovery_limited") is True
+        or coverage.get("sitemap_discovery_failed") is True
         or coverage.get("noncomplete_static_inventory_pages", 0)):
         return EXIT_FAILURE
     if job.persist_error_count and not allow_persist_failures:

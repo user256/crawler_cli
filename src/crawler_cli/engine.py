@@ -765,7 +765,7 @@ class CrawlEngine:
         self,
         seeds: list[str],
         limit: int,
-    ) -> tuple[list[tuple[str, int, str | None, float]], bool]:
+    ) -> tuple[list[tuple[str, int, str | None, float]], bool, bool]:
         """Fetch robots.txt + well-known sitemaps, parse them, enqueue URLs.
 
         Applies the same host-scope, URL-safety, frontier-budget, and
@@ -775,6 +775,7 @@ class CrawlEngine:
         parser = SitemapParser()
         rejects: list[tuple[str, str]] = []
         limited = False
+        failed = False
         for seed in seeds:
             # 1. robots.txt sitemap directives
             robots_sitemaps = await self._robots.sitemaps(seed)
@@ -854,7 +855,14 @@ class CrawlEngine:
                 batch = to_fetch_now[i : i + fetch_limit]
                 batch_results = await asyncio.gather(*[_fetch_one(sm_url, sk, depth) for sm_url, sk, depth in batch])
                 for sm_url, source_kind, depth, response in batch_results:
-                    if response is None or response.status != 200:
+                    if response is None:
+                        failed = True
+                        continue
+                    if response.status != 200:
+                        # Guessed well-known locations may legitimately be
+                        # absent; explicitly listed sitemaps may not.
+                        if source_kind == "robots_sitemap" or depth > 0:
+                            failed = True
                         continue
                     try:
                         doc = parser.parse(sm_url, response.body, response.headers.get("Content-Type"))
@@ -862,6 +870,7 @@ class CrawlEngine:
                         # A single malformed/truncated sitemap must not abort the
                         # whole crawl; skip it and continue with the others.
                         logger.warning("Skipping unparseable sitemap %s: %s", sm_url, exc)
+                        failed = True
                         continue
                     if doc.kind == "sitemap_index":
                         for child in doc.children:
@@ -942,7 +951,7 @@ class CrawlEngine:
         if hreflang_data and self.store is not None:
             await self.store.persist_sitemap_hreflang_bulk(hreflang_data)
 
-        return frontier_data, limited
+        return frontier_data, limited, failed
 
     def _log_browser_runtime(self) -> None:
         runtime = self._build_browser_runtime()
@@ -1115,6 +1124,7 @@ class CrawlEngine:
 
         seed_scope_excluded = 0
         sitemap_limited = False
+        sitemap_failed = False
         if not resume:
             # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching)
             seed_enqueue = [
@@ -1127,7 +1137,7 @@ class CrawlEngine:
             if seed_enqueue:
                 await self._enqueue_frontier(seed_enqueue, source="seed")
             if self.config.discover_sitemaps and not self.config.skip_sitemaps:
-                _, sitemap_limited = await self._discover_and_enqueue_sitemaps(seeds, limit)
+                _, sitemap_limited, sitemap_failed = await self._discover_and_enqueue_sitemaps(seeds, limit)
         else:
             # Resume: reset stale pending items back to queued
             reset_count = await self.store.frontier_reset_all_pending_to_queued()
@@ -1391,6 +1401,7 @@ class CrawlEngine:
                 if self.config.discover_sitemaps and not self.config.skip_sitemaps
                 else "not_requested",
                 "sitemap_discovery_limited": sitemap_limited,
+                "sitemap_discovery_failed": sitemap_failed,
                 "refresh_skipped_count": self._refresh_skipped,
                 "interrupted": interrupted,
                 "budget_stop_reason": job.budget_stop_reason,
@@ -1428,7 +1439,7 @@ class CrawlEngine:
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
                 if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
-                    or budget_omitted_candidates or sitemap_limited or noncomplete_pages or queued_count or pending_count)
+                    or budget_omitted_candidates or sitemap_limited or sitemap_failed or noncomplete_pages or queued_count or pending_count)
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status

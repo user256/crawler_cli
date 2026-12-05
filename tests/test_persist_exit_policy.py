@@ -235,6 +235,7 @@ def test_resolve_crawl_exit_code_precedence():
         {"link_candidate_occurrences_omitted_by_limit": 1},
         {"enqueue_failed_batches": 1},
         {"sitemap_discovery_limited": True},
+        {"sitemap_discovery_failed": True},
         {"noncomplete_static_inventory_pages": 1},
         {"resumed": True},
     ):
