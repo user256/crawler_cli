@@ -103,6 +103,18 @@ def _rel_tokens(value: object) -> list[str]:
 _LEADING_DIGITS = re.compile(r"[\t\n\f\r ]*\+?([0-9]+)")
 
 
+def normalize_empty_path(url: str) -> str:
+    """Give an http(s) URL with no path the root path: ``https://h`` -> ``https://h/`` (B3).
+
+    The two forms are the same resource; storing both splits the homepage
+    into two pages, one of which then looks like an orphan.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.path:
+        return parsed._replace(path="/").geturl()
+    return url
+
+
 def _positive_int(value: object) -> int | None:
     """Parse an HTML dimension attribute the way browsers do (B1).
 
@@ -486,7 +498,7 @@ def extract_links(
         link_host = parsed.netloc.lower()
         if effective_allowed is not None and link_host not in effective_allowed:
             continue
-        normalized = parsed._replace(fragment="").geturl()
+        normalized = normalize_empty_path(parsed._replace(fragment="").geturl())
         if normalized in seen:
             continue
         seen.add(normalized)

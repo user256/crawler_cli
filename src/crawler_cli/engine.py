@@ -40,7 +40,7 @@ from .css_urls import (
 )
 from .custom_extract import CustomExtractor
 from .detection import CMSDetector, AnalyticsDetector
-from .extract import extract_links, extract_page_data, parse_html
+from .extract import extract_links, extract_page_data, normalize_empty_path, parse_html
 from .hashing import main_content_fingerprint, sha256_hash, simhash64
 from .javascript_urls import (
     InlineJavaScript,
@@ -1352,7 +1352,7 @@ class CrawlEngine:
         return await self.store.enqueue_frontier(frontier_data, source=source, source_detail=source_detail)
 
     async def crawl_list(self, urls: Iterable[str], *, save_to: str | None = None) -> CrawlJobResult:
-        seed_urls = list(urls)
+        seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
         self._log_browser_runtime()
         results = await self.crawl_many(seed_urls, save_to=None)
         job = CrawlJobResult(
@@ -1996,10 +1996,13 @@ class CrawlEngine:
         # probe first, not a burst of sitemap fetches (ticket 261).
         await self._calibrate_adaptive_rate(seeds)
         if not resume:
-            # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching)
+            # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching).
+            # The run's config keeps the seeds as given (its hash decides resume
+            # compatibility); the frontier gets ``https://host/`` for
+            # ``https://host`` so the homepage is stored once (B3).
             seed_enqueue = [
-                (url, 0, None, self._priority_score(url, 0))
-                for url in seeds
+                (normalize_empty_path(url), 0, None, self._priority_score(url, 0))
+                for url in dict.fromkeys(seeds)
                 if url not in archive_seed_urls and self.config.should_crawl_url(url)
             ]
             archive_enqueue = [

@@ -2133,3 +2133,28 @@ async def test_redirect_snapshot_records_first_hop_status(store: AsyncpgStore) -
                WHERE s.run_id = 'redir-run' AND u.url = 'https://redir.example/old'"""
         )
     assert dict(row) == {"initial_status_code": 301, "final_status_code": 200, "final_url": "https://redir.example/new"}
+
+
+@pytest.mark.asyncio
+async def test_bare_host_seed_stores_homepage_once(store: AsyncpgStore) -> None:
+    """B3: seeding ``https://host`` must not store the homepage twice."""
+    pages = {
+        "https://bare.example/": "<html><body><a href='https://bare.example'>Home</a><a href='/a'>A</a></body></html>",
+        "https://bare.example/a": "<html><body><a href='https://bare.example'>Home</a></body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://bare.example"], max_urls=10, run_id="bare-run")
+    async with store.pool.acquire() as conn:
+        urls = [
+            row["url"]
+            for row in await conn.fetch(
+                "SELECT u.url FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id"
+                " WHERE s.run_id = 'bare-run' ORDER BY u.url"
+            )
+        ]
+    assert urls == ["https://bare.example/", "https://bare.example/a"]
+    assert await CrawlReports(store, run_id="bare-run").orphan_pages() == []

@@ -34,3 +34,28 @@ def test_missing_dimensions_are_not_invalid():
     soup = BeautifulSoup('<img src="/a.jpg" alt="A">', "html.parser")
     [image] = extract_image_references(soup, "https://e.test/")
     assert (image.width, image.height, image.dimension_invalid) == (None, None, False)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("https://e.test", "https://e.test/"),
+        ("https://e.test?x=1", "https://e.test/?x=1"),
+        ("https://e.test/", "https://e.test/"),
+        ("https://e.test/a", "https://e.test/a"),
+        ("mailto:a@e.test", "mailto:a@e.test"),
+    ],
+)
+def test_empty_path_becomes_root(raw, expected):
+    """B3: ``https://host`` and ``https://host/`` are one page."""
+    from crawler_cli.extract import normalize_empty_path
+
+    assert normalize_empty_path(raw) == expected
+
+
+def test_links_to_bare_host_are_stored_with_root_path():
+    from crawler_cli.extract import extract_links
+
+    html = '<a href="https://e.test">Home</a><a href="/">Home again</a>'
+    links = extract_links(html, "https://e.test/page")
+    assert [link.href for link in links] == ["https://e.test/"]
