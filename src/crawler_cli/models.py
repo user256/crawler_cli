@@ -126,6 +126,8 @@ class ImageReference:
     height: int | None = None
     loading: str | None = None
     xpath: str = ""
+    dimension_invalid: bool = False
+    """A width/height attribute is present but not a whole number, e.g. ``"1125.0"`` (B1)."""
 
 
 @dataclass(slots=True)

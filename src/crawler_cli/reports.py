@@ -1286,7 +1286,8 @@ class CrawlReports:
             CROSS JOIN LATERAL jsonb_array_elements(s.images_json) image
             CROSS JOIN LATERAL (VALUES
               ('missing_alt_attribute', COALESCE((image ->> 'alt_present')::BOOLEAN, FALSE) = FALSE),
-              ('missing_dimensions', image ->> 'width' IS NULL OR image ->> 'height' IS NULL)
+              ('missing_dimensions', image ->> 'width' IS NULL OR image ->> 'height' IS NULL),
+              ('invalid_dimension_value', COALESCE((image ->> 'dimension_invalid')::BOOLEAN, FALSE))
             ) AS issue(name, applies)
             WHERE s.run_id = $1 AND issue.applies
             ORDER BY u.url, image ->> 'url', issue

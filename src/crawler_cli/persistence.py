@@ -2740,6 +2740,7 @@ class AsyncpgStore:
                     "height": image.height,
                     "loading": image.loading,
                     "xpath": image.xpath,
+                    "dimension_invalid": image.dimension_invalid,
                 }
                 for image in extracted.image_references
                 if image.url
