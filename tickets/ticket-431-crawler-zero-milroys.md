@@ -1,6 +1,6 @@
 # Ticket 431: crawler zero — false positives found on the Milroy's of Soho baseline
 
-**Status:** in review · **Priority:** P1 · **Branch:** `fix/crawler-zero` · **Builder:** Claude Opus 5.5
+**Status:** merged (#124, `683df9c`); hub-pages definition deferred · **Priority:** P1 · **Branch:** `fix/crawler-zero` · **Builder:** Claude Opus 5.5
 
 Source: `Clients/Milroys/reports/2026-12-08-baseline/crawler-zero.md` §B (B1–B12), reproduced on
 `feature/technical-audit-183` @ 047ae67. Goal: every report row on a signed Shopify crawl is a real site issue.
