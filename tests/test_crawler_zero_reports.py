@@ -95,7 +95,7 @@ class FeatureReports(CrawlReports):
 
     async def _fetch(self, query, *args):
         self.queries.append(query)
-        if "EXISTS" in query:
+        if "AS present" in query:
             return [{"present": self.present}]
         return [{"url": "https://e.test/"}]
 

@@ -2298,3 +2298,38 @@ async def test_resuming_a_legacy_run_marks_every_collector_mixed(store: AsyncpgS
         "content_hashing": False,
     }
     assert run["config"]["collected_features_mixed"] == ["analytics_detection", "content_hashing", "web_vitals"]
+
+
+@pytest.mark.asyncio
+async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgStore) -> None:
+    """Live Milroy's run: agents.md / sitemap.xml and a redirect source are not pages missing analytics."""
+
+    class MixedBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            if url.endswith("/agents.md"):
+                return FetchResponse(url, url, 200, {"Content-Type": "text/markdown"}, b"# agents", "# agents")
+            if url.endswith("/old"):
+                response = await super().fetch("https://mixed.example/")
+                response.requested_url = url
+                response.redirect_chain = [{"url": url, "status": 301}]
+                return response
+            return await super().fetch(url)
+
+    tag = "<script>gtag('config', 'G-ABC123');</script>"
+    pages = {"https://mixed.example/": f"<html><head>{tag}</head><body><a href='/agents.md'>a</a></body></html>"}
+    engine = CrawlEngine(
+        CrawlConfig(
+            max_concurrency=1,
+            default_open_crawl_limit=10,
+            discover_sitemaps=False,
+            respect_robots_txt=False,
+            analytics_detection=True,
+        ),
+        store=store,
+    )
+    engine.backend = MixedBackend(pages)
+    await engine.crawl_open(["https://mixed.example/", "https://mixed.example/old"], max_urls=10, run_id="mixed-run")
+    reports = CrawlReports(store, run_id="mixed-run")
+    assert await reports.pages_missing_analytics() == []
+    assert await reports.pages_missing_expected_id("G-ABC123") == []
+    assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}

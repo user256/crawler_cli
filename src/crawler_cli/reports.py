@@ -37,6 +37,15 @@ _LINK_CANONICAL = re.compile(r"<([^>]+)>[^,]*\brel\s*=\s*[\"']?canonical\b", re.
 _SOFT_404_SIGNATURE = re.compile(r"\b(?:404|page\s+not\s+found|not\s+found|error\s+page)\b", re.IGNORECASE)
 _H1 = re.compile(r"<h1\b[^>]*>(.*?)</h1\s*>", re.IGNORECASE | re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
+# A snapshot whose response is an HTML page: images, Markdown, XML and other
+# non-HTML responses are not pages for page reports (B5).
+HTML_RESPONSE_SQL = (
+    "NOT EXISTS (SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{}'::jsonb)) header "
+    "WHERE lower(header.key) = 'content-type' AND header.value !~* 'html')"
+)
+# The snapshot is the page itself, not a redirect to another URL.
+NOT_REDIRECTED_SQL = "(s.final_url_id IS NULL OR s.final_url_id = s.url_id)"
+
 # Minimum main-content words for a page to take part in near-duplicate pairs (B12).
 NEAR_DUPLICATE_MIN_WORDS = 50
 
@@ -655,7 +664,9 @@ class CrawlReports:
                    s.render_discovery_attempted, s.render_discovery_complete,
                    s.final_status_code, s.overall_indexable, s.canonical_urls_json
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + """
             ORDER BY u.url
             """,
             run_id,
@@ -761,10 +772,7 @@ class CrawlReports:
             WHERE s.run_id = $1
               -- Indexability is a page question: leave images and other
               -- non-HTML responses out (B5).
-              AND NOT EXISTS (
-                  SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{{}}'::jsonb)) header
-                  WHERE lower(header.key) = 'content-type' AND header.value !~* 'html'
-              )
+              AND {HTML_RESPONSE_SQL}
             ORDER BY u.url
             """,
             run_id,
@@ -1659,7 +1667,11 @@ class CrawlReports:
                 SELECT u.url
                 FROM page_run_snapshots s
                 JOIN urls u ON u.id = s.url_id
-                WHERE s.run_id = $1 AND u.kind = 'html'
+                WHERE s.run_id = $1 AND u.kind = 'html' AND """
+                + HTML_RESPONSE_SQL
+                + " AND "
+                + NOT_REDIRECTED_SQL
+                + """
                   AND NOT EXISTS (
                       SELECT 1
                       FROM jsonb_array_elements(s.analytics_json) hit
@@ -1675,7 +1687,11 @@ class CrawlReports:
             SELECT u.url
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + " AND "
+            + NOT_REDIRECTED_SQL
+            + """
               AND jsonb_array_length(s.analytics_json) = 0
             ORDER BY u.url
             """,
@@ -1690,7 +1706,11 @@ class CrawlReports:
             SELECT u.url
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + " AND "
+            + NOT_REDIRECTED_SQL
+            + """
               AND NOT EXISTS (
                   SELECT 1
                   FROM jsonb_array_elements(s.analytics_json) hit
