@@ -24,3 +24,18 @@ Contracts: no file under `tests/contract/` changed by B1–B12 (artifact `image_
 whole-page hash are unchanged). B9 brings 047ae67's deliberate `compare_urls` and run-metadata contract changes.
 
 Live proof and before/after: see `crawler-zero.md` §B.
+
+## QA (independent, Codex `gpt-6.1-terra`)
+
+| Round | Revision | Verdict | Outcome |
+|---|---|---|---|
+| 1 | `59ac86e` | FAIL | 3 P1, 3 P2, 1 P3. Fixed in `8834009`: curl cross-origin redirects drop credentials from every source; `--header`/`--headers-file` need a single scoping host in CSV mode; collectors tracked across resumes (`collected_features_mixed`); legacy runs labelled "inferred" and pre-change hashed runs told to recrawl; `follow_asset_links` in the resume hash when on; orphan `seed` flag compares normalised seeds. **Deferred:** hub-pages still counts per-run discovery parents (all-outlinks would make every page with site-wide nav a hub; needs a definition). Reviewer: deferral acceptable. |
+| 2 | `8834009` | FAIL | 2 P1: Cookie request header kept when scoped cookies set; legacy resumes skipped bookkeeping. Fixed in `f1b51e2`. |
+| 3 | `f1b51e2` | PASS WITH NITS | Nit (scoped cookie kept for destination) covered in `fde1278`. |
+| 4 | `d384599` | see task index | Reviews the post-live-crawl change below. |
+
+Reviewer limits: its sandbox could not bind localhost or reach Postgres, so the full suite and the integration tests were run by the builder only (2,342 passed, 4 skipped).
+
+## Live proof (8 Dec 2026)
+
+Fresh database `milroysofsoho_com_crawler_zero`, two signed crawls (`milroys-zero-1-20261208`, `milroys-zero-2-20261208`, 1,575 URLs each) with identical reports. orphans 1,139 → 12; GA4 on 1,568 pages; near-duplicates 41,516 → 474 (no product pair at 0); `/cdn/` and template empty anchors gone; redirect stored 301 → 200. The live run also showed non-HTML responses (`agents.md`, `sitemap.xml`) and redirect sources in orphans/missing-analytics; fixed in `d384599`. Before/after table: `Clients/Milroys/reports/2026-12-08-baseline/crawler-zero.md` §B.
