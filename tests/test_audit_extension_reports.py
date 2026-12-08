@@ -55,17 +55,17 @@ async def test_near_duplicates_excludes_exact_hashes_and_sorts_by_distance():
             {
                 "url": "https://e.test/a",
                 "content_hash_sha256": "a",
-                "content_hash_simhash": simhash_to_signed(simhash64(first)),
+                "content_main_simhash": simhash_to_signed(simhash64(first)),
             },
             {
                 "url": "https://e.test/a-copy",
                 "content_hash_sha256": "a",
-                "content_hash_simhash": simhash_to_signed(simhash64(first)),
+                "content_main_simhash": simhash_to_signed(simhash64(first)),
             },
             {
                 "url": "https://e.test/b",
                 "content_hash_sha256": "b",
-                "content_hash_simhash": simhash_to_signed(simhash64(near)),
+                "content_main_simhash": simhash_to_signed(simhash64(near)),
             },
         ]
     )

@@ -32,6 +32,9 @@ class FakeStore:
 class FakeReports:
     instances: list["FakeReports"] = []
 
+    async def feature_not_collected(self, feature):
+        return None
+
     def __init__(self, store, run_id=None) -> None:
         self.store = store
         self.run_id = run_id

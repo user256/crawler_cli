@@ -41,7 +41,7 @@ from .css_urls import (
 from .custom_extract import CustomExtractor
 from .detection import CMSDetector, AnalyticsDetector
 from .extract import extract_links, extract_page_data, parse_html
-from .hashing import sha256_hash, simhash64
+from .hashing import main_content_fingerprint, sha256_hash, simhash64
 from .javascript_urls import (
     InlineJavaScript,
     JavaScriptLiteral,
@@ -183,6 +183,14 @@ def _crawl_run_config_snapshot(config: CrawlConfig, seeds: list[str]) -> dict[st
         # existing runs stay resumable.
         snapshot["authorization_scope"] = config.scope_predicate.snapshot()
     return snapshot
+
+
+def _collected_features(config: CrawlConfig) -> dict[str, bool]:
+    return {
+        "analytics_detection": bool(config.analytics_detection),
+        "web_vitals": bool(config.collect_web_vitals),
+        "content_hashing": bool(config.enable_content_hashing),
+    }
 
 
 def _crawl_run_config_hash(snapshot: dict[str, Any]) -> str:
@@ -969,6 +977,8 @@ class CrawlEngine:
                 raw_html = None
                 content_hash_sha256 = None
                 content_hash_simhash = None
+                content_main_simhash = None
+                content_main_word_count = None
                 discovered_links: list[DiscoveredLink] = []
                 javascript_url_candidates: list[JavaScriptUrlCandidate] = []
                 css_url_candidates: list[CssUrlCandidate] = []
@@ -1083,6 +1093,7 @@ class CrawlEngine:
                     if self.config.enable_content_hashing:
                         content_hash_sha256 = sha256_hash(response.text)
                         content_hash_simhash = simhash64(response.text)
+                        content_main_simhash, content_main_word_count = main_content_fingerprint(response.text)
 
                     # Perform CMS detection if enabled and this is HTML content
                     if self._cms_detector is not None:
@@ -1124,6 +1135,8 @@ class CrawlEngine:
                     body_truncation_reason=response.body_truncation_reason,
                     content_hash_sha256=content_hash_sha256,
                     content_hash_simhash=content_hash_simhash,
+                    content_main_simhash=content_main_simhash,
+                    content_main_word_count=content_main_word_count,
                     discovered_links=discovered_links,
                     javascript_url_candidates=javascript_url_candidates,
                     css_url_candidates=css_url_candidates,
@@ -1850,7 +1863,10 @@ class CrawlEngine:
                     selected_run_id,
                     seed_urls=seeds,
                     config_hash=config_hash,
-                    config=snapshot,
+                    # Which optional collectors ran, so reports can say "not
+                    # collected" instead of reporting absent data (B4). Kept
+                    # out of the hash: they do not change the frontier.
+                    config={**snapshot, "collected_features": _collected_features(self.config)},
                     status="running",
                 )
             except ValueError as exc:

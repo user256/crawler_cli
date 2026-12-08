@@ -2460,7 +2460,24 @@ _REPORT_NAMES = (
 )
 
 
+# Reports that only mean something when the run collected an optional feature (B4).
+_REPORT_FEATURES = {
+    "missing-analytics": "analytics_detection",
+    "missing-expected-id": "analytics_detection",
+    "analytics-inventory": "analytics_detection",
+    "cwv": "web_vitals",
+    "near-duplicates": "content_hashing",
+}
+
+
 async def _fetch_report(reports: CrawlReports, name: str, args: argparse.Namespace) -> list[dict[str, object]]:
+    feature = _REPORT_FEATURES.get(name)
+    if feature is not None:
+        reason = await reports.feature_not_collected(feature)
+        if reason is not None:
+            # One marker row rather than a misleading "every page is missing
+            # analytics" (or an empty, falsely clean) report.
+            return [{"status": "not_collected", "reason": reason}]
     if name == "orphans":
         return await reports.orphan_pages()
     if name == "indexability":

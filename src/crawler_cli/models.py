@@ -265,6 +265,9 @@ class CrawlResult:
     body_truncation_reason: BodyTruncationReason | None = None
     content_hash_sha256: str | None = None
     content_hash_simhash: int | None = None
+    content_main_simhash: int | None = None
+    """Simhash of the page's main content only, for near-duplicate reports (B12)."""
+    content_main_word_count: int | None = None
     discovered_links: list[DiscoveredLink] = field(default_factory=list)
     javascript_url_candidates: list[JavaScriptUrlCandidate] = field(default_factory=list)
     css_url_candidates: list[CssUrlCandidate] = field(default_factory=list)

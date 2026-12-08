@@ -93,3 +93,64 @@ def hamming64(a: int, b: int) -> int:
     ua = a + _UINT64 if a < 0 else a
     ub = b + _UINT64 if b < 0 else b
     return (ua ^ ub).bit_count()
+
+
+# Near-duplicate detection (B12): hashing the whole page lets the shared
+# template (header, mega-menu, footer, cookie banner) outweigh the content, so
+# two different products on one theme hash to the same fingerprint. The main
+# content fingerprint hashes only the page's primary content region, as word
+# shingles so shared vocabulary alone does not make pages "near".
+_MAIN_CONTENT_SELECTORS = ("main", "[role=main]", "article", "#MainContent", "#main-content", "#content")
+_BOILERPLATE_TAGS = ("script", "style", "noscript", "template", "svg", "header", "nav", "footer", "aside", "form")
+MAIN_CONTENT_SHINGLE_SIZE = 3
+
+
+def main_content_text(html: str) -> str:
+    """Normalised text of the page's primary content region.
+
+    Picks the first of ``<main>``, ``[role=main]``, ``<article>`` or a common
+    main-content id; falls back to ``<body>``. Header, navigation, footer,
+    asides, forms and non-rendered content are removed either way.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    region = None
+    for selector in _MAIN_CONTENT_SELECTORS:
+        region = soup.select_one(selector)
+        if region is not None:
+            break
+    if region is None:
+        region = soup.body or soup
+    for tag in region.find_all(_BOILERPLATE_TAGS):
+        tag.decompose()
+    return " ".join(region.get_text(" ", strip=True).split())
+
+
+def simhash64_shingles(normalized: str, size: int = MAIN_CONTENT_SHINGLE_SIZE) -> int:
+    """Simhash over overlapping word shingles of already-normalised text."""
+    words = re.findall(r"\w+", normalized.lower())
+    if len(words) < size:
+        return simhash64_of_normalized(normalized)
+    shingles = [" ".join(words[i : i + size]) for i in range(len(words) - size + 1)]
+    return simhash64_of_normalized_tokens(shingles)
+
+
+def simhash64_of_normalized_tokens(tokens: list[str]) -> int:
+    if not tokens:
+        return 0
+    counts = Counter(tokens)
+    vector = [0] * 64
+    for token, weight in counts.items():
+        bits = int.from_bytes(hashlib.md5(token.encode("utf-8")).digest()[:8], byteorder="big", signed=False)
+        for i in range(64):
+            vector[i] += weight if (bits >> i) & 1 else -weight
+    fingerprint = 0
+    for i, score in enumerate(vector):
+        if score >= 0:
+            fingerprint |= 1 << i
+    return fingerprint
+
+
+def main_content_fingerprint(html: str) -> tuple[int, int]:
+    """Return ``(simhash64, word_count)`` of the page's main content."""
+    text = main_content_text(html)
+    return simhash64_shingles(text), len(re.findall(r"\w+", text))

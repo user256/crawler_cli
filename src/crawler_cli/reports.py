@@ -37,6 +37,20 @@ _LINK_CANONICAL = re.compile(r"<([^>]+)>[^,]*\brel\s*=\s*[\"']?canonical\b", re.
 _SOFT_404_SIGNATURE = re.compile(r"\b(?:404|page\s+not\s+found|not\s+found|error\s+page)\b", re.IGNORECASE)
 _H1 = re.compile(r"<h1\b[^>]*>(.*?)</h1\s*>", re.IGNORECASE | re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
+# Minimum main-content words for a page to take part in near-duplicate pairs (B12).
+NEAR_DUPLICATE_MIN_WORDS = 50
+
+# Optional per-run collectors (B4): feature -> (CLI flag, snapshot test used
+# for runs that predate ``collected_features`` in the run config).
+RUN_FEATURES: dict[str, tuple[str, str]] = {
+    "analytics_detection": ("--analytics-detection", "jsonb_array_length(s.analytics_json) > 0"),
+    "web_vitals": (
+        "--web-vitals",
+        "(s.lcp_ms IS NOT NULL OR s.cls IS NOT NULL OR s.inp_ms IS NOT NULL)",
+    ),
+    "content_hashing": ("--content-hashing", "s.content_main_simhash IS NOT NULL"),
+}
+
 _HOMEPAGE_PATHS = frozenset({"", "/", "/index.html", "/index.htm", "/index.php"})
 _MAX_CLUSTER_URLS = 50
 
@@ -65,6 +79,8 @@ SNAPSHOT_OPTIONAL_COLUMNS = (
     "total_duration_seconds",
     "ttfb_seconds",
     "variant_kind",
+    "content_main_simhash",
+    "content_main_word_count",
 )
 
 # Capabilities each technical-audit report's SQL needs.  The audit skips a
@@ -85,7 +101,7 @@ TECHNICAL_AUDIT_REPORT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "image-issues": ("images_json",),
     "internal-link-quality": ("canonical_urls_json", "links_json"),
     "tracking-parameter-links": ("links_json",),
-    "near-duplicates": ("content_hash_simhash",),
+    "near-duplicates": ("content_hash_simhash", "content_main_simhash", "content_main_word_count"),
     "internal-authority": ("links_json",),
     "locale-content-alignment": ("content_extracted", "hreflang_json", "run_intent_signatures"),
     "render-attempts": (
@@ -1357,34 +1373,71 @@ class CrawlReports:
                 findings.append({**row, "tracking_parameters": ",".join(tracking)})
         return findings
 
-    async def near_duplicates(self, threshold: int = 4, limit: int = 5000) -> list[dict[str, object]]:
-        """Near-duplicate indexable pages using persisted 64-bit SimHash."""
+    async def near_duplicates(
+        self, threshold: int = 4, limit: int = 5000, min_words: int = NEAR_DUPLICATE_MIN_WORDS
+    ) -> list[dict[str, object]]:
+        """Near-duplicate indexable pages by their main-content SimHash (B12).
+
+        Uses the main-content fingerprint, not the whole-page one, so a shared
+        template cannot make different pages look alike. Pages whose main
+        content has fewer than ``min_words`` words are left out: a thin page is
+        a thin-content issue, and its fingerprint is too short to compare.
+        Exact whole-page duplicates (equal SHA-256) are not repeated here.
+        """
         run_id = await self._run_id()
         rows = await self._fetch(
             """
-            SELECT u.url, s.content_hash_sha256, s.content_hash_simhash
+            SELECT u.url, s.content_hash_sha256, s.content_main_simhash, s.content_main_word_count
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             WHERE s.run_id = $1 AND s.overall_indexable = TRUE
-              AND s.content_hash_simhash IS NOT NULL
+              AND s.content_main_simhash IS NOT NULL
+              AND COALESCE(s.content_main_word_count, 0) >= $3
             ORDER BY u.url LIMIT $2
             """,
             run_id,
             limit,
+            min_words,
         )
         findings: list[dict[str, object]] = []
         for index, left in enumerate(rows):
             for right in rows[index + 1 :]:
-                if left["content_hash_sha256"] == right["content_hash_sha256"]:
+                if left["content_hash_sha256"] and left["content_hash_sha256"] == right["content_hash_sha256"]:
                     continue
                 distance = hamming64(
-                    int(cast(int, left["content_hash_simhash"])),
-                    int(cast(int, right["content_hash_simhash"])),
+                    int(cast(int, left["content_main_simhash"])),
+                    int(cast(int, right["content_main_simhash"])),
                 )
                 if distance <= threshold:
                     findings.append(
                         {"url": left["url"], "near_duplicate_url": right["url"], "simhash_distance": distance}
                     )
         return sorted(findings, key=lambda row: (row["simhash_distance"], row["url"], row["near_duplicate_url"]))
+
+    async def feature_not_collected(self, feature: str) -> str | None:
+        """Why ``feature`` was not collected for the selected run, or ``None`` if it was (B4).
+
+        Runs record ``collected_features`` in their config. Older runs did not,
+        so for them the answer is inferred from the snapshots: a feature with
+        no value on any page of the run was not collected.
+        """
+        if feature not in RUN_FEATURES:
+            raise ValueError(f"unknown run feature: {feature}")
+        flag, column_test = RUN_FEATURES[feature]
+        run_id = await self._run_id()
+        run = await self.store.get_crawl_run(run_id)
+        config = run.get("config") if isinstance(run, dict) else None
+        features = config.get("collected_features") if isinstance(config, dict) else None
+        if isinstance(features, dict) and feature in features:
+            collected = bool(features[feature])
+        else:
+            rows = await self._fetch(
+                f"SELECT EXISTS (SELECT 1 FROM page_run_snapshots s WHERE s.run_id = $1 AND {column_test}) AS present",
+                run_id,
+            )
+            collected = bool(rows and rows[0]["present"])
+        if collected:
+            return None
+        return f"not collected: run {run_id} was crawled without {flag}"
 
     async def internal_authority(self) -> list[dict[str, object]]:
         """PageRank-like relative authority over indexable run-scoped pages."""
