@@ -103,6 +103,11 @@ def _rel_tokens(value: object) -> list[str]:
 _LEADING_DIGITS = re.compile(r"[\t\n\f\r ]*\+?([0-9]+)")
 
 
+def in_template(tag: Tag) -> bool:
+    """True when *tag* sits inside a ``<template>`` element, whose content is never rendered."""
+    return tag.find_parent("template") is not None
+
+
 def normalize_empty_path(url: str) -> str:
     """Give an http(s) URL with no path the root path: ``https://h`` -> ``https://h/`` (B3).
 
@@ -490,6 +495,9 @@ def extract_links(
     links: list[DiscoveredLink] = []
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
+        if in_template(anchor):
+            # <template> content is inert: never rendered, not a link (B6).
+            continue
         raw_href = anchor["href"].strip()
         original_href = urljoin(base_url, raw_href)
         parsed = urlparse(original_href)

@@ -2186,3 +2186,23 @@ async def test_asset_links_are_recorded_not_fetched(store: AsyncpgStore) -> None
     await engine.crawl_open(["https://assets.example/"], max_urls=10, run_id="assets-run")
     assert sorted(fetched) == sorted(pages)
     assert not any("/cdn/" in url for url in fetched)
+
+
+@pytest.mark.asyncio
+async def test_internal_link_quality_ignores_external_links(store: AsyncpgStore) -> None:
+    """B6: external outbound links stay inventory, not internal link-quality rows."""
+    pages = {
+        "https://ilq.example/": (
+            "<html><body><a href='https://giftnote.com/x'></a>"
+            "<a href='/a'></a></body></html>"
+        ),
+        "https://ilq.example/a": "<html><body><a href='/'>Home</a></body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://ilq.example/"], max_urls=10, run_id="ilq-run")
+    rows = await CrawlReports(store, run_id="ilq-run").internal_link_quality()
+    assert {(row["target_url"], row["issue"]) for row in rows} == {("https://ilq.example/a", "empty_anchor")}

@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse
 from .amp import urls_match
 from bs4 import BeautifulSoup
 
-from .extract import generate_xpath, parse_html, wraps_heading
+from .extract import generate_xpath, in_template, parse_html, wraps_heading
 from .hashing import hamming64
 from .html_audit import canonical_targets, inspect_stored_html
 from .hreflang_audit import hreflang_facts
@@ -295,7 +295,7 @@ def _heading_wrapping_links(url: str, soup: BeautifulSoup, base_url: str | None 
     base_host = urlparse(base).netloc.casefold()
     rows: list[dict[str, object]] = []
     for anchor in soup.find_all("a", href=True):
-        if not wraps_heading(anchor):
+        if in_template(anchor) or not wraps_heading(anchor):
             continue
         parsed = urlparse(urljoin(base, str(anchor.get("href", "")).strip()))
         if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != base_host:
@@ -334,6 +334,8 @@ def _empty_anchor_page_row(url: str, html: str, soup: BeautifulSoup | None = Non
     empty: list[dict[str, object]] = []
     truncated = False
     for anchor in soup.find_all("a", href=True):
+        if in_template(anchor):
+            continue
         target_url = urljoin(url, str(anchor.get("href", "")).strip())
         parsed = urlparse(target_url)
         if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != source_host:
@@ -1320,6 +1322,10 @@ class CrawlReports:
                 JOIN urls source ON source.id = snapshot.url_id
                 CROSS JOIN LATERAL jsonb_array_elements(snapshot.links_json) link
                 WHERE snapshot.run_id = $1
+                  -- Internal links only: links_json also keeps external
+                  -- outbound links as inventory (B6).
+                  AND lower(substring(link ->> 'href' FROM '^https?://([^/?#]+)'))
+                      = lower(substring(source.url FROM '^https?://([^/?#]+)'))
             ),
             states AS (
                 SELECT edges.*, target.final_status_code AS target_status,

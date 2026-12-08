@@ -85,3 +85,18 @@ def test_follow_asset_links_flag_maps_into_config():
     assert _build_config(args).follow_asset_links is True
     args = _build_parser().parse_args(["crawl", "https://e.test/"])
     assert _build_config(args).follow_asset_links is False
+
+
+def test_links_inside_template_are_not_links():
+    """B6: <template> content is inert, so its anchors are neither links nor empty anchors."""
+    from crawler_cli.extract import extract_links
+    from crawler_cli.reports import _empty_anchor_page_row
+
+    html = (
+        "<a href='/real'>Real</a>"
+        "<div><template><a href='/hidden'></a><a href='https://giftnote.com/x'></a></template></div>"
+    )
+    links = extract_links(html, "https://e.test/", same_host_only=False)
+    assert [link.href for link in links] == ["https://e.test/real"]
+    row = _empty_anchor_page_row("https://e.test/", html)
+    assert row["empty_anchors"] == []
