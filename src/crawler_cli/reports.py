@@ -99,6 +99,7 @@ TECHNICAL_AUDIT_REPORT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     ),
     "schema-compatibility": ("schema_json",),
     "image-issues": ("images_json",),
+    "image-issues-summary": ("images_json",),
     "internal-link-quality": ("canonical_urls_json", "links_json"),
     "tracking-parameter-links": ("links_json",),
     "near-duplicates": ("content_hash_simhash", "content_main_simhash", "content_main_word_count"),
@@ -1302,6 +1303,37 @@ class CrawlReports:
             """,
             run_id,
         )
+
+    async def image_issues_summary(self) -> list[dict[str, object]]:
+        """``image-issues`` grouped by image and issue, with a page count (B7).
+
+        ``image-issues`` has one row per image per page, so a theme image
+        repeated on every page drowns the report; this view has one row each.
+        """
+        rows = await self.image_issues()
+        groups: dict[tuple[str, str], dict[str, object]] = {}
+        for row in rows:
+            key = (str(row.get("image_url")), str(row.get("issue")))
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = {
+                    "image_url": key[0],
+                    "issue": key[1],
+                    "page_count": 0,
+                    "example_page": row.get("source_url"),
+                    "width": row.get("width"),
+                    "height": row.get("height"),
+                    "_pages": set(),
+                }
+            pages = cast(set[str], group["_pages"])
+            pages.add(str(row.get("source_url")))
+        summary = []
+        for group in groups.values():
+            pages = cast(set[str], group.pop("_pages"))
+            group["page_count"] = len(pages)
+            group["example_page"] = min(pages)
+            summary.append(group)
+        return sorted(summary, key=lambda row: (-int(cast(int, row["page_count"])), str(row["issue"]), str(row["image_url"])))
 
     async def internal_link_quality(self) -> list[dict[str, object]]:
         """Internal links carrying weak crawl or consolidation signals, one row per issue.

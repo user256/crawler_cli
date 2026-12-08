@@ -202,6 +202,10 @@ class FakeReports:
         self.calls.append(("image-issues", {}))
         return []
 
+    async def image_issues_summary(self):
+        self.calls.append(("image-issues-summary", {}))
+        return []
+
     async def internal_link_quality(self):
         self.calls.append(("internal-link-quality", {}))
         return []

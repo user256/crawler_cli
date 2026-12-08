@@ -2464,6 +2464,7 @@ _REPORT_NAMES = (
     "missing-expected-id",
     "schema-compatibility",
     "image-issues",
+    "image-issues-summary",
     "internal-link-quality",
     "tracking-parameter-links",
     "near-duplicates",
@@ -2541,6 +2542,8 @@ async def _fetch_report(reports: CrawlReports, name: str, args: argparse.Namespa
         return await reports.schema_compatibility()
     if name == "image-issues":
         return await reports.image_issues()
+    if name == "image-issues-summary":
+        return await reports.image_issues_summary()
     if name == "internal-link-quality":
         return await reports.internal_link_quality()
     if name == "tracking-parameter-links":
