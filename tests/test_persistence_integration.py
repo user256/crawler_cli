@@ -2069,3 +2069,41 @@ async def test_source_reconciliation_inventory_is_run_scoped(store: AsyncpgStore
         linked: "unmapped_in_sitemap",
         orphan: "sitemap_orphan",
     }
+
+
+@pytest.mark.asyncio
+async def test_second_crawl_in_same_database_reports_its_own_link_graph(store: AsyncpgStore) -> None:
+    """B10: a second run of the same site must not report every page as an orphan."""
+    pages = {
+        "https://zero.example/": "<html><body><a href='/a'>A</a><a href='/b'>B</a></body></html>",
+        "https://zero.example/a": "<html><body><a href='/'>Home</a><a href='/b'>B</a></body></html>",
+        "https://zero.example/b": "<html><body><a href='/a'>A</a></body></html>",
+    }
+    config = CrawlConfig(
+        max_concurrency=1,
+        default_open_crawl_limit=10,
+        discover_sitemaps=False,
+        respect_robots_txt=False,
+        analytics_detection=True,
+        enable_content_hashing=True,
+    )
+    for run_id in ("zero-run-1", "zero-run-2"):
+        engine = CrawlEngine(config, store=store)
+        engine.backend = FakeBackend(pages)
+        job = await engine.crawl_open(["https://zero.example/"], max_urls=10, run_id=run_id)
+        assert len(job.results) == 3
+
+    for run_id in ("zero-run-1", "zero-run-2"):
+        reports = CrawlReports(store, run_id=run_id)
+        assert await reports.orphan_pages() == []
+        authority = {row["url"]: row for row in await reports.internal_authority()}
+        assert set(authority) == set(pages)
+        run = await store.get_crawl_run(run_id)
+        assert run["config"]["collected_features"] == {
+            "analytics_detection": True,
+            "web_vitals": False,
+            "content_hashing": True,
+        }
+        # Detection ran, so "no tags" is a real result, not "not collected".
+        assert await reports.feature_not_collected("analytics_detection") is None
+        assert await reports.feature_not_collected("content_hashing") is None
