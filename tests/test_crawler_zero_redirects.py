@@ -129,3 +129,23 @@ async def test_cross_origin_redirect_with_scoped_cookies_sends_only_destination_
     sent = {url: {k.lower(): v for k, v in kwargs["headers"].items()} for url, kwargs in session.calls}
     assert "global=leak" in sent["https://e.test/a"].get("cookie", "")
     assert "cookie" not in sent["https://other.test/b"]
+
+
+@pytest.mark.asyncio
+async def test_cross_origin_redirect_keeps_only_the_destinations_scoped_cookie():
+    from crawler_cli.cookies import Cookie
+
+    backend, session = _backend(
+        {
+            "https://e.test/a": (302, {"location": "https://other.test/b"}, b""),
+            "https://other.test/b": (200, {"Content-Type": "text/html"}, b"ok"),
+        },
+        request_headers={"Cookie": "global=leak"},
+    )
+    backend.config.scoped_cookies = [
+        Cookie(name="s", value="1", domain="e.test", path="/"),
+        Cookie(name="o", value="2", domain="other.test", path="/"),
+    ]
+    await backend.fetch("https://e.test/a")
+    sent = {url: {k.lower(): v for k, v in kwargs["headers"].items()} for url, kwargs in session.calls}
+    assert sent["https://other.test/b"]["cookie"] == "o=2"
