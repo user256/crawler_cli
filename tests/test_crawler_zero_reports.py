@@ -135,3 +135,36 @@ async def test_legacy_run_infers_feature_from_snapshots():
     assert (await _fetch_report(absent, "missing-analytics", _args()))[0]["status"] == "not_collected"
     present = FeatureReports({}, present=True)
     assert await _fetch_report(present, "missing-analytics", _args()) == [{"url": "https://e.test/"}]
+
+
+@pytest.mark.asyncio
+async def test_legacy_hashed_run_says_main_fingerprint_unavailable():
+    """QA P2: a pre-change hashed run is not described as crawled without hashing."""
+
+    class Legacy(FeatureReports):
+        async def _fetch(self, query, *args):
+            return [{"present": "content_hash_simhash" in query}]
+
+    reason = await Legacy({}).feature_not_collected("content_hashing")
+    assert "predates the main-content fingerprint" in reason
+
+
+@pytest.mark.asyncio
+async def test_legacy_inference_is_labelled_inferred():
+    reason = await FeatureReports({}, present=False).feature_not_collected("analytics_detection")
+    assert reason.startswith("not collected (inferred)")
+
+
+def test_headers_file_with_multi_host_csv_and_no_seed_is_refused(tmp_path):
+    """QA P1: credentials are never left unscoped in CSV mode."""
+    from crawler_cli.__main__ import _build_auth, _build_parser
+
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text("url\nhttps://a.test/x\nhttps://b.test/y\n", encoding="utf-8")
+    args = _build_parser().parse_args(["crawl", "--csv-file", str(csv_path), "--header", "Signature: s"])
+    with pytest.raises(ValueError, match="single host"):
+        _build_auth(args)
+    csv_path.write_text("url\nhttps://a.test/x\nhttps://a.test/y\n", encoding="utf-8")
+    args = _build_parser().parse_args(["crawl", "--csv-file", str(csv_path), "--header", "Signature: s"])
+    auth = _build_auth(args)
+    assert auth.domain == "a.test" and not auth.applies_to("https://b.test/")

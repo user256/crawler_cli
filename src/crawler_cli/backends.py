@@ -1152,12 +1152,18 @@ class CurlCffiBackend(FetchBackend):
         """
         headers = _request_headers(self.config, url)
         auth = None
-        if self.config.auth and self.config.auth.applies_to(url):
-            if credentials:
+        if credentials:
+            if self.config.auth and self.config.auth.applies_to(url):
                 auth = self.config.auth.basic_credentials()
-            else:
-                for name in self.config.auth.auth_headers():
-                    headers.pop(name, None)
+        else:
+            # Cross-origin hop: send no credential of any source. Scoped
+            # cookies are already filtered to this URL's own domain/path.
+            dropped = {"authorization", "proxy-authorization"}
+            if not self.config.scoped_cookies:
+                dropped.add("cookie")
+            if self.config.auth:
+                dropped.update(name.lower() for name in self.config.auth.auth_headers())
+            headers = {name: value for name, value in headers.items() if name.lower() not in dropped}
         # Per-request proxy only when a pool is active; otherwise the session's
         # single proxy is already bound in _get_session.
         request_proxy = self._proxy_pool.select(url) if self._proxy_pool is not None else None

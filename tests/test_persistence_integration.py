@@ -2223,3 +2223,54 @@ async def test_list_crawl_persists_run_scoped_snapshots(store: AsyncpgStore) -> 
     assert run["mode"] == "list" and run["status"] == "complete"
     rows = await CrawlReports(store, run_id="list-run").indexability_reasons()
     assert [row["url"] for row in rows] == list(pages)
+
+
+@pytest.mark.asyncio
+async def test_bare_host_seed_is_flagged_as_seed_in_orphans(store: AsyncpgStore) -> None:
+    """QA P3: the run keeps ``https://host`` but the page is ``https://host/``; it is still the seed."""
+    pages = {"https://seedflag.example/": "<html><body>alone</body></html>"}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://seedflag.example"], max_urls=10, run_id="seedflag-run")
+    [row] = await CrawlReports(store, run_id="seedflag-run").orphan_pages()
+    assert row["url"] == "https://seedflag.example/" and row["seed"] is True
+
+
+@pytest.mark.asyncio
+async def test_resume_with_collector_changed_marks_feature_mixed(store: AsyncpgStore) -> None:
+    """QA P1: a resume that switches analytics off must not turn unscanned pages into findings."""
+    pages = {
+        "https://resumefeat.example/a": "<html><body>a</body></html>",
+        "https://resumefeat.example/b": "<html><body>b</body></html>",
+    }
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(analytics_detection=True, **base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open(list(pages), max_urls=1, run_id="resume-feat-run")
+    second = CrawlEngine(CrawlConfig(analytics_detection=False, **base), store=store)
+    second.backend = FakeBackend(pages)
+    await second.crawl_open(list(pages), max_urls=2, run_id="resume-feat-run", resume=True)
+    run = await store.get_crawl_run("resume-feat-run")
+    assert run["config"]["collected_features"]["analytics_detection"] is False
+    assert run["config"]["collected_features_mixed"] == ["analytics_detection"]
+    reason = await CrawlReports(store, run_id="resume-feat-run").feature_not_collected("analytics_detection")
+    assert reason is not None and "resumed with --analytics-detection changed" in reason
+
+
+@pytest.mark.asyncio
+async def test_follow_asset_links_change_blocks_resume(store: AsyncpgStore) -> None:
+    """QA P2: --follow-asset-links changes the frontier, so a resume must match it."""
+    from crawler_cli.engine import CrawlRunSelectionError
+
+    pages = {"https://assetresume.example/a": "<html><body>a</body></html>"}
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(**base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open(list(pages), max_urls=1, run_id="asset-resume-run")
+    second = CrawlEngine(CrawlConfig(follow_asset_links=True, **base), store=store)
+    second.backend = FakeBackend(pages)
+    with pytest.raises(CrawlRunSelectionError):
+        await second.crawl_open(list(pages), max_urls=1, run_id="asset-resume-run", resume=True)

@@ -288,8 +288,28 @@ def _collect_request_headers(args: argparse.Namespace) -> dict[str, str]:
 
 
 def _primary_seed_host(args: argparse.Namespace) -> str:
+    """Host that --header/--headers-file credentials are scoped to.
+
+    Without a positional seed (``--csv-file`` list or seed mode) the CSV must
+    name a single host; credentials are never left unscoped.
+    """
     seeds = _collect_seed_urls(args)
-    return urlsplit(seeds[0]).netloc.lower() if seeds else ""
+    if seeds:
+        return urlsplit(seeds[0]).netloc.lower()
+    csv_file = getattr(args, "csv_file", None)
+    hosts: set[str] = set()
+    if csv_file:
+        hosts = {
+            urlsplit(url).netloc.lower()
+            for url in load_urls_from_csv(csv_file, column=getattr(args, "csv_column", None))
+            if urlsplit(url).netloc
+        }
+    if len(hosts) == 1:
+        return hosts.pop()
+    raise ValueError(
+        "--header/--headers-file need a single host to scope them to: pass the site's URL as the seed"
+        + (f" (the CSV spans {len(hosts)} hosts)" if hosts else "")
+    )
 
 
 def _build_auth(args: argparse.Namespace) -> AuthConfig | None:

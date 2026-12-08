@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse
 from .amp import urls_match
 from bs4 import BeautifulSoup
 
-from .extract import generate_xpath, in_template, parse_html, wraps_heading
+from .extract import generate_xpath, in_template, normalize_empty_path, parse_html, wraps_heading
 from .hashing import hamming64
 from .html_audit import canonical_targets, inspect_stored_html
 from .hreflang_audit import hreflang_facts
@@ -663,7 +663,11 @@ class CrawlReports:
         graph = _build_link_graph(pages, known_urls=known_urls or [])
         inbound = graph["inbound"]
         complete = graph["complete"] and bool(run and run.get("status") == "complete")
-        seeds = set(run.get("seed_urls", [])) if run and isinstance(run.get("seed_urls"), list) else set()
+        seeds = (
+            {normalize_empty_path(str(seed)) for seed in run.get("seed_urls", [])}
+            if run and isinstance(run.get("seed_urls"), list)
+            else set()
+        )
         page_urls = {str(page["url"]) for page in pages}
         source_urls: dict[str, list[dict[str, str]]] = {}
         for item in known_urls or []:
@@ -1463,9 +1467,10 @@ class CrawlReports:
     async def feature_not_collected(self, feature: str) -> str | None:
         """Why ``feature`` was not collected for the selected run, or ``None`` if it was (B4).
 
-        Runs record ``collected_features`` in their config. Older runs did not,
-        so for them the answer is inferred from the snapshots: a feature with
-        no value on any page of the run was not collected.
+        Runs record ``collected_features`` in their config, and
+        ``collected_features_mixed`` when a resume changed a collector. Older
+        runs did not record either, so for them the answer is inferred from the
+        snapshots and the reason says it was inferred.
         """
         if feature not in RUN_FEATURES:
             raise ValueError(f"unknown run feature: {feature}")
@@ -1475,16 +1480,30 @@ class CrawlReports:
         config = run.get("config") if isinstance(run, dict) else None
         features = config.get("collected_features") if isinstance(config, dict) else None
         if isinstance(features, dict) and feature in features:
-            collected = bool(features[feature])
-        else:
-            rows = await self._fetch(
-                f"SELECT EXISTS (SELECT 1 FROM page_run_snapshots s WHERE s.run_id = $1 AND {column_test}) AS present",
-                run_id,
-            )
-            collected = bool(rows and rows[0]["present"])
-        if collected:
+            if features[feature]:
+                return None
+            mixed = config.get("collected_features_mixed", []) if isinstance(config, dict) else []
+            if feature in mixed:
+                return f"not collected on every page: run {run_id} was resumed with {flag} changed"
+            return f"not collected: run {run_id} was crawled without {flag}"
+        if await self._snapshot_exists(run_id, column_test):
             return None
-        return f"not collected: run {run_id} was crawled without {flag}"
+        if feature == "content_hashing" and await self._snapshot_exists(run_id, "s.content_hash_simhash IS NOT NULL"):
+            return (
+                f"not collected: run {run_id} predates the main-content fingerprint; "
+                "recrawl with --content-hashing for near-duplicates"
+            )
+        return (
+            f"not collected (inferred): no page in run {run_id} has this data, so it was crawled "
+            f"without {flag}, or found none on a version that did not record collectors"
+        )
+
+    async def _snapshot_exists(self, run_id: str, condition: str) -> bool:
+        rows = await self._fetch(
+            f"SELECT EXISTS (SELECT 1 FROM page_run_snapshots s WHERE s.run_id = $1 AND {condition}) AS present",
+            run_id,
+        )
+        return bool(rows and rows[0]["present"])
 
     async def internal_authority(self) -> list[dict[str, object]]:
         """PageRank-like relative authority over indexable run-scoped pages."""

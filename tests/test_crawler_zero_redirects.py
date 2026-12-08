@@ -88,3 +88,25 @@ async def test_credentials_headers_not_sent_to_other_host_on_redirect():
     sent = {url: kwargs["headers"] for url, kwargs in session.calls}
     assert sent["https://e.test/a"]["Signature"] == "secret"
     assert "Signature" not in sent["https://other.test/b"]
+
+
+@pytest.mark.asyncio
+async def test_cross_origin_redirect_drops_cookies_and_authorization_headers():
+    """QA P1: flat cookies and Authorization in request headers never follow a redirect off-origin."""
+    backend, session = _backend(
+        {
+            "https://e.test/a": (302, {"location": "https://other.test/b"}, b""),
+            "https://other.test/b": (302, {"location": "https://e.test/c"}, b""),
+            "https://e.test/c": (200, {"Content-Type": "text/html"}, b"ok"),
+        },
+        cookies={"session": "s3cret"},
+        request_headers={"authorization": "Bearer abc", "X-Trace": "1"},
+    )
+    await backend.fetch("https://e.test/a")
+    sent = {url: {k.lower(): v for k, v in kwargs["headers"].items()} for url, kwargs in session.calls}
+    assert "cookie" in sent["https://e.test/a"] and "authorization" in sent["https://e.test/a"]
+    assert "cookie" not in sent["https://other.test/b"]
+    assert "authorization" not in sent["https://other.test/b"]
+    assert sent["https://other.test/b"]["x-trace"] == "1"
+    # Back on the original origin, its own credentials apply again.
+    assert "cookie" in sent["https://e.test/c"]

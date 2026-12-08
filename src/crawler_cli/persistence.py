@@ -1353,6 +1353,13 @@ class MemoryStore:
         run["status"] = status
         run["updated_at"] = int(time.time())
 
+    async def update_crawl_run_config(self, run_id: str, config: dict[str, object]) -> None:
+        """Replace a run's recorded config (not its hash): collector bookkeeping only."""
+        run = self.crawl_runs.get(run_id)
+        if run is not None:
+            run["config"] = dict(config)
+            run["updated_at"] = int(time.time())
+
     async def connect(self) -> None:
         return None
 
@@ -1977,6 +1984,18 @@ class AsyncpgStore:
                 """,
                 run_id,
                 status,
+                int(time.time()),
+            )
+
+    async def update_crawl_run_config(self, run_id: str, config: dict[str, object]) -> None:
+        """Replace a run's recorded config (not its hash): collector bookkeeping only."""
+        await self.connect()
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE crawl_runs SET config_json = $2, updated_at = $3 WHERE run_id = $1",
+                run_id,
+                json.dumps(config, sort_keys=True),
                 int(time.time()),
             )
 

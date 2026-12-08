@@ -177,6 +177,10 @@ def _crawl_run_config_snapshot(config: CrawlConfig, seeds: list[str]) -> dict[st
             portal_policy=config.portal_connection_policy is not None,
         ).as_dict(),
     }
+    if config.follow_asset_links:
+        # Only present when on, so runs created before the flag existed keep
+        # their fingerprint; resuming with a different setting is a mismatch.
+        snapshot["follow_asset_links"] = True
     if config.scope_predicate is not None:
         # Only present when a scope manifest is active, so a manifest-free
         # crawl keeps exactly the fingerprint it had before ticket 148 and
@@ -1890,6 +1894,7 @@ class CrawlEngine:
                 )
             if stored_hash and stored_hash != config_hash:
                 logger.warning("Resuming crawl run %s despite seed/scope/config mismatch", selected_run_id)
+            await self._merge_resumed_features(selected_run_id, existing_run)
             if set_active is not None:
                 set_active(selected_run_id)
             if update_status is not None:
@@ -1919,6 +1924,28 @@ class CrawlEngine:
             set_active(selected_run_id)
         logger.info("Starting crawl run %s", selected_run_id)
         return selected_run_id, snapshot, config_hash
+
+    async def _merge_resumed_features(self, run_id: str, existing_run: object) -> None:
+        """A collector counts as collected only if every segment of the run collected it (B4).
+
+        Resuming with a collector switched on or off leaves some pages without
+        its data, so the feature is recorded as not collected and named in
+        ``collected_features_mixed``; reports then say so instead of treating
+        absent data as a finding.
+        """
+        config = existing_run.get("config") if isinstance(existing_run, dict) else None
+        stored = config.get("collected_features") if isinstance(config, dict) else None
+        update = getattr(self.store, "update_crawl_run_config", None)
+        if not isinstance(stored, dict) or update is None:
+            return
+        current = _collected_features(self.config)
+        changed = sorted(name for name, value in current.items() if bool(stored.get(name)) != value)
+        if not changed:
+            return
+        merged = {name: bool(stored.get(name)) and value for name, value in current.items()}
+        mixed = sorted({*config.get("collected_features_mixed", []), *changed})
+        logger.warning("Resumed run %s with collector settings changed (%s)", run_id, ", ".join(changed))
+        await update(run_id, {**config, "collected_features": merged, "collected_features_mixed": mixed})
 
     async def _set_crawl_run_status(self, run_id: str, status: str) -> None:
         if self.store is None:
