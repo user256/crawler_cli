@@ -625,6 +625,12 @@ Available reports: `orphans` (snapshot pages with no inlink), `indexability`
 double-escape warnings from JSON made invalid by the single unescape pass; it
 does not claim that either observation alone determines rich-result
 eligibility.
+Reports that depend on an optional collector (`missing-analytics`,
+`missing-expected-id` and `analytics-inventory` on `--analytics-detection`,
+`cwv` on `--web-vitals`, `near-duplicates` on `--content-hashing`) return a
+single `{"status": "not_collected", "reason": ...}` row when the run did not
+collect it, rather than flagging every page. `image-issues-summary` groups
+`image-issues` by image and issue with a page count.
 Passing no report names runs everything except `missing-expected-id`, which
 joins the default set only when `--expected-id` is supplied. Like the other
 snapshot readers, `report` requires `--crawl-run-id` when the database holds

@@ -211,8 +211,12 @@ Technical-audit extension reports are `image-issues`,
 `internal-link-quality`, `tracking-parameter-links`, `near-duplicates`, and
 `internal-authority`. Image evidence is collected on new v8 crawls from `src`,
 `srcset`, and `<picture>` candidates; older artifacts load normally but cannot
-answer `image-issues`. Near-duplicate analysis requires content hashing and can
-be bounded with `--similarity-limit` and tuned with `--simhash-threshold`.
+answer `image-issues`; `image-issues-summary` groups them by image. Near-duplicate
+analysis requires content hashing, compares main content only (pages under 50
+main-content words are skipped) and can be bounded with `--similarity-limit` and
+tuned with `--simhash-threshold`. A report whose collector was off for the run
+returns one `not_collected` row. Links to images and other static assets are not
+fetched as pages unless you pass `crawl --follow-asset-links`.
 
 ## Comparing
 
