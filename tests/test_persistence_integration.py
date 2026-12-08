@@ -2069,3 +2069,277 @@ async def test_source_reconciliation_inventory_is_run_scoped(store: AsyncpgStore
         linked: "unmapped_in_sitemap",
         orphan: "sitemap_orphan",
     }
+
+
+@pytest.mark.asyncio
+async def test_second_crawl_in_same_database_reports_its_own_link_graph(store: AsyncpgStore) -> None:
+    """B10: a second run of the same site must not report every page as an orphan."""
+    pages = {
+        "https://zero.example/": "<html><body><a href='/a'>A</a><a href='/b'>B</a></body></html>",
+        "https://zero.example/a": "<html><body><a href='/'>Home</a><a href='/b'>B</a></body></html>",
+        "https://zero.example/b": "<html><body><a href='/a'>A</a></body></html>",
+    }
+    config = CrawlConfig(
+        max_concurrency=1,
+        default_open_crawl_limit=10,
+        discover_sitemaps=False,
+        respect_robots_txt=False,
+        analytics_detection=True,
+        enable_content_hashing=True,
+    )
+    for run_id in ("zero-run-1", "zero-run-2"):
+        engine = CrawlEngine(config, store=store)
+        engine.backend = FakeBackend(pages)
+        job = await engine.crawl_open(["https://zero.example/"], max_urls=10, run_id=run_id)
+        assert len(job.results) == 3
+
+    for run_id in ("zero-run-1", "zero-run-2"):
+        reports = CrawlReports(store, run_id=run_id)
+        assert await reports.orphan_pages() == []
+        authority = {row["url"]: row for row in await reports.internal_authority()}
+        assert set(authority) == set(pages)
+        run = await store.get_crawl_run(run_id)
+        assert run["config"]["collected_features"] == {
+            "analytics_detection": True,
+            "web_vitals": False,
+            "content_hashing": True,
+        }
+        # Detection ran, so "no tags" is a real result, not "not collected".
+        assert await reports.feature_not_collected("analytics_detection") is None
+        assert await reports.feature_not_collected("content_hashing") is None
+
+
+@pytest.mark.asyncio
+async def test_redirect_snapshot_records_first_hop_status(store: AsyncpgStore) -> None:
+    """B2: a followed 301 is stored as initial 301 / final 200, not 200 -> 200."""
+
+    class RedirectBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            response = await super().fetch("https://redir.example/new")
+            response.requested_url = url
+            response.redirect_chain = [{"url": url, "status": 301}]
+            return response
+
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = RedirectBackend({"https://redir.example/new": "<html><body>new</body></html>"})
+    await engine.crawl_open(["https://redir.example/old"], max_urls=1, run_id="redir-run")
+    async with store.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT s.initial_status_code, s.final_status_code, f.url AS final_url
+               FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id JOIN urls f ON f.id = s.final_url_id
+               WHERE s.run_id = 'redir-run' AND u.url = 'https://redir.example/old'"""
+        )
+    assert dict(row) == {"initial_status_code": 301, "final_status_code": 200, "final_url": "https://redir.example/new"}
+
+
+@pytest.mark.asyncio
+async def test_bare_host_seed_stores_homepage_once(store: AsyncpgStore) -> None:
+    """B3: seeding ``https://host`` must not store the homepage twice."""
+    pages = {
+        "https://bare.example/": "<html><body><a href='https://bare.example'>Home</a><a href='/a'>A</a></body></html>",
+        "https://bare.example/a": "<html><body><a href='https://bare.example'>Home</a></body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://bare.example"], max_urls=10, run_id="bare-run")
+    async with store.pool.acquire() as conn:
+        urls = [
+            row["url"]
+            for row in await conn.fetch(
+                "SELECT u.url FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id"
+                " WHERE s.run_id = 'bare-run' ORDER BY u.url"
+            )
+        ]
+    assert urls == ["https://bare.example/", "https://bare.example/a"]
+    assert await CrawlReports(store, run_id="bare-run").orphan_pages() == []
+
+
+@pytest.mark.asyncio
+async def test_asset_links_are_recorded_not_fetched(store: AsyncpgStore) -> None:
+    """B5: <a href="...jpg"> gallery links are not fetched as pages; PDFs still are."""
+    pages = {
+        "https://assets.example/": (
+            "<html><body><a href='/cdn/shop/files/bottle.jpg?width=1000'>zoom</a>"
+            "<a href='/guide.pdf'>guide</a><a href='/p'>p</a></body></html>"
+        ),
+        "https://assets.example/p": "<html><body>p</body></html>",
+        "https://assets.example/guide.pdf": "%PDF-1.4",
+    }
+    fetched: list[str] = []
+
+    class RecordingBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            fetched.append(url)
+            return await super().fetch(url)
+
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = RecordingBackend(pages)
+    await engine.crawl_open(["https://assets.example/"], max_urls=10, run_id="assets-run")
+    assert sorted(fetched) == sorted(pages)
+    assert not any("/cdn/" in url for url in fetched)
+
+
+@pytest.mark.asyncio
+async def test_internal_link_quality_ignores_external_links(store: AsyncpgStore) -> None:
+    """B6: external outbound links stay inventory, not internal link-quality rows."""
+    pages = {
+        "https://ilq.example/": ("<html><body><a href='https://giftnote.com/x'></a><a href='/a'></a></body></html>"),
+        "https://ilq.example/a": "<html><body><a href='/'>Home</a></body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://ilq.example/"], max_urls=10, run_id="ilq-run")
+    rows = await CrawlReports(store, run_id="ilq-run").internal_link_quality()
+    assert {(row["target_url"], row["issue"]) for row in rows} == {("https://ilq.example/a", "empty_anchor")}
+
+
+@pytest.mark.asyncio
+async def test_list_crawl_persists_run_scoped_snapshots(store: AsyncpgStore) -> None:
+    """B8: --csv-file list mode gets its own run and per-run snapshots."""
+    pages = {
+        "https://list.example/": "<html><body><a href='/a'>A</a></body></html>",
+        "https://list.example/a": "<html><body>a</body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=False, respect_robots_txt=False, csv_urls=list(pages)),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    job = await engine.crawl_open([], run_id="list-run")
+    assert job.mode == "list" and job.run_id == "list-run" and job.crawl_run_status == "complete"
+    run = await store.get_crawl_run("list-run")
+    assert run["mode"] == "list" and run["status"] == "complete"
+    rows = await CrawlReports(store, run_id="list-run").indexability_reasons()
+    assert [row["url"] for row in rows] == list(pages)
+
+
+@pytest.mark.asyncio
+async def test_bare_host_seed_is_flagged_as_seed_in_orphans(store: AsyncpgStore) -> None:
+    """QA P3: the run keeps ``https://host`` but the page is ``https://host/``; it is still the seed."""
+    pages = {"https://seedflag.example/": "<html><body>alone</body></html>"}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open(["https://seedflag.example"], max_urls=10, run_id="seedflag-run")
+    [row] = await CrawlReports(store, run_id="seedflag-run").orphan_pages()
+    assert row["url"] == "https://seedflag.example/" and row["seed"] is True
+
+
+@pytest.mark.asyncio
+async def test_resume_with_collector_changed_marks_feature_mixed(store: AsyncpgStore) -> None:
+    """QA P1: a resume that switches analytics off must not turn unscanned pages into findings."""
+    pages = {
+        "https://resumefeat.example/a": "<html><body>a</body></html>",
+        "https://resumefeat.example/b": "<html><body>b</body></html>",
+    }
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(analytics_detection=True, **base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open(list(pages), max_urls=1, run_id="resume-feat-run")
+    second = CrawlEngine(CrawlConfig(analytics_detection=False, **base), store=store)
+    second.backend = FakeBackend(pages)
+    await second.crawl_open(list(pages), max_urls=2, run_id="resume-feat-run", resume=True)
+    run = await store.get_crawl_run("resume-feat-run")
+    assert run["config"]["collected_features"]["analytics_detection"] is False
+    assert run["config"]["collected_features_mixed"] == ["analytics_detection"]
+    reason = await CrawlReports(store, run_id="resume-feat-run").feature_not_collected("analytics_detection")
+    assert reason is not None and "resumed with --analytics-detection changed" in reason
+
+
+@pytest.mark.asyncio
+async def test_follow_asset_links_change_blocks_resume(store: AsyncpgStore) -> None:
+    """QA P2: --follow-asset-links changes the frontier, so a resume must match it."""
+    from crawler_cli.engine import CrawlRunSelectionError
+
+    pages = {"https://assetresume.example/a": "<html><body>a</body></html>"}
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(**base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open(list(pages), max_urls=1, run_id="asset-resume-run")
+    second = CrawlEngine(CrawlConfig(follow_asset_links=True, **base), store=store)
+    second.backend = FakeBackend(pages)
+    with pytest.raises(CrawlRunSelectionError):
+        await second.crawl_open(list(pages), max_urls=1, run_id="asset-resume-run", resume=True)
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_legacy_run_marks_every_collector_mixed(store: AsyncpgStore) -> None:
+    """QA round 2 P1: a run with no recorded collectors cannot become 'fully collected' by resuming."""
+    url = "https://legacyresume.example/"
+    pages = {url: "<html><body>x</body></html>"}
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(**base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open([url], max_urls=1, run_id="legacy-resume-run")
+    run = await store.get_crawl_run("legacy-resume-run")
+    legacy = {k: v for k, v in run["config"].items() if k != "collected_features"}
+    await store.update_crawl_run_config("legacy-resume-run", legacy)
+    second = CrawlEngine(CrawlConfig(analytics_detection=True, **base), store=store)
+    second.backend = FakeBackend(pages)
+    await second.crawl_open([url], max_urls=1, run_id="legacy-resume-run", resume=True)
+    run = await store.get_crawl_run("legacy-resume-run")
+    assert run["config"]["collected_features"] == {
+        "analytics_detection": False,
+        "web_vitals": False,
+        "content_hashing": False,
+    }
+    assert run["config"]["collected_features_mixed"] == ["analytics_detection", "content_hashing", "web_vitals"]
+
+
+@pytest.mark.asyncio
+async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgStore) -> None:
+    """Live Milroy's run: agents.md / sitemap.xml and a redirect source are not pages missing analytics."""
+
+    class MixedBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            if url.endswith("/agents.md"):
+                return FetchResponse(url, url, 200, {"Content-Type": "text/markdown"}, b"# agents", "# agents")
+            if url.endswith("/old"):
+                response = await super().fetch("https://mixed.example/")
+                response.requested_url = url
+                response.redirect_chain = [{"url": url, "status": 301}]
+                return response
+            return await super().fetch(url)
+
+    tag = "<script>gtag('config', 'G-ABC123');</script>"
+    pages = {
+        "https://mixed.example/": f"<html><head>{tag}</head><body><a href='/bare'>b</a></body></html>",
+        "https://mixed.example/bare": "<html><body><a href='/'>home</a> no tags here</body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(
+            max_concurrency=1,
+            default_open_crawl_limit=10,
+            discover_sitemaps=False,
+            respect_robots_txt=False,
+            analytics_detection=True,
+        ),
+        store=store,
+    )
+    engine.backend = MixedBackend(pages)
+    # agents.md is a seed nothing links to: without the HTML filter it would be an orphan.
+    await engine.crawl_open(
+        ["https://mixed.example/", "https://mixed.example/old", "https://mixed.example/agents.md"],
+        max_urls=10,
+        run_id="mixed-run",
+    )
+    reports = CrawlReports(store, run_id="mixed-run")
+    bare = [{"url": "https://mixed.example/bare"}]
+    assert await reports.pages_missing_analytics() == bare
+    assert await reports.pages_missing_analytics(vendor="ga4") == bare
+    assert await reports.pages_missing_expected_id("G-ABC123") == bare
+    assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}

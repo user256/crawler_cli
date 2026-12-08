@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+- Crawler zero (ticket 431), from the Milroy's of Soho Shopify baseline:
+  - Shopify Web Pixels tags (GA4, Google Ads, Google tag, Meta pixel) and the Klaviyo onsite script are detected (`evidence_type` `web_pixel_config`).
+  - `near-duplicates` compares a main-content fingerprint (new snapshot columns `content_main_simhash`, `content_main_word_count`) and ignores pages under 50 main-content words, so a shared template no longer makes different pages look identical.
+  - `missing-analytics`, `missing-expected-id`, `analytics-inventory`, `cwv` and `near-duplicates` return a single `not_collected` row when the run did not collect that feature. Runs now record `collected_features` in their config.
+  - Image `width`/`height` parse like browsers (`"1125.0"` is 1125); non-integer values are a separate `invalid_dimension_value` image issue. New `image-issues-summary` report groups image issues by image.
+  - Links to static assets (images, CSS/JS, fonts, media) are recorded but no longer fetched as pages; `--follow-asset-links` restores the old behaviour. `indexability` leaves out non-HTML responses.
+  - `https://host` and `https://host/` are one page; `<template>` anchors are not links; `internal-link-quality` covers same-host links only.
+  - The curl_cffi backend records each redirect hop, so a 301 is no longer stored as 200.
+  - `--csv-file` list crawls create their own run (`mode` `list`), so their snapshots can be reported.
+
 - The technical audit is now the three-stream question-runner audit (ticket 409): `technical-audit` writes the deterministic bundle, `technical-audit-observations` adds run-scoped observations (including the re-attached AI-governance, Accept-Language and TLS probes) and `technical-audit-questions` answers the Q1-Q104 registry. The previous contract projection, manual-review register and ticket-register publisher are removed.
 - Fixed: the audit question registry, ticket language, site-profile example and Google Sheets template contract now ship inside the wheel (`crawler_cli/templates/`, loaded with importlib.resources). They previously lived in an unpackaged repository `templates/` directory, so `technical-audit-questions` and the Sheets publisher failed from an installed wheel.
 
@@ -22,6 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run-scoped indexability evidence preserves explicit robots declarations by
   source channel and user-agent scope; conflicts require a genuine explicit
   index/noindex contradiction.
+
+- `--rate-limit N` exposes `CrawlConfig.rate_limit_per_second` on the CLI
+  (default 5.0 requests/second; `0` disables the limiter; negative or NaN is
+  rejected).
+
+- `--header 'Name: Value'` (repeatable) and `--headers-file PATH` send pre-issued
+  static request headers, such as Shopify Web Bot Auth `Signature`,
+  `Signature-Input` and `Signature-Agent`, on requests to the primary seed host.
+  They ride on the existing auth scoping (never sent to robots.txt or to other
+  hosts) and their values are registered with the secret scrubber.
 
 - Run-scoped technical-audit extensions: image reference extraction and issue
   reporting, internal link-quality evidence, tracking-parameter links,
@@ -59,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Loading accepts known historical versions.
 
 ### Fixed
+
+- CDP attach (`--playwright-cdp-port`/`--playwright-cdp-endpoint`) no longer
+  re-installs the destination-guard route, cookies and CWV init script onto the
+  borrowed browser context every `max_requests_per_context` requests; a context
+  crawler_cli does not own is kept as-is, like a persistent profile.
 
 - Run-scoped candidate tables no longer violate their `crawl_runs` foreign key
   when a caller persists without `CrawlEngine`, or after

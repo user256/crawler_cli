@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urljoin, urlparse
 from .amp import urls_match
 from bs4 import BeautifulSoup
 
-from .extract import generate_xpath, parse_html, wraps_heading
+from .extract import generate_xpath, in_template, normalize_empty_path, parse_html, wraps_heading
 from .hashing import hamming64
 from .html_audit import canonical_targets, inspect_stored_html
 from .hreflang_audit import hreflang_facts
@@ -37,6 +37,29 @@ _LINK_CANONICAL = re.compile(r"<([^>]+)>[^,]*\brel\s*=\s*[\"']?canonical\b", re.
 _SOFT_404_SIGNATURE = re.compile(r"\b(?:404|page\s+not\s+found|not\s+found|error\s+page)\b", re.IGNORECASE)
 _H1 = re.compile(r"<h1\b[^>]*>(.*?)</h1\s*>", re.IGNORECASE | re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
+# A snapshot whose response is an HTML page: images, Markdown, XML and other
+# non-HTML responses are not pages for page reports (B5).
+HTML_RESPONSE_SQL = (
+    "NOT EXISTS (SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{}'::jsonb)) header "
+    "WHERE lower(header.key) = 'content-type' AND header.value !~* 'html')"
+)
+# The snapshot is the page itself, not a redirect to another URL.
+NOT_REDIRECTED_SQL = "(s.final_url_id IS NULL OR s.final_url_id = s.url_id)"
+
+# Minimum main-content words for a page to take part in near-duplicate pairs (B12).
+NEAR_DUPLICATE_MIN_WORDS = 50
+
+# Optional per-run collectors (B4): feature -> (CLI flag, snapshot test used
+# for runs that predate ``collected_features`` in the run config).
+RUN_FEATURES: dict[str, tuple[str, str]] = {
+    "analytics_detection": ("--analytics-detection", "jsonb_array_length(s.analytics_json) > 0"),
+    "web_vitals": (
+        "--web-vitals",
+        "(s.lcp_ms IS NOT NULL OR s.cls IS NOT NULL OR s.inp_ms IS NOT NULL)",
+    ),
+    "content_hashing": ("--content-hashing", "s.content_main_simhash IS NOT NULL"),
+}
+
 _HOMEPAGE_PATHS = frozenset({"", "/", "/index.html", "/index.htm", "/index.php"})
 _MAX_CLUSTER_URLS = 50
 
@@ -65,6 +88,8 @@ SNAPSHOT_OPTIONAL_COLUMNS = (
     "total_duration_seconds",
     "ttfb_seconds",
     "variant_kind",
+    "content_main_simhash",
+    "content_main_word_count",
 )
 
 # Capabilities each technical-audit report's SQL needs.  The audit skips a
@@ -83,9 +108,10 @@ TECHNICAL_AUDIT_REPORT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     ),
     "schema-compatibility": ("schema_json",),
     "image-issues": ("images_json",),
+    "image-issues-summary": ("images_json",),
     "internal-link-quality": ("canonical_urls_json", "links_json"),
     "tracking-parameter-links": ("links_json",),
-    "near-duplicates": ("content_hash_simhash",),
+    "near-duplicates": ("content_hash_simhash", "content_main_simhash", "content_main_word_count"),
     "internal-authority": ("links_json",),
     "locale-content-alignment": ("content_extracted", "hreflang_json", "run_intent_signatures"),
     "render-attempts": (
@@ -279,7 +305,7 @@ def _heading_wrapping_links(url: str, soup: BeautifulSoup, base_url: str | None 
     base_host = urlparse(base).netloc.casefold()
     rows: list[dict[str, object]] = []
     for anchor in soup.find_all("a", href=True):
-        if not wraps_heading(anchor):
+        if in_template(anchor) or not wraps_heading(anchor):
             continue
         parsed = urlparse(urljoin(base, str(anchor.get("href", "")).strip()))
         if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != base_host:
@@ -318,6 +344,8 @@ def _empty_anchor_page_row(url: str, html: str, soup: BeautifulSoup | None = Non
     empty: list[dict[str, object]] = []
     truncated = False
     for anchor in soup.find_all("a", href=True):
+        if in_template(anchor):
+            continue
         target_url = urljoin(url, str(anchor.get("href", "")).strip())
         parsed = urlparse(target_url)
         if parsed.scheme not in {"http", "https"} or parsed.netloc.casefold() != source_host:
@@ -636,7 +664,9 @@ class CrawlReports:
                    s.render_discovery_attempted, s.render_discovery_complete,
                    s.final_status_code, s.overall_indexable, s.canonical_urls_json
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + """
             ORDER BY u.url
             """,
             run_id,
@@ -644,7 +674,11 @@ class CrawlReports:
         graph = _build_link_graph(pages, known_urls=known_urls or [])
         inbound = graph["inbound"]
         complete = graph["complete"] and bool(run and run.get("status") == "complete")
-        seeds = set(run.get("seed_urls", [])) if run and isinstance(run.get("seed_urls"), list) else set()
+        seeds = (
+            {normalize_empty_path(str(seed)) for seed in run.get("seed_urls", [])}
+            if run and isinstance(run.get("seed_urls"), list)
+            else set()
+        )
         page_urls = {str(page["url"]) for page in pages}
         source_urls: dict[str, list[dict[str, str]]] = {}
         for item in known_urls or []:
@@ -736,6 +770,9 @@ class CrawlReports:
                    {extraction_field} AS content_extracted
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             WHERE s.run_id = $1
+              -- Indexability is a page question: leave images and other
+              -- non-HTML responses out (B5).
+              AND {HTML_RESPONSE_SQL}
             ORDER BY u.url
             """,
             run_id,
@@ -1270,12 +1307,46 @@ class CrawlReports:
             CROSS JOIN LATERAL jsonb_array_elements(s.images_json) image
             CROSS JOIN LATERAL (VALUES
               ('missing_alt_attribute', COALESCE((image ->> 'alt_present')::BOOLEAN, FALSE) = FALSE),
-              ('missing_dimensions', image ->> 'width' IS NULL OR image ->> 'height' IS NULL)
+              ('missing_dimensions', image ->> 'width' IS NULL OR image ->> 'height' IS NULL),
+              ('invalid_dimension_value', COALESCE((image ->> 'dimension_invalid')::BOOLEAN, FALSE))
             ) AS issue(name, applies)
             WHERE s.run_id = $1 AND issue.applies
             ORDER BY u.url, image ->> 'url', issue
             """,
             run_id,
+        )
+
+    async def image_issues_summary(self) -> list[dict[str, object]]:
+        """``image-issues`` grouped by image and issue, with a page count (B7).
+
+        ``image-issues`` has one row per image per page, so a theme image
+        repeated on every page drowns the report; this view has one row each.
+        """
+        rows = await self.image_issues()
+        groups: dict[tuple[str, str], dict[str, object]] = {}
+        for row in rows:
+            key = (str(row.get("image_url")), str(row.get("issue")))
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = {
+                    "image_url": key[0],
+                    "issue": key[1],
+                    "page_count": 0,
+                    "example_page": row.get("source_url"),
+                    "width": row.get("width"),
+                    "height": row.get("height"),
+                    "_pages": set(),
+                }
+            pages = cast(set[str], group["_pages"])
+            pages.add(str(row.get("source_url")))
+        summary = []
+        for group in groups.values():
+            pages = cast(set[str], group.pop("_pages"))
+            group["page_count"] = len(pages)
+            group["example_page"] = min(pages)
+            summary.append(group)
+        return sorted(
+            summary, key=lambda row: (-int(cast(int, row["page_count"])), str(row["issue"]), str(row["image_url"]))
         )
 
     async def internal_link_quality(self) -> list[dict[str, object]]:
@@ -1297,6 +1368,10 @@ class CrawlReports:
                 JOIN urls source ON source.id = snapshot.url_id
                 CROSS JOIN LATERAL jsonb_array_elements(snapshot.links_json) link
                 WHERE snapshot.run_id = $1
+                  -- Internal links only: links_json also keeps external
+                  -- outbound links as inventory (B6).
+                  AND lower(substring(link ->> 'href' FROM '^https?://([^/?#]+)'))
+                      = lower(substring(source.url FROM '^https?://([^/?#]+)'))
             ),
             states AS (
                 SELECT edges.*, target.final_status_code AS target_status,
@@ -1357,34 +1432,89 @@ class CrawlReports:
                 findings.append({**row, "tracking_parameters": ",".join(tracking)})
         return findings
 
-    async def near_duplicates(self, threshold: int = 4, limit: int = 5000) -> list[dict[str, object]]:
-        """Near-duplicate indexable pages using persisted 64-bit SimHash."""
+    async def near_duplicates(
+        self, threshold: int = 4, limit: int = 5000, min_words: int = NEAR_DUPLICATE_MIN_WORDS
+    ) -> list[dict[str, object]]:
+        """Near-duplicate indexable pages by their main-content SimHash (B12).
+
+        Uses the main-content fingerprint, not the whole-page one, so a shared
+        template cannot make different pages look alike. Pages whose main
+        content has fewer than ``min_words`` words are left out: a thin page is
+        a thin-content issue, and its fingerprint is too short to compare.
+        Exact whole-page duplicates (equal SHA-256) are not repeated here.
+        """
         run_id = await self._run_id()
         rows = await self._fetch(
             """
-            SELECT u.url, s.content_hash_sha256, s.content_hash_simhash
+            SELECT u.url, s.content_hash_sha256, s.content_main_simhash, s.content_main_word_count
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             WHERE s.run_id = $1 AND s.overall_indexable = TRUE
-              AND s.content_hash_simhash IS NOT NULL
+              AND s.content_main_simhash IS NOT NULL
+              AND COALESCE(s.content_main_word_count, 0) >= $3
             ORDER BY u.url LIMIT $2
             """,
             run_id,
             limit,
+            min_words,
         )
         findings: list[dict[str, object]] = []
         for index, left in enumerate(rows):
             for right in rows[index + 1 :]:
-                if left["content_hash_sha256"] == right["content_hash_sha256"]:
+                if left["content_hash_sha256"] and left["content_hash_sha256"] == right["content_hash_sha256"]:
                     continue
                 distance = hamming64(
-                    int(cast(int, left["content_hash_simhash"])),
-                    int(cast(int, right["content_hash_simhash"])),
+                    int(cast(int, left["content_main_simhash"])),
+                    int(cast(int, right["content_main_simhash"])),
                 )
                 if distance <= threshold:
                     findings.append(
                         {"url": left["url"], "near_duplicate_url": right["url"], "simhash_distance": distance}
                     )
         return sorted(findings, key=lambda row: (row["simhash_distance"], row["url"], row["near_duplicate_url"]))
+
+    async def feature_not_collected(self, feature: str) -> str | None:
+        """Why ``feature`` was not collected for the selected run, or ``None`` if it was (B4).
+
+        Runs record ``collected_features`` in their config, and
+        ``collected_features_mixed`` when a resume changed a collector. Older
+        runs did not record either, so for them the answer is inferred from the
+        snapshots and the reason says it was inferred.
+        """
+        if feature not in RUN_FEATURES:
+            raise ValueError(f"unknown run feature: {feature}")
+        flag, column_test = RUN_FEATURES[feature]
+        run_id = await self._run_id()
+        run = await self.store.get_crawl_run(run_id)
+        config = run.get("config") if isinstance(run, dict) else None
+        features = config.get("collected_features") if isinstance(config, dict) else None
+        if isinstance(features, dict) and feature in features:
+            if features[feature]:
+                return None
+            mixed = config.get("collected_features_mixed", []) if isinstance(config, dict) else []
+            if feature in mixed:
+                return (
+                    f"not collected on every page: run {run_id} was resumed with {flag} changed "
+                    "or from a run that did not record it"
+                )
+            return f"not collected: run {run_id} was crawled without {flag}"
+        if await self._snapshot_exists(run_id, column_test):
+            return None
+        if feature == "content_hashing" and await self._snapshot_exists(run_id, "s.content_hash_simhash IS NOT NULL"):
+            return (
+                f"not collected: run {run_id} predates the main-content fingerprint; "
+                "recrawl with --content-hashing for near-duplicates"
+            )
+        return (
+            f"not collected (inferred): no page in run {run_id} has this data, so it was crawled "
+            f"without {flag}, or found none on a version that did not record collectors"
+        )
+
+    async def _snapshot_exists(self, run_id: str, condition: str) -> bool:
+        rows = await self._fetch(
+            f"SELECT EXISTS (SELECT 1 FROM page_run_snapshots s WHERE s.run_id = $1 AND {condition}) AS present",
+            run_id,
+        )
+        return bool(rows and rows[0]["present"])
 
     async def internal_authority(self) -> list[dict[str, object]]:
         """PageRank-like relative authority over indexable run-scoped pages."""
@@ -1537,7 +1667,11 @@ class CrawlReports:
                 SELECT u.url
                 FROM page_run_snapshots s
                 JOIN urls u ON u.id = s.url_id
-                WHERE s.run_id = $1 AND u.kind = 'html'
+                WHERE s.run_id = $1 AND u.kind = 'html' AND """
+                + HTML_RESPONSE_SQL
+                + " AND "
+                + NOT_REDIRECTED_SQL
+                + """
                   AND NOT EXISTS (
                       SELECT 1
                       FROM jsonb_array_elements(s.analytics_json) hit
@@ -1553,7 +1687,11 @@ class CrawlReports:
             SELECT u.url
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + " AND "
+            + NOT_REDIRECTED_SQL
+            + """
               AND jsonb_array_length(s.analytics_json) = 0
             ORDER BY u.url
             """,
@@ -1568,7 +1706,11 @@ class CrawlReports:
             SELECT u.url
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
-            WHERE s.run_id = $1 AND u.kind = 'html'
+            WHERE s.run_id = $1 AND u.kind = 'html' AND """
+            + HTML_RESPONSE_SQL
+            + " AND "
+            + NOT_REDIRECTED_SQL
+            + """
               AND NOT EXISTS (
                   SELECT 1
                   FROM jsonb_array_elements(s.analytics_json) hit

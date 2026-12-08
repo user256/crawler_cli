@@ -126,6 +126,8 @@ class ImageReference:
     height: int | None = None
     loading: str | None = None
     xpath: str = ""
+    dimension_invalid: bool = False
+    """A width/height attribute is present but not a whole number, e.g. ``"1125.0"`` (B1)."""
 
 
 @dataclass(slots=True)
@@ -265,6 +267,9 @@ class CrawlResult:
     body_truncation_reason: BodyTruncationReason | None = None
     content_hash_sha256: str | None = None
     content_hash_simhash: int | None = None
+    content_main_simhash: int | None = None
+    """Simhash of the page's main content only, for near-duplicate reports (B12)."""
+    content_main_word_count: int | None = None
     discovered_links: list[DiscoveredLink] = field(default_factory=list)
     javascript_url_candidates: list[JavaScriptUrlCandidate] = field(default_factory=list)
     css_url_candidates: list[CssUrlCandidate] = field(default_factory=list)
@@ -359,6 +364,10 @@ class CrawlJobResult:
     """Adaptive-rate calibration, throttling history and origin pressure
     metrics (ticket 261). ``None`` unless ``--adaptive-rate`` was enabled, and
     then omitted from artifacts so the default artifact shape is unchanged."""
+    sidecar_path: str | None = None
+    """Filesystem path to the companion run-metadata JSON sidecar (ticket 400)."""
+    run_metadata: dict[str, Any] | None = None
+    """Companion run-metadata document loaded from the sidecar (ticket 400)."""
 
     @property
     def crawled_count(self) -> int:

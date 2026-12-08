@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -28,7 +29,7 @@ from .backends import AiohttpBackend, ObscuraFetchBackend, PlaywrightBackend, Ra
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
-from .config import CrawlConfig
+from .config import CrawlConfig, is_static_asset_url
 from .css_urls import (
     CssToken,
     InlineCss,
@@ -39,8 +40,8 @@ from .css_urls import (
 )
 from .custom_extract import CustomExtractor
 from .detection import CMSDetector, AnalyticsDetector
-from .extract import extract_links, extract_page_data, parse_html
-from .hashing import sha256_hash, simhash64
+from .extract import extract_links, extract_page_data, normalize_empty_path, parse_html
+from .hashing import main_content_fingerprint, sha256_hash, simhash64
 from .javascript_urls import (
     InlineJavaScript,
     JavaScriptLiteral,
@@ -63,6 +64,7 @@ from .models import (
 from .persistence import AsyncpgStore, MemoryStore
 from .portal_policy import ConnectionPurpose
 from .robots import RobotsPolicyCache
+from .run_metadata import build_run_metadata, write_run_metadata
 from .serialization import (
     CRAWL_ARTIFACT_SCHEMA_VERSION,
     serialize_crawl_job,
@@ -175,12 +177,24 @@ def _crawl_run_config_snapshot(config: CrawlConfig, seeds: list[str]) -> dict[st
             portal_policy=config.portal_connection_policy is not None,
         ).as_dict(),
     }
+    if config.follow_asset_links:
+        # Only present when on, so runs created before the flag existed keep
+        # their fingerprint; resuming with a different setting is a mismatch.
+        snapshot["follow_asset_links"] = True
     if config.scope_predicate is not None:
         # Only present when a scope manifest is active, so a manifest-free
         # crawl keeps exactly the fingerprint it had before ticket 148 and
         # existing runs stay resumable.
         snapshot["authorization_scope"] = config.scope_predicate.snapshot()
     return snapshot
+
+
+def _collected_features(config: CrawlConfig) -> dict[str, bool]:
+    return {
+        "analytics_detection": bool(config.analytics_detection),
+        "web_vitals": bool(config.collect_web_vitals),
+        "content_hashing": bool(config.enable_content_hashing),
+    }
 
 
 def _crawl_run_config_hash(snapshot: dict[str, Any]) -> str:
@@ -967,6 +981,8 @@ class CrawlEngine:
                 raw_html = None
                 content_hash_sha256 = None
                 content_hash_simhash = None
+                content_main_simhash = None
+                content_main_word_count = None
                 discovered_links: list[DiscoveredLink] = []
                 javascript_url_candidates: list[JavaScriptUrlCandidate] = []
                 css_url_candidates: list[CssUrlCandidate] = []
@@ -1081,6 +1097,7 @@ class CrawlEngine:
                     if self.config.enable_content_hashing:
                         content_hash_sha256 = sha256_hash(response.text)
                         content_hash_simhash = simhash64(response.text)
+                        content_main_simhash, content_main_word_count = main_content_fingerprint(response.text)
 
                     # Perform CMS detection if enabled and this is HTML content
                     if self._cms_detector is not None:
@@ -1122,6 +1139,8 @@ class CrawlEngine:
                     body_truncation_reason=response.body_truncation_reason,
                     content_hash_sha256=content_hash_sha256,
                     content_hash_simhash=content_hash_simhash,
+                    content_main_simhash=content_main_simhash,
+                    content_main_word_count=content_main_word_count,
                     discovered_links=discovered_links,
                     javascript_url_candidates=javascript_url_candidates,
                     css_url_candidates=css_url_candidates,
@@ -1336,10 +1355,42 @@ class CrawlEngine:
             return 0
         return await self.store.enqueue_frontier(frontier_data, source=source, source_detail=source_detail)
 
-    async def crawl_list(self, urls: Iterable[str], *, save_to: str | None = None) -> CrawlJobResult:
-        seed_urls = list(urls)
+    async def _register_list_run(self, seed_urls: list[str], run_id: str | None) -> str | None:
+        """Give a list crawl its own run, so its snapshots are reportable (B8)."""
+        create_run = getattr(self.store, "create_crawl_run", None)
+        if create_run is None:
+            return None
+        selected = run_id or _new_crawl_run_id()
+        get_run = getattr(self.store, "get_crawl_run", None)
+        if get_run is not None and await get_run(selected) is not None:
+            raise CrawlRunSelectionError(f"crawl run already exists: {selected}; choose a new --crawl-run-id")
+        snapshot = _crawl_run_config_snapshot(self.config, seed_urls)
+        try:
+            await create_run(
+                selected,
+                seed_urls=seed_urls,
+                config_hash=_crawl_run_config_hash(snapshot),
+                config={**snapshot, "collected_features": _collected_features(self.config)},
+                status="running",
+                mode="list",
+            )
+        except ValueError as exc:
+            raise CrawlRunSelectionError(str(exc)) from exc
+        logger.info("Starting list crawl run %s", selected)
+        return selected
+
+    async def crawl_list(
+        self, urls: Iterable[str], *, save_to: str | None = None, run_id: str | None = None
+    ) -> CrawlJobResult:
+        seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
         self._log_browser_runtime()
-        results = await self.crawl_many(seed_urls, save_to=None)
+        list_run_id = await self._register_list_run(seed_urls, run_id)
+        try:
+            results = await self.crawl_many(seed_urls, save_to=None)
+        except BaseException:
+            if list_run_id is not None:
+                await self._set_crawl_run_status(list_run_id, "failed")
+            raise
         job = CrawlJobResult(
             mode="list",
             seed_urls=seed_urls,
@@ -1353,6 +1404,18 @@ class CrawlEngine:
             render_discovery_attempt_count=sum(result.render_discovery_attempted for result in results),
         )
         await self._apply_budget_summary(job)
+        if list_run_id is not None:
+            job.run_id = list_run_id
+            job.crawl_run_status = (
+                "interrupted"
+                if job.interrupted
+                else "partial_budget_exhausted"
+                if job.budget_stop_reason is not None
+                else "complete_with_errors"
+                if job.persist_error_count
+                else "complete"
+            )
+            await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -1831,6 +1894,7 @@ class CrawlEngine:
                 )
             if stored_hash and stored_hash != config_hash:
                 logger.warning("Resuming crawl run %s despite seed/scope/config mismatch", selected_run_id)
+            await self._merge_resumed_features(selected_run_id, existing_run)
             if set_active is not None:
                 set_active(selected_run_id)
             if update_status is not None:
@@ -1848,7 +1912,10 @@ class CrawlEngine:
                     selected_run_id,
                     seed_urls=seeds,
                     config_hash=config_hash,
-                    config=snapshot,
+                    # Which optional collectors ran, so reports can say "not
+                    # collected" instead of reporting absent data (B4). Kept
+                    # out of the hash: they do not change the frontier.
+                    config={**snapshot, "collected_features": _collected_features(self.config)},
                     status="running",
                 )
             except ValueError as exc:
@@ -1857,6 +1924,34 @@ class CrawlEngine:
             set_active(selected_run_id)
         logger.info("Starting crawl run %s", selected_run_id)
         return selected_run_id, snapshot, config_hash
+
+    async def _merge_resumed_features(self, run_id: str, existing_run: object) -> None:
+        """A collector counts as collected only if every segment of the run collected it (B4).
+
+        Resuming with a collector switched on or off leaves some pages without
+        its data, so the feature is recorded as not collected and named in
+        ``collected_features_mixed``; reports then say so instead of treating
+        absent data as a finding.
+        """
+        config = existing_run.get("config") if isinstance(existing_run, dict) else None
+        update = getattr(self.store, "update_crawl_run_config", None)
+        if not isinstance(config, dict) or update is None:
+            return
+        stored = config.get("collected_features")
+        current = _collected_features(self.config)
+        if not isinstance(stored, dict):
+            # A run from before collectors were recorded: what its earlier pages
+            # collected is unknown, so nothing counts as collected throughout.
+            stored = {name: False for name in current}
+            changed = sorted(current)
+        else:
+            changed = sorted(name for name, value in current.items() if bool(stored.get(name)) != value)
+        if not changed:
+            return
+        merged = {name: bool(stored.get(name)) and value for name, value in current.items()}
+        mixed = sorted({*config.get("collected_features_mixed", []), *changed})
+        logger.warning("Resumed run %s with collector settings changed (%s)", run_id, ", ".join(changed))
+        await update(run_id, {**config, "collected_features": merged, "collected_features_mixed": mixed})
 
     async def _set_crawl_run_status(self, run_id: str, status: str) -> None:
         if self.store is None:
@@ -1878,7 +1973,7 @@ class CrawlEngine:
         if self.store is None:
             raise RuntimeError("crawl_open requires a frontier store")
         if self.config.csv_urls and not self.config.csv_seed_mode:
-            return await self.crawl_list(self.config.csv_urls, save_to=save_to)
+            return await self.crawl_list(self.config.csv_urls, save_to=save_to, run_id=run_id)
         limit = max_urls if max_urls is not None else self.config.default_open_crawl_limit
         if limit > 0:
             logger.info("Open crawl limit: %d URLs", limit)
@@ -1929,6 +2024,7 @@ class CrawlEngine:
             if save_to:
                 await self._save_results(job, save_to)
             return job
+        start_time = datetime.now(timezone.utc)
         crawl_run_id, run_snapshot, run_config_hash = await self._prepare_crawl_run(
             seeds,
             run_id=run_id,
@@ -1939,8 +2035,12 @@ class CrawlEngine:
         # Open the JSONL output file early so results stream out incrementally
         # rather than buffering the whole crawl in RAM (ticket-059).
         _jsonl_fh = None
+        _out_path = None
         if save_to:
             _out_path = Path(save_to)
+            if not _out_path.suffix:
+                _out_path = _out_path.with_suffix(".ndjson")
+                save_to = str(_out_path)
             _out_path.parent.mkdir(parents=True, exist_ok=True)
             _jsonl_fh = _out_path.open("w", encoding="utf-8")
         self._log_browser_runtime()
@@ -1973,10 +2073,13 @@ class CrawlEngine:
         # probe first, not a burst of sitemap fetches (ticket 261).
         await self._calibrate_adaptive_rate(seeds)
         if not resume:
-            # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching)
+            # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching).
+            # The run's config keeps the seeds as given (its hash decides resume
+            # compatibility); the frontier gets ``https://host/`` for
+            # ``https://host`` so the homepage is stored once (B3).
             seed_enqueue = [
-                (url, 0, None, self._priority_score(url, 0))
-                for url in seeds
+                (normalize_empty_path(url), 0, None, self._priority_score(url, 0))
+                for url in dict.fromkeys(seeds)
                 if url not in archive_seed_urls and self.config.should_crawl_url(url)
             ]
             archive_enqueue = [
@@ -2033,6 +2136,7 @@ class CrawlEngine:
             css_to_enqueue: list[tuple[str, int, str | None, float]] = []
             render_dom_to_enqueue: list[tuple[str, int, str | None, float]] = []
             out_of_scope_discovered: list[str] = []
+            static_asset_links: list[str] = []
             out_of_scope_javascript: list[str] = []
             out_of_scope_css: list[str] = []
             done_urls: list[str] = []
@@ -2083,6 +2187,11 @@ class CrawlEngine:
                         # AMP URL shapes (ticket 103).  They're still recorded as
                         # discovered-but-out-of-scope so provenance is preserved.
                         out_of_scope_discovered.append(link.href)
+                        continue
+                    if not self.config.follow_asset_links and is_static_asset_url(link.href):
+                        # An <a href> to an image or other asset is not a page
+                        # (B5): keep the provenance, skip the fetch.
+                        static_asset_links.append(link.href)
                         continue
                     if self.config.should_crawl_url(link.href):
                         discovered_to_enqueue.append(
@@ -2178,6 +2287,12 @@ class CrawlEngine:
                     list(dict.fromkeys(out_of_scope_discovered)),
                     source="link",
                     detail="path_out_of_scope",
+                )
+            if static_asset_links:
+                await self._record_out_of_scope_urls(
+                    list(dict.fromkeys(static_asset_links)),
+                    source="link",
+                    detail="static_asset",
                 )
             if out_of_scope_javascript:
                 await self._record_out_of_scope_urls(
@@ -2472,6 +2587,18 @@ class CrawlEngine:
                 _jsonl_fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
                 _jsonl_fh.close()
                 _jsonl_fh = None
+
+                if _out_path is not None:
+                    meta = build_run_metadata(
+                        job,
+                        config=self.config,
+                        artifact_path=_out_path,
+                        started_at=start_time,
+                        ended_at=datetime.now(timezone.utc),
+                    )
+                    sidecar_file = write_run_metadata(meta, _out_path)
+                    job.run_metadata = meta
+                    job.sidecar_path = str(sidecar_file)
             await self.store.save_metadata(
                 "crawl_open",
                 {
@@ -2646,10 +2773,34 @@ class CrawlEngine:
         await self.store.frontier_mark_done(unique_urls)
 
     async def _save_results(self, job: CrawlJobResult, save_to: str) -> None:
-        payload = serialize_crawl_job(job, saved_to=save_to)
         path = Path(save_to)
+        if not path.suffix:
+            path = path.with_suffix(".ndjson")
+            save_to = str(path)
+            job.saved_to = save_to
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        if path.suffix in (".ndjson", ".jsonl"):
+            with path.open("w", encoding="utf-8") as fh:
+                for result in job.results:
+                    fh.write(json.dumps(serialize_crawl_result(result), ensure_ascii=False) + "\n")
+                summary = {
+                    "__type": "summary",
+                    "schema_version": CRAWL_ARTIFACT_SCHEMA_VERSION,
+                    "mode": job.mode,
+                    "run_id": job.run_id,
+                    "seed_urls": job.seed_urls,
+                    "max_urls": job.max_urls,
+                    **serialize_job_summary_metadata(job, saved_to=save_to),
+                }
+                fh.write(json.dumps(summary, ensure_ascii=False) + "\n")
+        else:
+            payload = serialize_crawl_job(job, saved_to=save_to)
+            path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        meta = build_run_metadata(job, config=self.config, artifact_path=path)
+        sidecar_file = write_run_metadata(meta, path)
+        job.run_metadata = meta
+        job.sidecar_path = str(sidecar_file)
 
     def _sample_memory_usage_percent(self) -> float | None:
         return _linux_memory_usage_percent()
