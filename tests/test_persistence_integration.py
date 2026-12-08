@@ -2316,7 +2316,10 @@ async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgSto
             return await super().fetch(url)
 
     tag = "<script>gtag('config', 'G-ABC123');</script>"
-    pages = {"https://mixed.example/": f"<html><head>{tag}</head><body><a href='/agents.md'>a</a></body></html>"}
+    pages = {
+        "https://mixed.example/": f"<html><head>{tag}</head><body><a href='/bare'>b</a></body></html>",
+        "https://mixed.example/bare": "<html><body><a href='/'>home</a> no tags here</body></html>",
+    }
     engine = CrawlEngine(
         CrawlConfig(
             max_concurrency=1,
@@ -2328,8 +2331,15 @@ async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgSto
         store=store,
     )
     engine.backend = MixedBackend(pages)
-    await engine.crawl_open(["https://mixed.example/", "https://mixed.example/old"], max_urls=10, run_id="mixed-run")
+    # agents.md is a seed nothing links to: without the HTML filter it would be an orphan.
+    await engine.crawl_open(
+        ["https://mixed.example/", "https://mixed.example/old", "https://mixed.example/agents.md"],
+        max_urls=10,
+        run_id="mixed-run",
+    )
     reports = CrawlReports(store, run_id="mixed-run")
-    assert await reports.pages_missing_analytics() == []
-    assert await reports.pages_missing_expected_id("G-ABC123") == []
+    bare = [{"url": "https://mixed.example/bare"}]
+    assert await reports.pages_missing_analytics() == bare
+    assert await reports.pages_missing_analytics(vendor="ga4") == bare
+    assert await reports.pages_missing_expected_id("G-ABC123") == bare
     assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}
