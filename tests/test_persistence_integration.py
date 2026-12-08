@@ -2107,3 +2107,29 @@ async def test_second_crawl_in_same_database_reports_its_own_link_graph(store: A
         # Detection ran, so "no tags" is a real result, not "not collected".
         assert await reports.feature_not_collected("analytics_detection") is None
         assert await reports.feature_not_collected("content_hashing") is None
+
+
+@pytest.mark.asyncio
+async def test_redirect_snapshot_records_first_hop_status(store: AsyncpgStore) -> None:
+    """B2: a followed 301 is stored as initial 301 / final 200, not 200 -> 200."""
+
+    class RedirectBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            response = await super().fetch("https://redir.example/new")
+            response.requested_url = url
+            response.redirect_chain = [{"url": url, "status": 301}]
+            return response
+
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = RedirectBackend({"https://redir.example/new": "<html><body>new</body></html>"})
+    await engine.crawl_open(["https://redir.example/old"], max_urls=1, run_id="redir-run")
+    async with store.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT s.initial_status_code, s.final_status_code, f.url AS final_url
+               FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id JOIN urls f ON f.id = s.final_url_id
+               WHERE s.run_id = 'redir-run' AND u.url = 'https://redir.example/old'"""
+        )
+    assert dict(row) == {"initial_status_code": 301, "final_status_code": 200, "final_url": "https://redir.example/new"}
