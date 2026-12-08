@@ -1934,12 +1934,18 @@ class CrawlEngine:
         absent data as a finding.
         """
         config = existing_run.get("config") if isinstance(existing_run, dict) else None
-        stored = config.get("collected_features") if isinstance(config, dict) else None
         update = getattr(self.store, "update_crawl_run_config", None)
-        if not isinstance(stored, dict) or update is None:
+        if not isinstance(config, dict) or update is None:
             return
+        stored = config.get("collected_features")
         current = _collected_features(self.config)
-        changed = sorted(name for name, value in current.items() if bool(stored.get(name)) != value)
+        if not isinstance(stored, dict):
+            # A run from before collectors were recorded: what its earlier pages
+            # collected is unknown, so nothing counts as collected throughout.
+            stored = {name: False for name in current}
+            changed = sorted(current)
+        else:
+            changed = sorted(name for name, value in current.items() if bool(stored.get(name)) != value)
         if not changed:
             return
         merged = {name: bool(stored.get(name)) and value for name, value in current.items()}

@@ -2274,3 +2274,27 @@ async def test_follow_asset_links_change_blocks_resume(store: AsyncpgStore) -> N
     second.backend = FakeBackend(pages)
     with pytest.raises(CrawlRunSelectionError):
         await second.crawl_open(list(pages), max_urls=1, run_id="asset-resume-run", resume=True)
+
+
+@pytest.mark.asyncio
+async def test_resuming_a_legacy_run_marks_every_collector_mixed(store: AsyncpgStore) -> None:
+    """QA round 2 P1: a run with no recorded collectors cannot become 'fully collected' by resuming."""
+    url = "https://legacyresume.example/"
+    pages = {url: "<html><body>x</body></html>"}
+    base = dict(max_concurrency=1, default_open_crawl_limit=1, discover_sitemaps=False, respect_robots_txt=False)
+    first = CrawlEngine(CrawlConfig(**base), store=store)
+    first.backend = FakeBackend(pages)
+    await first.crawl_open([url], max_urls=1, run_id="legacy-resume-run")
+    run = await store.get_crawl_run("legacy-resume-run")
+    legacy = {k: v for k, v in run["config"].items() if k != "collected_features"}
+    await store.update_crawl_run_config("legacy-resume-run", legacy)
+    second = CrawlEngine(CrawlConfig(analytics_detection=True, **base), store=store)
+    second.backend = FakeBackend(pages)
+    await second.crawl_open([url], max_urls=1, run_id="legacy-resume-run", resume=True)
+    run = await store.get_crawl_run("legacy-resume-run")
+    assert run["config"]["collected_features"] == {
+        "analytics_detection": False,
+        "web_vitals": False,
+        "content_hashing": False,
+    }
+    assert run["config"]["collected_features_mixed"] == ["analytics_detection", "content_hashing", "web_vitals"]

@@ -1484,7 +1484,10 @@ class CrawlReports:
                 return None
             mixed = config.get("collected_features_mixed", []) if isinstance(config, dict) else []
             if feature in mixed:
-                return f"not collected on every page: run {run_id} was resumed with {flag} changed"
+                return (
+                    f"not collected on every page: run {run_id} was resumed with {flag} changed "
+                    "or from a run that did not record it"
+                )
             return f"not collected: run {run_id} was crawled without {flag}"
         if await self._snapshot_exists(run_id, column_test):
             return None
