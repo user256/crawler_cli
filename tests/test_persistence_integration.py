@@ -2206,3 +2206,23 @@ async def test_internal_link_quality_ignores_external_links(store: AsyncpgStore)
     await engine.crawl_open(["https://ilq.example/"], max_urls=10, run_id="ilq-run")
     rows = await CrawlReports(store, run_id="ilq-run").internal_link_quality()
     assert {(row["target_url"], row["issue"]) for row in rows} == {("https://ilq.example/a", "empty_anchor")}
+
+
+@pytest.mark.asyncio
+async def test_list_crawl_persists_run_scoped_snapshots(store: AsyncpgStore) -> None:
+    """B8: --csv-file list mode gets its own run and per-run snapshots."""
+    pages = {
+        "https://list.example/": "<html><body><a href='/a'>A</a></body></html>",
+        "https://list.example/a": "<html><body>a</body></html>",
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=False, respect_robots_txt=False, csv_urls=list(pages)),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    job = await engine.crawl_open([], run_id="list-run")
+    assert job.mode == "list" and job.run_id == "list-run" and job.crawl_run_status == "complete"
+    run = await store.get_crawl_run("list-run")
+    assert run["mode"] == "list" and run["status"] == "complete"
+    rows = await CrawlReports(store, run_id="list-run").indexability_reasons()
+    assert [row["url"] for row in rows] == list(pages)

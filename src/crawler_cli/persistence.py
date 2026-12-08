@@ -1326,13 +1326,14 @@ class MemoryStore:
         config_hash: str,
         config: dict[str, object],
         status: str = "running",
+        mode: str = "open",
     ) -> None:
         if run_id in self.crawl_runs:
             raise ValueError(f"crawl run already exists: {run_id}")
         now = int(time.time())
         self.crawl_runs[run_id] = {
             "run_id": run_id,
-            "mode": "open",
+            "mode": mode,
             "status": status,
             "seed_urls": list(seed_urls),
             "config_hash": config_hash,
@@ -1715,6 +1716,7 @@ class AsyncpgStore:
         config_hash: str,
         config: dict[str, object],
         status: str = "running",
+        mode: str = "open",
     ) -> None:
         await self.connect()
         assert self.pool is not None
@@ -1725,7 +1727,7 @@ class AsyncpgStore:
                 INSERT INTO crawl_runs (
                     run_id, mode, status, seed_urls_json, config_hash, config_json, created_at, updated_at
                 )
-                VALUES ($1, 'open', $2, $3, $4, $5, $6, $6)
+                VALUES ($1, $7, $2, $3, $4, $5, $6, $6)
                 ON CONFLICT (run_id) DO NOTHING
                 """,
                 run_id,
@@ -1734,6 +1736,7 @@ class AsyncpgStore:
                 config_hash,
                 json.dumps(config, sort_keys=True),
                 now,
+                mode,
             )
         if result.split()[-1] == "0":
             raise ValueError(f"crawl run already exists: {run_id}")

@@ -1851,7 +1851,11 @@ async def _run_crawl(args: argparse.Namespace) -> int:
     _exit_code = 0
     try:
         if config.csv_urls and not config.csv_seed_mode:
-            job = await engine.crawl_list(config.csv_urls, save_to=save_to)
+            try:
+                job = await engine.crawl_list(config.csv_urls, save_to=save_to, run_id=args.crawl_run_id)
+            except CrawlRunSelectionError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return EXIT_VALIDATION
         else:
             try:
                 job = await engine.crawl_open(

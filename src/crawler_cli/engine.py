@@ -1351,10 +1351,42 @@ class CrawlEngine:
             return 0
         return await self.store.enqueue_frontier(frontier_data, source=source, source_detail=source_detail)
 
-    async def crawl_list(self, urls: Iterable[str], *, save_to: str | None = None) -> CrawlJobResult:
+    async def _register_list_run(self, seed_urls: list[str], run_id: str | None) -> str | None:
+        """Give a list crawl its own run, so its snapshots are reportable (B8)."""
+        create_run = getattr(self.store, "create_crawl_run", None)
+        if create_run is None:
+            return None
+        selected = run_id or _new_crawl_run_id()
+        get_run = getattr(self.store, "get_crawl_run", None)
+        if get_run is not None and await get_run(selected) is not None:
+            raise CrawlRunSelectionError(f"crawl run already exists: {selected}; choose a new --crawl-run-id")
+        snapshot = _crawl_run_config_snapshot(self.config, seed_urls)
+        try:
+            await create_run(
+                selected,
+                seed_urls=seed_urls,
+                config_hash=_crawl_run_config_hash(snapshot),
+                config={**snapshot, "collected_features": _collected_features(self.config)},
+                status="running",
+                mode="list",
+            )
+        except ValueError as exc:
+            raise CrawlRunSelectionError(str(exc)) from exc
+        logger.info("Starting list crawl run %s", selected)
+        return selected
+
+    async def crawl_list(
+        self, urls: Iterable[str], *, save_to: str | None = None, run_id: str | None = None
+    ) -> CrawlJobResult:
         seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
         self._log_browser_runtime()
-        results = await self.crawl_many(seed_urls, save_to=None)
+        list_run_id = await self._register_list_run(seed_urls, run_id)
+        try:
+            results = await self.crawl_many(seed_urls, save_to=None)
+        except BaseException:
+            if list_run_id is not None:
+                await self._set_crawl_run_status(list_run_id, "failed")
+            raise
         job = CrawlJobResult(
             mode="list",
             seed_urls=seed_urls,
@@ -1368,6 +1400,18 @@ class CrawlEngine:
             render_discovery_attempt_count=sum(result.render_discovery_attempted for result in results),
         )
         await self._apply_budget_summary(job)
+        if list_run_id is not None:
+            job.run_id = list_run_id
+            job.crawl_run_status = (
+                "interrupted"
+                if job.interrupted
+                else "partial_budget_exhausted"
+                if job.budget_stop_reason is not None
+                else "complete_with_errors"
+                if job.persist_error_count
+                else "complete"
+            )
+            await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -1896,7 +1940,7 @@ class CrawlEngine:
         if self.store is None:
             raise RuntimeError("crawl_open requires a frontier store")
         if self.config.csv_urls and not self.config.csv_seed_mode:
-            return await self.crawl_list(self.config.csv_urls, save_to=save_to)
+            return await self.crawl_list(self.config.csv_urls, save_to=save_to, run_id=run_id)
         limit = max_urls if max_urls is not None else self.config.default_open_crawl_limit
         if limit > 0:
             logger.info("Open crawl limit: %d URLs", limit)
