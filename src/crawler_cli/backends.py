@@ -13,6 +13,7 @@ import sys
 import time
 import zlib
 from abc import ABC, abstractmethod
+from typing import Any
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -1113,6 +1114,12 @@ class _PinnedResolver(aiohttp.abc.AbstractResolver):
         return None
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parsed = urlparse(url)
+    port = parsed.port or {"http": 80, "https": 443}.get(parsed.scheme)
+    return parsed.scheme.lower(), (parsed.hostname or "").lower(), port
+
+
 class CurlCffiBackend(FetchBackend):
     def __init__(self, config: CrawlConfig) -> None:
         super().__init__(config)
@@ -1134,38 +1141,79 @@ class CurlCffiBackend(FetchBackend):
             self._session = AsyncSession(**session_kwargs)
         return self._session
 
-    async def fetch(self, url: str) -> FetchResponse:
-        session = await self._get_session()
+    _MAX_REDIRECTS = 30
+    _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+    async def _open(self, session: AsyncSession, url: str, *, credentials: bool = True) -> tuple[Any, str | None]:
+        """Open one hop (no redirect following); return the streamed response and its proxy.
+
+        ``credentials=False`` drops auth headers and basic credentials, as curl
+        itself does when a redirect leaves the original origin.
+        """
         headers = _request_headers(self.config, url)
         auth = None
         if self.config.auth and self.config.auth.applies_to(url):
-            auth = self.config.auth.basic_credentials()
-        cap = self.config.max_response_bytes
+            if credentials:
+                auth = self.config.auth.basic_credentials()
+            else:
+                for name in self.config.auth.auth_headers():
+                    headers.pop(name, None)
         # Per-request proxy only when a pool is active; otherwise the session's
         # single proxy is already bound in _get_session.
         request_proxy = self._proxy_pool.select(url) if self._proxy_pool is not None else None
         get_kwargs: dict[str, object] = {}
         if request_proxy is not None:
             get_kwargs["proxy"] = request_proxy
-        started = time.monotonic()
-        # Stream the response so we can record time-to-first-byte (the moment
-        # the first body chunk arrives) without relying on curl's
-        # STARTTRANSFER_TIME handle lookup, which is version-fragile on the
-        # pooled AsyncSession handle (ticket 047). This also lets us honour the
-        # byte cap and content-type gate the same way the aiohttp backend does.
         try:
             response = await session.get(
                 url,
                 headers=headers,
                 auth=auth,
                 timeout=self.config.timeout_seconds,
-                allow_redirects=self.config.follow_redirects,
+                allow_redirects=False,
                 stream=True,
                 **get_kwargs,
             )
         except Exception:
             self._report_proxy(request_proxy, ok=False)
             raise
+        return response, request_proxy
+
+    async def fetch(self, url: str) -> FetchResponse:
+        session = await self._get_session()
+        cap = self.config.max_response_bytes
+        started = time.monotonic()
+        # Stream the response so we can record time-to-first-byte (the moment
+        # the first body chunk arrives) without relying on curl's
+        # STARTTRANSFER_TIME handle lookup, which is version-fragile on the
+        # pooled AsyncSession handle (ticket 047). This also lets us honour the
+        # byte cap and content-type gate the same way the aiohttp backend does.
+        #
+        # Redirects are followed here, one hop at a time, because curl_cffi's
+        # ``history`` stays empty: following them inside curl lost every hop's
+        # status, so a 301 was stored as a 200 (B2). Following by hand also
+        # recomputes the auth headers per hop, so credentials stay scoped.
+        redirect_chain: list[dict[str, object]] = []
+        current_url = url
+        for _ in range(self._MAX_REDIRECTS + 1):
+            same_origin = _origin(current_url) == _origin(url)
+            response, request_proxy = await self._open(session, current_url, credentials=same_origin)
+            location = (
+                next((str(v) for k, v in response.headers.items() if str(k).lower() == "location"), None)
+                if self.config.follow_redirects
+                else None
+            )
+            if response.status_code not in self._REDIRECT_STATUSES or not location:
+                break
+            redirect_chain.append({"url": current_url, "status": response.status_code})
+            with contextlib.suppress(Exception):
+                await response.aclose()
+            self._report_proxy(request_proxy, ok=True)
+            current_url = urljoin(current_url, location)
+        else:
+            from curl_cffi.requests.exceptions import TooManyRedirects
+
+            raise TooManyRedirects(f"Too many redirects while fetching {url!r}")
         try:
             header_map = dict(response.headers)
             ct = header_map.get("Content-Type")
@@ -1202,10 +1250,6 @@ class CurlCffiBackend(FetchBackend):
                 await response.aclose()
         self._report_proxy(request_proxy, ok=True)
         elapsed = time.monotonic() - started
-        # curl_cffi exposes prior redirect responses via ``history`` (ticket 122).
-        redirect_chain = [
-            {"url": str(hop.url), "status": hop.status_code} for hop in getattr(response, "history", []) or []
-        ]
         return FetchResponse(
             url=str(response.url),
             requested_url=url,
