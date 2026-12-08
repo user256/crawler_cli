@@ -31,7 +31,7 @@ def _shopify_page() -> str:
         'var s = "https:\\/\\/static.klaviyo.com\\/onsite\\/js\\/klaviyo.js?company_id=QZiVvZ\\u0026shop=x";'
         'initWebPixelsManager({surface: "storefront-renderer",webPixelsConfigList: '
         + json.dumps(pixels)
-        + ',isMerchantRequest: false});</script></head><body>shop</body></html>'
+        + ",isMerchantRequest: false});</script></head><body>shop</body></html>"
     )
 
 

@@ -18,9 +18,7 @@ class AnalyticsHit:
     vendor: str
     category: Literal["tag_manager", "analytics", "pixel", "ab_test"]
     identifier: str | None
-    evidence_type: Literal[
-        "script_src", "inline_js", "noscript_iframe", "cookie", "header", "meta", "web_pixel_config"
-    ]
+    evidence_type: Literal["script_src", "inline_js", "noscript_iframe", "cookie", "header", "meta", "web_pixel_config"]
     evidence_snippet: str
     confidence: float
 

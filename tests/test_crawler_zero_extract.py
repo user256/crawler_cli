@@ -10,7 +10,16 @@ from crawler_cli.extract import _positive_int, extract_image_references
 
 @pytest.mark.parametrize(
     "raw,expected",
-    [("1125", 1125), ("1125.0", 1125), (" 640 ", 640), ("100px", 100), ("0", None), ("", None), ("auto", None), (None, None)],
+    [
+        ("1125", 1125),
+        ("1125.0", 1125),
+        (" 640 ", 640),
+        ("100px", 100),
+        ("0", None),
+        ("", None),
+        ("auto", None),
+        (None, None),
+    ],
 )
 def test_dimensions_parse_like_browsers(raw, expected):
     """B1: width="1125.0" is 1125 to a browser, not a missing dimension."""

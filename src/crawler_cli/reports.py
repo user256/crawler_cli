@@ -1333,7 +1333,9 @@ class CrawlReports:
             group["page_count"] = len(pages)
             group["example_page"] = min(pages)
             summary.append(group)
-        return sorted(summary, key=lambda row: (-int(cast(int, row["page_count"])), str(row["issue"]), str(row["image_url"])))
+        return sorted(
+            summary, key=lambda row: (-int(cast(int, row["page_count"])), str(row["issue"]), str(row["image_url"]))
+        )
 
     async def internal_link_quality(self) -> list[dict[str, object]]:
         """Internal links carrying weak crawl or consolidation signals, one row per issue.

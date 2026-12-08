@@ -2192,10 +2192,7 @@ async def test_asset_links_are_recorded_not_fetched(store: AsyncpgStore) -> None
 async def test_internal_link_quality_ignores_external_links(store: AsyncpgStore) -> None:
     """B6: external outbound links stay inventory, not internal link-quality rows."""
     pages = {
-        "https://ilq.example/": (
-            "<html><body><a href='https://giftnote.com/x'></a>"
-            "<a href='/a'></a></body></html>"
-        ),
+        "https://ilq.example/": ("<html><body><a href='https://giftnote.com/x'></a><a href='/a'></a></body></html>"),
         "https://ilq.example/a": "<html><body><a href='/'>Home</a></body></html>",
     }
     engine = CrawlEngine(
