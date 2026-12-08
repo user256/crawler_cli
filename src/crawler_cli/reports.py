@@ -752,6 +752,12 @@ class CrawlReports:
                    {extraction_field} AS content_extracted
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             WHERE s.run_id = $1
+              -- Indexability is a page question: leave images and other
+              -- non-HTML responses out (B5).
+              AND NOT EXISTS (
+                  SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{{}}'::jsonb)) header
+                  WHERE lower(header.key) = 'content-type' AND header.value !~* 'html'
+              )
             ORDER BY u.url
             """,
             run_id,

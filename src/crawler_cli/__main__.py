@@ -824,6 +824,7 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
         cms_detection=getattr(args, "cms_detection", False),
         analytics_detection=getattr(args, "analytics_detection", False),
         skip_amp_variants=getattr(args, "skip_amp_variants", False),
+        follow_asset_links=getattr(args, "follow_asset_links", False),
         analytics_expected_ids=getattr(args, "analytics_expected_id", []) or [],
         discover_javascript_urls=(getattr(args, "discover_js_urls", False) or getattr(args, "follow_js_urls", False)),
         follow_javascript_urls=getattr(args, "follow_js_urls", False),
@@ -1518,6 +1519,12 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         help="Do not enqueue AMP-shaped URLs (a /amp path tail or amp=1 query param) at "
         "discovery time, saving crawl budget (ticket 103). Default OFF: crawl-and-classify "
         "so AMP canonical-hygiene reporting keeps working.",
+    )
+    parser.add_argument(
+        "--follow-asset-links",
+        action="store_true",
+        help="Fetch <a href> links to static assets (images, CSS/JS, fonts, media) as if they were pages. "
+        "Default OFF: they are recorded as discovered but not fetched. PDFs are always crawled.",
     )
     parser.add_argument("--cms-detection", action="store_true", help="Enable CMS platform detection")
     parser.add_argument(

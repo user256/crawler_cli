@@ -2158,3 +2158,31 @@ async def test_bare_host_seed_stores_homepage_once(store: AsyncpgStore) -> None:
         ]
     assert urls == ["https://bare.example/", "https://bare.example/a"]
     assert await CrawlReports(store, run_id="bare-run").orphan_pages() == []
+
+
+@pytest.mark.asyncio
+async def test_asset_links_are_recorded_not_fetched(store: AsyncpgStore) -> None:
+    """B5: <a href="...jpg"> gallery links are not fetched as pages; PDFs still are."""
+    pages = {
+        "https://assets.example/": (
+            "<html><body><a href='/cdn/shop/files/bottle.jpg?width=1000'>zoom</a>"
+            "<a href='/guide.pdf'>guide</a><a href='/p'>p</a></body></html>"
+        ),
+        "https://assets.example/p": "<html><body>p</body></html>",
+        "https://assets.example/guide.pdf": "%PDF-1.4",
+    }
+    fetched: list[str] = []
+
+    class RecordingBackend(FakeBackend):
+        async def fetch(self, url: str) -> FetchResponse:
+            fetched.append(url)
+            return await super().fetch(url)
+
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, default_open_crawl_limit=10, discover_sitemaps=False, respect_robots_txt=False),
+        store=store,
+    )
+    engine.backend = RecordingBackend(pages)
+    await engine.crawl_open(["https://assets.example/"], max_urls=10, run_id="assets-run")
+    assert sorted(fetched) == sorted(pages)
+    assert not any("/cdn/" in url for url in fetched)

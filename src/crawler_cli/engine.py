@@ -29,7 +29,7 @@ from .backends import AiohttpBackend, ObscuraFetchBackend, PlaywrightBackend, Ra
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
-from .config import CrawlConfig
+from .config import CrawlConfig, is_static_asset_url
 from .css_urls import (
     CssToken,
     InlineCss,
@@ -2059,6 +2059,7 @@ class CrawlEngine:
             css_to_enqueue: list[tuple[str, int, str | None, float]] = []
             render_dom_to_enqueue: list[tuple[str, int, str | None, float]] = []
             out_of_scope_discovered: list[str] = []
+            static_asset_links: list[str] = []
             out_of_scope_javascript: list[str] = []
             out_of_scope_css: list[str] = []
             done_urls: list[str] = []
@@ -2109,6 +2110,11 @@ class CrawlEngine:
                         # AMP URL shapes (ticket 103).  They're still recorded as
                         # discovered-but-out-of-scope so provenance is preserved.
                         out_of_scope_discovered.append(link.href)
+                        continue
+                    if not self.config.follow_asset_links and is_static_asset_url(link.href):
+                        # An <a href> to an image or other asset is not a page
+                        # (B5): keep the provenance, skip the fetch.
+                        static_asset_links.append(link.href)
                         continue
                     if self.config.should_crawl_url(link.href):
                         discovered_to_enqueue.append(
@@ -2204,6 +2210,12 @@ class CrawlEngine:
                     list(dict.fromkeys(out_of_scope_discovered)),
                     source="link",
                     detail="path_out_of_scope",
+                )
+            if static_asset_links:
+                await self._record_out_of_scope_urls(
+                    list(dict.fromkeys(static_asset_links)),
+                    source="link",
+                    detail="static_asset",
                 )
             if out_of_scope_javascript:
                 await self._record_out_of_scope_urls(

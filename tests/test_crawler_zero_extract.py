@@ -59,3 +59,29 @@ def test_links_to_bare_host_are_stored_with_root_path():
     html = '<a href="https://e.test">Home</a><a href="/">Home again</a>'
     links = extract_links(html, "https://e.test/page")
     assert [link.href for link in links] == ["https://e.test/"]
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("https://e.test/cdn/shop/files/a.JPG?width=1000", True),
+        ("https://e.test/x.woff2", True),
+        ("https://e.test/guide.pdf", False),
+        ("https://e.test/products/jpg-lovers", False),
+        ("https://e.test/", False),
+    ],
+)
+def test_static_asset_urls(url, expected):
+    """B5: asset links are not pages."""
+    from crawler_cli.config import is_static_asset_url
+
+    assert is_static_asset_url(url) is expected
+
+
+def test_follow_asset_links_flag_maps_into_config():
+    from crawler_cli.__main__ import _build_config, _build_parser
+
+    args = _build_parser().parse_args(["crawl", "https://e.test/", "--follow-asset-links"])
+    assert _build_config(args).follow_asset_links is True
+    args = _build_parser().parse_args(["crawl", "https://e.test/"])
+    assert _build_config(args).follow_asset_links is False
