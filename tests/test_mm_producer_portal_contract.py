@@ -5,6 +5,7 @@ This is not a worker seal, producer attestation, or readiness-signing test.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,6 +34,8 @@ class _Site(BaseHTTPRequestHandler):
 
 
 def test_real_producer_artifact_is_partial_in_staged_portal_translator(tmp_path):
+    if not shutil.which('php'):
+        pytest.skip('php is required for the cross-repository contract')
     portal = os.environ.get('MM_PORTAL_WORKTREE')
     if not portal:
         pytest.skip('MM_PORTAL_WORKTREE must name a Portal checkout with the staged translator')
@@ -80,3 +83,30 @@ def test_real_producer_artifact_is_partial_in_staged_portal_translator(tmp_path)
     catch (MigrationManager_CrawlResultAdapterException $e) { exit(0); }'''
     rejected = subprocess.run(['php', '-r', php_reject, str(artifact)], env=env, capture_output=True, text=True, timeout=20)
     assert rejected.returncode == 0, rejected.stderr
+
+    # The separately staged candidate accepts the actual /3 file for offline
+    # inspection only. It remains partial and cannot enter the current seal.
+    php_candidate = r'''require getenv('MM_PORTAL_WORKTREE').'/modules/migration-manager/lib/CrawlResultAdapter.php';
+    $r=MigrationManager_CrawlResultAdapter::buildExperimentalV3Envelope($argv[1],
+        ['job_id'=>str_repeat('a',32),'attempt_id'=>str_repeat('b',32),'run_id'=>str_repeat('c',32)]);
+    try { MigrationManager_RunResultEnvelope::normalize(str_repeat('c',32), $r); $error = null; }
+    catch (InvalidArgumentException $e) { $error = $e->getMessage(); }
+    echo json_encode(['envelope'=>$r,'normalization_error'=>$error,
+        'experimental_release'=>MigrationManager_CrawlResultAdapter::EXPERIMENTAL_V3_RELEASE,
+        'pinned_release'=>MigrationManager_RunResultEnvelope::CRAWLER_RELEASE], JSON_THROW_ON_ERROR);'''
+    candidate = subprocess.run(['php', '-r', php_candidate, str(artifact)], env=env,
+                               capture_output=True, text=True, timeout=20)
+    assert candidate.returncode == 0, candidate.stderr
+    staged = json.loads(candidate.stdout)
+    # The standalone CLI does not enable Portal's guarded runtime budget, so
+    # its request counter remains zero. This is a concrete integration blocker;
+    # this test does not claim to exercise the worker seal or release pin.
+    assert summaries[0]['budget_requests_started'] == 0
+    assert staged['normalization_error'] == 'Actual request count cannot be less than emitted observations.'
+    envelope = staged['envelope']
+    assert envelope['crawler_schema_version'] == 'crawler-cli/crawl-artifact/3'
+    assert envelope['crawler_release'] == staged['experimental_release']
+    assert envelope['crawler_release'].startswith('crawler-cli@unreleased-')
+    assert len(envelope['observations']) == 1
+    assert envelope['terminal']['status'] == 'partial'
+    assert envelope['observations'][0]['extracted_fields']['static_link_inventory'] == rows[0]['static_link_inventory']
