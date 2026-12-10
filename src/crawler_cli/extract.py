@@ -212,6 +212,12 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
     soup = parse_html(html)
     base = document_url
     base_tag = soup.find("base", href=True)
+    # urllib's URL join/parser erase a syntactically present empty query. Portal
+    # identity distinguishes it, so refusing completeness avoids a false green.
+    def has_empty_query(value: str) -> bool:
+        clean = value.strip().strip("".join(map(chr, range(0x21)))).translate(str.maketrans("", "", "\t\r\n"))
+        return clean.split("#", 1)[0].endswith("?")
+
     try:
         if base_tag is not None:
             base = urljoin(document_url, str(base_tag.get("href", "")))
@@ -230,14 +236,27 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
             "extraction_cap": 5000,
             "truncated": True,
         }
+    if has_empty_query(document_url) or (base_tag is not None and has_empty_query(str(base_tag.get("href", "")))):
+        return {
+            "version": "static-anchor-inventory/1",
+            "state": "partial",
+            "reason": "ambiguous_empty_query",
+            "destinations": [],
+            "extraction_cap": 5000,
+            "truncated": True,
+        }
     destinations: list[str] = []
     seen: set[str] = set()
     reason = None
     for anchor in soup.find_all("a", href=True):
         try:
-            resolved = urljoin(base, str(anchor.get("href", "")).strip())
+            href = str(anchor.get("href", "")).strip()
+            resolved = urljoin(base, href)
             parsed = urlparse(resolved)
             if parsed.scheme not in {"http", "https"}:
+                continue
+            if has_empty_query(href):
+                reason = "ambiguous_empty_query"
                 continue
             if (not parsed.netloc or not parsed.hostname
                 or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)):
