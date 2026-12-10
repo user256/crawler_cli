@@ -99,13 +99,16 @@ def test_real_producer_artifact_is_partial_in_staged_portal_translator(tmp_path)
     assert candidate.returncode == 0, candidate.stderr
     staged = json.loads(candidate.stdout)
     # The standalone CLI does not enable Portal's guarded runtime budget, so
-    # its request counter remains zero. This is a concrete integration blocker;
-    # this test does not claim to exercise the worker seal or release pin.
+    # its request counter remains zero. This characterizes the unguarded CLI
+    # only; a guarded worker probe is needed to check the release pin.
     assert summaries[0]['budget_requests_started'] == 0
     assert staged['normalization_error'] == 'Actual request count cannot be less than emitted observations.'
     envelope = staged['envelope']
     assert envelope['crawler_schema_version'] == 'crawler-cli/crawl-artifact/3'
     assert envelope['crawler_release'] == staged['experimental_release']
+    assert staged['experimental_release'] != staged['pinned_release']
+    assert envelope['terminal']['actual_requests'] == 0
+    assert envelope['terminal']['actual_requests'] < len(envelope['observations'])
     assert envelope['crawler_release'].startswith('crawler-cli@unreleased-')
     assert len(envelope['observations']) == 1
     assert envelope['terminal']['status'] == 'partial'
