@@ -1,0 +1,40 @@
+# Static anchor inventory for Migration Manager
+
+Status: in progress; independent review and integration remain. Builder: Codex/GPT.
+
+Export an explicitly versioned, bounded per-page static HTTP(S) anchor inventory, including off-host links, without changing crawl frontier policy. Distinguish complete empty documents from partial or unavailable extraction, including truncated bodies and browser baselines. Independent review pending.
+
+Based on v0.3.0; upgrading to current master and deploying a crawler release need separate integration. Per-page evidence is not a run-wide coverage guarantee. Focused engine, contract and policy tests passed.
+
+The follow-up `frontier-coverage/1` summary reports the terminal frontier,
+observed admission-limit omissions and scope/operational signals. It always
+leaves source scope coverage unknown: sitemap discovery, off-host filtering,
+resume history and unobserved pages prevent a full census. Review pending.
+
+The producer must leave the static inventory unavailable when challenge
+detection is disabled: an HTTP 200 interstitial is not proof of a source page.
+This does not guarantee detection of every possible challenge; review and
+end-to-end evidence remain required.
+
+Kimi reviews found false-complete cases involving incomplete pages, failed
+admission, resumed runs, sitemap omissions and invalid documents, plus
+unrecognised backends and malformed anchors. Remediations through producer code
+revision `ad92e6f` fail closed and have focused regression coverage. A later
+robots declaration now takes precedence over an earlier guessed sitemap URL.
+Kimi's later review hit its usage limit before completion; no exact-head
+independent approval is claimed. The `/3` artifact is incompatible with the
+currently pinned `/2` Portal worker until explicitly adapted and released.
+Trusted run provenance, current-master integration, worker compatibility and
+end-to-end acceptance remain outstanding.
+
+2026-12-10: Claude found that URL resolution can erase a bare empty query that
+Portal identity treats as distinct. The draft marks ambiguous anchors, document
+URLs and base URLs partial, including control-character variants, instead of
+claiming a complete inventory. Claude static re-review passed after fixes. A
+local real-CLI crawl produced an actual /3 artifact that the staged Portal
+translator kept partial; the existing /2 worker rejected that same artifact,
+and the crawler exited nonzero. This cross-repository test is opt-in via
+MM_PORTAL_WORKTREE; it is not a released producer, worker integration, trusted
+seal or readiness-signing test. Main-branch reconciliation and final QA remain.
+
+- 2026-12-15 — Forward-porting the prototype from v0.3.0 to current master. Current master already uses artifact /9, so the combined contract uses /10. Portal support, exact release provenance and Claude QA remain outstanding. Earlier ticket number 431 collided with an unrelated merged ticket; this file is now unnumbered pending a project ticket claim.

@@ -278,6 +278,7 @@ class CrawlResult:
     render_discovery_attempted: bool = False
     render_discovery_complete: bool | None = None
     render_discovery_skip_reason: str | None = None
+    static_link_inventory: dict[str, Any] | None = None
     allowed_by_robots: bool | None = None
     skip_reason: str | None = None
     persist_error: str | None = None
@@ -332,6 +333,7 @@ class CrawlJobResult:
     persisted, but their frontier bookkeeping was not completed.
     """
     crawl_run_status: str | None = None
+    frontier_coverage: dict[str, Any] | None = None
     """Final status recorded for the open crawl run, when applicable."""
     budget_requests_started: int = 0
     budget_wire_bytes: int = 0

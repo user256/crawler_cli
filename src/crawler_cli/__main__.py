@@ -1893,7 +1893,9 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             allow_persist_failures=bool(getattr(args, "allow_persist_failures", False)),
         )
         persist_errors = job.persist_error_count
-        label = "Crawl interrupted" if job.interrupted else "Crawl complete"
+        label = ("Crawl interrupted" if job.interrupted else
+                 "Crawl incomplete" if job.crawl_run_status in {"complete_with_errors", "partial_budget_exhausted"}
+                 else "Crawl complete")
         durability_label = {
             "durable": "durable",
             "partially_durable": "partially durable",
@@ -1903,6 +1905,27 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             f"{label}: {job.crawled_count} crawled, {job.blocked_count} blocked by robots, "
             f"durability={durability_label}"
         )
+        coverage = job.frontier_coverage or {}
+        for key, description in (
+            ("link_candidate_occurrences_omitted_by_limit", "link candidates omitted by limit"),
+            ("enqueue_failed_batches", "frontier enqueue failures"),
+            ("noncomplete_static_inventory_pages", "pages with unverified static links"),
+            ("frontier_queued", "URLs still queued"),
+            ("frontier_pending", "URLs still pending"),
+        ):
+            if coverage.get(key):
+                summary += f", {coverage[key]} {description}"
+        if coverage.get("resumed") is True:
+            summary += ", previous-session evidence unverified"
+        if coverage.get("sitemap_discovery_limited") is True:
+            summary += ", sitemap discovery limited"
+        if coverage.get("sitemap_discovery_failed") is True:
+            summary += ", sitemap discovery failed"
+        if job.mode == "list":
+            unverified = sum(1 for result in job.results if not result.static_link_inventory
+                             or result.static_link_inventory.get("state") != "complete")
+            if unverified:
+                summary += f", {unverified} pages with unverified static links"
         if job.refresh_skipped_count:
             summary += f", {job.refresh_skipped_count} skipped (fresh within --refresh-days)"
         if job.retry_attempts:
@@ -2397,6 +2420,7 @@ class _SavedResult(TypedDict, total=False):
     render_discovery_attempted: bool
     render_discovery_complete: bool | None
     render_discovery_skip_reason: str | None
+    static_link_inventory: dict[str, Any] | None
     allowed_by_robots: bool | None
     skip_reason: str | None
     persist_error: str | None
@@ -2421,6 +2445,7 @@ class _SavedJob(TypedDict, total=False):
     run_id: str | None
     frontier_mark_done_failed_urls: list[str]
     crawl_run_status: str | None
+    frontier_coverage: dict[str, Any] | None
     budget_requests_started: int
     budget_wire_bytes: int
     budget_decoded_bytes: int
@@ -3568,6 +3593,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             render_discovery_attempted=bool(item.get("render_discovery_attempted", False)),
             render_discovery_complete=item.get("render_discovery_complete"),
             render_discovery_skip_reason=item.get("render_discovery_skip_reason"),
+            static_link_inventory=item.get("static_link_inventory"),
             allowed_by_robots=item.get("allowed_by_robots"),
             skip_reason=item.get("skip_reason"),
             persist_error=item.get("persist_error"),
@@ -3582,7 +3608,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             redirect_chain=list(item.get("redirect_chain", []) or []),
         )
 
-    known_artifact_versions = frozenset(f"crawler-cli/crawl-artifact/{version}" for version in range(1, 10))
+    known_artifact_versions = frozenset(f"crawler-cli/crawl-artifact/{version}" for version in range(1, 11))
 
     def _validate_schema_version(payload: Mapping[str, object]) -> None:
         """Accept unstamped or known historical artifacts, reject unknown stamps."""
@@ -3635,6 +3661,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             interrupted=bool(summary.get("interrupted", False)),
             frontier_mark_done_failed_urls=list(summary.get("frontier_mark_done_failed_urls", []) or []),
             crawl_run_status=summary.get("crawl_run_status"),
+            frontier_coverage=summary.get("frontier_coverage"),
             budget_requests_started=int(summary.get("budget_requests_started", 0) or 0),
             budget_wire_bytes=int(summary.get("budget_wire_bytes", 0) or 0),
             budget_decoded_bytes=int(summary.get("budget_decoded_bytes", 0) or 0),
@@ -3668,6 +3695,7 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             interrupted=bool(saved_payload.get("interrupted", False)),
             frontier_mark_done_failed_urls=list(saved_payload.get("frontier_mark_done_failed_urls", []) or []),
             crawl_run_status=saved_payload.get("crawl_run_status"),
+            frontier_coverage=saved_payload.get("frontier_coverage"),
             budget_requests_started=int(saved_payload.get("budget_requests_started", 0) or 0),
             budget_wire_bytes=int(saved_payload.get("budget_wire_bytes", 0) or 0),
             budget_decoded_bytes=int(saved_payload.get("budget_decoded_bytes", 0) or 0),

@@ -29,7 +29,7 @@ __all__ = [
     "serialize_crawl_job",
 ]
 
-CRAWL_ARTIFACT_SCHEMA_VERSION = "crawler-cli/crawl-artifact/9"
+CRAWL_ARTIFACT_SCHEMA_VERSION = "crawler-cli/crawl-artifact/10"
 """Schema identifier stamped on saved crawl artifacts (ticket 3344).
 
 Downstream consumers (e.g. the portal migration worker) pin on this string;
@@ -158,6 +158,7 @@ def serialize_crawl_result(result: CrawlResult) -> dict[str, object]:
         "body_truncation_reason": result.body_truncation_reason,
         "content_hash_sha256": result.content_hash_sha256,
         "content_hash_simhash": result.content_hash_simhash,
+        "static_link_inventory": result.static_link_inventory,
         "discovered_links": [
             {
                 "href": link.href,
@@ -270,6 +271,7 @@ def serialize_job_summary_metadata(job: CrawlJobResult, *, saved_to: str | None 
         "frontier_mark_done_error_count": job.frontier_mark_done_error_count,
         "frontier_mark_done_failed_urls": job.frontier_mark_done_failed_urls,
         "crawl_run_status": job.crawl_run_status,
+        "frontier_coverage": job.frontier_coverage,
         "retry_attempts": job.retry_attempts,
         "interrupted": job.interrupted,
         "saved_to": job.saved_to if saved_to is None else saved_to,
@@ -312,6 +314,7 @@ def serialize_crawl_job(job: CrawlJobResult, *, saved_to: str | None = None) -> 
         "frontier_mark_done_error_count": job.frontier_mark_done_error_count,
         "frontier_mark_done_failed_urls": job.frontier_mark_done_failed_urls,
         "crawl_run_status": job.crawl_run_status,
+        "frontier_coverage": job.frontier_coverage,
         "retry_attempts": job.retry_attempts,
         "interrupted": job.interrupted,
         "refresh_skipped_count": job.refresh_skipped_count,

@@ -25,7 +25,7 @@ from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
 from .authorisation import ScopeManifestDenied, ScopePurpose, describe_manifest
 from .destination_policy import DestinationRejection, destination_capabilities
-from .backends import AiohttpBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import AiohttpBackend, CurlCffiBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -40,7 +40,7 @@ from .css_urls import (
 )
 from .custom_extract import CustomExtractor
 from .detection import CMSDetector, AnalyticsDetector
-from .extract import extract_links, extract_page_data, normalize_empty_path, parse_html
+from .extract import extract_links, extract_page_data, extract_static_anchor_inventory, normalize_empty_path, parse_html
 from .hashing import main_content_fingerprint, sha256_hash, simhash64
 from .javascript_urls import (
     InlineJavaScript,
@@ -889,6 +889,14 @@ class CrawlEngine:
                 else (True if self.config.respect_robots_txt else None)
             ),
             skip_reason=reason,
+            static_link_inventory={
+                "version": "static-anchor-inventory/1",
+                "state": "unavailable",
+                "reason": reason,
+                "destinations": [],
+                "extraction_cap": 5000,
+                "truncated": False,
+            },
         )
 
     def _scope_snapshot(self) -> dict[str, Any] | None:
@@ -966,6 +974,7 @@ class CrawlEngine:
                 # a plain max_response_bytes prefix; this feature must not
                 # silently change ordinary crawls.
                 body_opaque = response.body_truncated and response.body_truncation_reason is not None
+                original_response = response
                 if self.config.detect_challenges and not body_opaque:
                     response, challenge_kind = await self._handle_challenge(url, response)
                 if self._adaptive is not None and challenge_kind is None:
@@ -1111,6 +1120,38 @@ class CrawlEngine:
                     if self._custom_extractor is not None:
                         custom_data = self._custom_extractor.extract(response.text)
 
+                static_link_inventory: dict[str, object] = {
+                    "version": "static-anchor-inventory/1",
+                    "state": "unavailable",
+                    "reason": skip_reason or "not_html_or_successful",
+                    "destinations": [],
+                    "extraction_cap": 5000,
+                    "truncated": False,
+                }
+                if challenge_kind is None and response.body_truncated:
+                    static_link_inventory.update(state="partial", reason="body_truncated", truncated=True)
+                elif not self.config.detect_challenges:
+                    # A challenge response can be a 200 HTML page. Without the
+                    # detector, an empty interstitial must never certify that
+                    # the requested source page has no matching anchors.
+                    static_link_inventory["reason"] = "challenge_detection_disabled"
+                elif challenge_kind is None and response.status == 206:
+                    # A partial-content response is not a complete
+                    # representation even when the transport read all bytes.
+                    static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
+                elif (challenge_kind is None and response.status == 200 and raw_html is not None
+                      and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"):
+                    if (
+                        type(self.backend) not in (AiohttpBackend, CurlCffiBackend)
+                        or self.config.backend == "playwright"
+                        or response is not original_response
+                    ):
+                        static_link_inventory["reason"] = "raw_baseline_unavailable"
+                    else:
+                        static_link_inventory = await asyncio.to_thread(
+                            extract_static_anchor_inventory, response.text, response.url
+                        )
+
                 browser_runtime = self._build_browser_runtime()
                 result = CrawlResult(
                     requested_url=response.requested_url,
@@ -1149,6 +1190,7 @@ class CrawlEngine:
                     render_discovery_attempted=render_discovery_attempted,
                     render_discovery_complete=render_discovery_complete,
                     render_discovery_skip_reason=render_discovery_skip_reason,
+                    static_link_inventory=static_link_inventory,
                     allowed_by_robots=True if self.config.respect_robots_txt else None,
                     skip_reason=skip_reason,
                     challenge=challenge_kind,
@@ -1328,6 +1370,7 @@ class CrawlEngine:
                 render_discovery_attempt_count=sum(result.render_discovery_attempted for result in results),
             )
             await self._apply_budget_summary(job)
+            self._apply_list_evidence_status(job)
             await self._save_results(job, save_to)
         return results
 
@@ -1416,6 +1459,7 @@ class CrawlEngine:
                 else "complete"
             )
             await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
+        self._apply_list_evidence_status(job)
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -1433,6 +1477,20 @@ class CrawlEngine:
             await self._save_results(job, save_to)
         return job
 
+    @staticmethod
+    def _apply_list_evidence_status(job: CrawlJobResult) -> None:
+        """List artifacts cannot certify sources whose static evidence is missing."""
+        if job.interrupted:
+            job.crawl_run_status = "interrupted"
+        elif job.budget_stop_reason is not None:
+            job.crawl_run_status = "partial_budget_exhausted"
+        elif (len(job.results) != len(job.seed_urls)
+              or any(not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results)
+              or job.persist_error_count):
+            job.crawl_run_status = "complete_with_errors"
+        else:
+            job.crawl_run_status = "complete"
+
     def _sitemap_url_reject_reason(
         self,
         url: str,
@@ -1446,10 +1504,17 @@ class CrawlEngine:
         host-scope violations, and (when *check_path*) path exclusions
         (ticket 087).
         """
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname
+            _ = parsed.port  # urllib validates port syntax lazily.
+        except ValueError:
+            return "malformed_url"
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not hostname:
             if parsed.scheme and parsed.scheme not in {"http", "https"}:
                 return "unsupported_scheme"
+            return "malformed_url"
+        if any(ch.isspace() or ord(ch) < 32 for ch in hostname):
             return "malformed_url"
         if parsed.username is not None or parsed.password is not None:
             return "credential_url"
@@ -1677,7 +1742,7 @@ class CrawlEngine:
         self,
         seeds: list[str],
         limit: int,
-    ) -> list[tuple[str, int, str | None, float]]:
+    ) -> tuple[list[tuple[str, int, str | None, float]], bool, bool]:
         """Fetch robots.txt + well-known sitemaps, parse them, enqueue URLs.
 
         Applies the same host-scope, URL-safety, frontier-budget, and
@@ -1686,6 +1751,8 @@ class CrawlEngine:
         sitemap_urls: list[tuple[str, str]] = []
         parser = SitemapParser()
         rejects: list[tuple[str, str]] = []
+        limited = False
+        failed = False
         for seed in seeds:
             # 1. robots.txt sitemap directives
             robots_sitemaps = await self._robots.sitemaps(seed)
@@ -1697,16 +1764,18 @@ class CrawlEngine:
 
         # Deduplicate while preserving order; drop out-of-scope sitemap docs
         # before any fetch (ticket 087).
-        seen: set[str] = set()
+        seen: dict[str, int] = {}
         unique_sitemaps: list[tuple[str, str]] = []
         for sm_url, source_kind in sitemap_urls:
             if sm_url in seen:
+                if source_kind == "robots_sitemap":
+                    unique_sitemaps[seen[sm_url]] = (sm_url, source_kind)
                 continue
-            seen.add(sm_url)
             reason = self._sitemap_url_reject_reason(sm_url, seeds, check_path=False)
             if reason is not None:
                 rejects.append((sm_url, reason))
                 continue
+            seen[sm_url] = len(unique_sitemaps)
             unique_sitemaps.append((sm_url, source_kind))
 
         all_page_urls: list[tuple[str, str]] = []  # (url, detail=sitemap_url)
@@ -1714,7 +1783,11 @@ class CrawlEngine:
         # frontier budget. A sitemap index can repeat a shard and individual
         # urlsets commonly repeat locs; letting those duplicates into
         # ``all_page_urls`` would spend slots that the frontier later rejects.
-        seen_page_urls: set[str] = set()
+        # Seeds are already in the frontier and consume budget there. Do not
+        # reserve a second slot when a sitemap lists one of them.
+        seen_page_urls: set[str] = set(seeds)
+        seed_sources: list[tuple[str, str]] = []
+        seed_hreflang_seen: set[str] = set()
         hreflang_data: list[tuple[str, list]] = []  # (page_url, hreflang_links)
         page_budget = await self._remaining_frontier_budget(limit)
 
@@ -1725,7 +1798,11 @@ class CrawlEngine:
         fetched: set[str] = set()
         while current_level:
             if page_budget is not None and len(all_page_urls) >= page_budget:
+                limited = True
                 break
+            if any(sm_url not in fetched and depth > self.config.sitemap_max_depth
+                   for sm_url, _, depth in current_level):
+                limited = True
             # Filter out already-fetched or too-deep items.
             to_fetch_now = [
                 (sm_url, source_kind, depth)
@@ -1752,11 +1829,19 @@ class CrawlEngine:
             # Process in bounded batches to respect worker limit.
             for i in range(0, len(to_fetch_now), fetch_limit):
                 if page_budget is not None and len(all_page_urls) >= page_budget:
+                    limited = True
                     break
                 batch = to_fetch_now[i : i + fetch_limit]
                 batch_results = await asyncio.gather(*[_fetch_one(sm_url, sk, depth) for sm_url, sk, depth in batch])
                 for sm_url, source_kind, depth, response in batch_results:
-                    if response is None or response.status != 200:
+                    if response is None:
+                        failed = True
+                        continue
+                    if response.status != 200:
+                        # Guessed well-known locations may legitimately be
+                        # absent; explicitly listed sitemaps may not.
+                        if source_kind == "robots_sitemap" or depth > 0:
+                            failed = True
                         continue
                     try:
                         doc = parser.parse(sm_url, response.body, response.headers.get("Content-Type"))
@@ -1764,6 +1849,7 @@ class CrawlEngine:
                         # A single malformed/truncated sitemap must not abort the
                         # whole crawl; skip it and continue with the others.
                         logger.warning("Skipping unparseable sitemap %s: %s", sm_url, exc)
+                        failed = True
                         continue
                     if doc.kind == "sitemap_index":
                         for child in doc.children:
@@ -1771,19 +1857,39 @@ class CrawlEngine:
                                 continue
                             reason = self._sitemap_url_reject_reason(child, seeds, check_path=False)
                             if reason is not None:
+                                if reason in {"malformed_url", "unsupported_scheme", "credential_url"}:
+                                    failed = True
                                 rejects.append((child, reason))
                                 continue
                             next_level.append((child, source_kind, depth + 1))
                     else:
+                        if len(doc.urls) > self.config.sitemap_max_urls:
+                            limited = True
                         for su in doc.urls[: self.config.sitemap_max_urls]:
                             reason = self._sitemap_url_reject_reason(su.loc, seeds, check_path=True)
                             if reason is not None:
+                                if reason in {"malformed_url", "unsupported_scheme", "credential_url"}:
+                                    failed = True
                                 rejects.append((su.loc, reason))
                                 continue
                             if su.loc in seen_page_urls:
+                                if su.loc in seeds:
+                                    seed_sources.append((su.loc, sm_url))
+                                    if su.loc not in seed_hreflang_seen:
+                                        seed_hreflang_seen.add(su.loc)
+                                        kept_hreflang = []
+                                        for hl in su.hreflang_links:
+                                            hl_reason = self._sitemap_url_reject_reason(hl.href, seeds, check_path=True)
+                                            if hl_reason is not None:
+                                                rejects.append((hl.href, hl_reason))
+                                            else:
+                                                kept_hreflang.append(hl)
+                                        if kept_hreflang:
+                                            hreflang_data.append((su.loc, kept_hreflang))
                                 continue
                             seen_page_urls.add(su.loc)
                             if page_budget is not None and len(all_page_urls) >= page_budget:
+                                limited = True
                                 break
                             all_page_urls.append((su.loc, sm_url))
                             if su.hreflang_links:
@@ -1807,6 +1913,8 @@ class CrawlEngine:
         ]
         remaining = await self._remaining_frontier_budget(limit)
         if remaining is not None:
+            if len(frontier_data) > remaining:
+                limited = True
             frontier_data = frontier_data[:remaining]
         enqueued_urls = {item[0] for item in frontier_data}
 
@@ -1819,12 +1927,14 @@ class CrawlEngine:
             in_scope_pairs = [(url, sm_url) for url, sm_url in all_page_urls if url in enqueued_urls]
             if in_scope_pairs:
                 await self.store.record_sources_bulk(in_scope_pairs, source="sitemap")
+        if seed_sources:
+            await self.store.record_sources_bulk(seed_sources, source="sitemap")
 
         # Persist hreflang from sitemap in one bulk call (ticket-065).
         if hreflang_data and self.store is not None:
             await self.store.persist_sitemap_hreflang_bulk(hreflang_data)
 
-        return frontier_data
+        return frontier_data, limited, failed
 
     def _log_scope_manifest(self) -> None:
         """Log the active manifest by reference and digest, never by contents."""
@@ -2072,6 +2182,9 @@ class CrawlEngine:
         # Calibrate before sitemap discovery so the origin sees the bounded
         # probe first, not a burst of sitemap fetches (ticket 261).
         await self._calibrate_adaptive_rate(seeds)
+        seed_scope_excluded = 0
+        sitemap_limited = False
+        sitemap_failed = False
         if not resume:
             # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching).
             # The run's config keeps the seeds as given (its hash decides resume
@@ -2088,6 +2201,7 @@ class CrawlEngine:
                 if self.config.should_crawl_url(url)
             ]
             seed_skip = [url for url in seeds if not self.config.should_crawl_url(url)]
+            seed_scope_excluded = len(seed_skip)
             if seed_skip:
                 await self._record_out_of_scope_urls(seed_skip, source="seed", detail="path_out_of_scope")
             if seed_enqueue:
@@ -2095,7 +2209,7 @@ class CrawlEngine:
             if archive_enqueue:
                 await self._enqueue_frontier(archive_enqueue, source="archive_org")
             if self.config.discover_sitemaps and not self.config.skip_sitemaps:
-                await self._discover_and_enqueue_sitemaps(seeds, limit)
+                _, sitemap_limited, sitemap_failed = await self._discover_and_enqueue_sitemaps(seeds, limit)
         else:
             # Resume: reset stale pending items back to queued
             reset_count = await self.store.frontier_reset_all_pending_to_queued()
@@ -2112,6 +2226,9 @@ class CrawlEngine:
         session_render_candidates = 0
         session_render_dom_enqueued = 0
         session_render_attempts = 0
+        budget_omitted_candidates = 0
+        scope_excluded_candidates = seed_scope_excluded
+        enqueue_failed_batches = 0
         frontier_mark_done_failed_urls: list[str] = []
         # in_flight maps task → (url, depth, parent_url, retry_count)
         in_flight: dict[asyncio.Task, tuple[str, int, str | None, int]] = {}
@@ -2129,6 +2246,9 @@ class CrawlEngine:
             nonlocal session_render_candidates
             nonlocal session_render_dom_enqueued
             nonlocal session_render_attempts
+            nonlocal budget_omitted_candidates
+            nonlocal scope_excluded_candidates
+            nonlocal enqueue_failed_batches
             nonlocal _jsonl_fh
             nonlocal frontier_mark_done_failed_urls
             discovered_to_enqueue: list[tuple[str, int, str | None, float]] = []
@@ -2282,6 +2402,7 @@ class CrawlEngine:
                     result.css_url_candidates = []
                     result.render_url_candidates = []
 
+            scope_excluded_candidates += len(out_of_scope_discovered)
             if out_of_scope_discovered:
                 await self._record_out_of_scope_urls(
                     list(dict.fromkeys(out_of_scope_discovered)),
@@ -2318,11 +2439,13 @@ class CrawlEngine:
                     else:
                         queued_count, pending_count, done_count = await self.store.frontier_stats()
                         remaining_frontier_budget = max(0, limit - (queued_count + pending_count + done_count))
+                        budget_omitted_candidates += max(0, len(discovered_to_enqueue) - remaining_frontier_budget)
                         if remaining_frontier_budget > 0:
                             await self._enqueue_frontier(
                                 discovered_to_enqueue[:remaining_frontier_budget], source="link"
                             )
                 except Exception as exc:  # noqa: BLE001 - link enqueue is best-effort
+                    enqueue_failed_batches += 1
                     logger.warning(
                         "Failed to enqueue %d discovered links (%s) — they will be rediscovered from sibling pages",
                         len(discovered_to_enqueue),
@@ -2498,6 +2621,7 @@ class CrawlEngine:
                             in_flight[task] = item
                         else:
                             path_skipped.append(url)
+                    scope_excluded_candidates += len(path_skipped)
                     if path_skipped:
                         await self._record_out_of_scope_urls(path_skipped, source="link", detail="path_out_of_scope")
 
@@ -2531,6 +2655,45 @@ class CrawlEngine:
                 render_discovery_attempt_count=session_render_attempts,
             )
             await self._apply_budget_summary(job)
+            queued_count, pending_count, done_count = await self.store.frontier_stats()
+            noncomplete_pages = sum(
+                1
+                for result in results
+                if not result.static_link_inventory or result.static_link_inventory.get("state") != "complete"
+            )
+            # Frontier extraction has already discarded disallowed hosts.
+            # Count retained static destinations separately; partial inventories
+            # can still undercount, and the metric is not a whole-site census.
+            observed_offhost_exclusions = sum(
+                1
+                for result in results
+                for destination in (result.static_link_inventory or {}).get("destinations", [])
+                if self.config.same_host_only and not self.config.is_host_allowed(destination, seeds)
+            )
+            job.frontier_coverage = {
+                "version": "frontier-coverage/1",
+                "scope_coverage": "unknown",
+                "scope_coverage_reason": "source_scope_not_certified",
+                "session_only": True,
+                "resumed": resume,
+                "frontier_drained": queued_count == 0 and pending_count == 0,
+                "frontier_queued": queued_count,
+                "frontier_pending": pending_count,
+                "frontier_done": done_count,
+                "link_candidate_occurrences_omitted_by_limit": budget_omitted_candidates,
+                "scope_excluded_candidate_occurrences": scope_excluded_candidates,
+                "observed_static_offhost_exclusions": observed_offhost_exclusions,
+                "enqueue_failed_batches": enqueue_failed_batches,
+                "noncomplete_static_inventory_pages": noncomplete_pages,
+                "sitemap_coverage": "unknown"
+                if self.config.discover_sitemaps and not self.config.skip_sitemaps
+                else "not_requested",
+                "sitemap_discovery_limited": sitemap_limited,
+                "sitemap_discovery_failed": sitemap_failed,
+                "refresh_skipped_count": self._refresh_skipped,
+                "interrupted": interrupted,
+                "budget_stop_reason": job.budget_stop_reason,
+            }
             if interrupted:
                 logger.warning("Crawl interrupted: %d URLs crawled before stop", session_crawled)
             if job.persist_error_count:
@@ -2563,7 +2726,8 @@ class CrawlEngine:
                 else "partial_budget_exhausted"
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
-                if job.persist_error_count or job.frontier_mark_done_error_count
+                if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
+                    or budget_omitted_candidates or sitemap_limited or sitemap_failed or noncomplete_pages or queued_count or pending_count)
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status
