@@ -1546,7 +1546,8 @@ unreachable robots.txt sources. `robots_sitemap_discovery` remains `unknown`
 until robots response completeness can be authenticated.
 `prior_session_evidence` is `unknown` for resumed runs. When robots
 completeness is unproven, `sitemap_discovery_failed` is null unless a failure
-is actually observed; null is not a successful discovery.
+is actually observed; null is not a successful discovery, including when
+sitemap discovery was not requested.
 Resumed output contains this session's observations, not a complete run history;
 prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
 List crawls and older artifacts do not provide this summary.

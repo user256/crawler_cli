@@ -2696,7 +2696,7 @@ class CrawlEngine:
                 "enqueue_failed_batches": enqueue_failed_batches,
                 "noncomplete_static_inventory_pages": noncomplete_pages,
                 "sitemap_coverage": "unknown"
-                if self.config.discover_sitemaps and not self.config.skip_sitemaps
+                if resume or (self.config.discover_sitemaps and not self.config.skip_sitemaps)
                 else "not_requested",
                 "sitemap_discovery_limited": None if resume else sitemap_limited,
                 "sitemap_discovery_failed": (
