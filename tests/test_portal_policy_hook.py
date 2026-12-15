@@ -16,6 +16,7 @@ from crawler_cli.backends import AiohttpBackend, _PinnedResolver, _WireBodyDecod
 from crawler_cli.budget import RunBudget, RunBudgetExhausted
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
+from crawler_cli.persistence import MemoryStore
 from crawler_cli.portal_policy import (
     ConnectionPurpose,
     PinnedConnection,
@@ -1001,3 +1002,48 @@ async def test_corrupt_brotli_body_is_opaque() -> None:
     assert result.body_truncated is True
     assert result.body_truncation_reason == "incomplete_content_encoding"
     assert result.skip_reason == "body_truncated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("truncated", [True, False])
+async def test_guarded_robots_completeness_controls_authorization(truncated: bool) -> None:
+    policy = RecordingPolicy()
+    requests = []
+
+    async def robots(_request: web.Request) -> web.Response:
+        requests.append("robots")
+        text = "User-agent: *\nAllow: /\n"
+        if truncated:
+            text += "# padding\n" * 30 + "Disallow: /page\n"
+        return web.Response(text=text)
+
+    async def page(_request: web.Request) -> web.Response:
+        requests.append("page")
+        return web.Response(text="<html>page</html>", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/robots.txt", robots)
+    app.router.add_get("/page", page)
+    runner, base = await _start_app(app)
+    target = f"{base.replace('127.0.0.1', 'localhost')}/page"
+    engine = CrawlEngine(
+        CrawlConfig(
+            portal_connection_policy=policy,
+            max_response_bytes=48,
+            max_concurrency=1,
+            rate_limit_per_second=0,
+            challenge_escalate_to_browser=False,
+            discover_sitemaps=True,
+        ),
+        store=MemoryStore(),
+    )
+    try:
+        job = await engine.crawl_open([target], max_urls=10)
+    finally:
+        await engine.close()
+        await runner.cleanup()
+    assert "robots" in requests
+    assert ("page" in requests) is not truncated
+    if truncated:
+        assert job.frontier_coverage["sitemap_discovery_failed"] is True
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
