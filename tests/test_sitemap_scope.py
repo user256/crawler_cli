@@ -632,3 +632,107 @@ async def test_unreachable_robots_declaration_marks_sitemap_evidence_failed():
     assert job.frontier_coverage["sitemap_discovery_failed"] is True
     assert job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
     assert job.frontier_coverage["prior_session_evidence"] == "not_applicable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,failed", [(401, True), (403, True), (429, True), (500, True), (302, True), (404, False), (410, False)]
+)
+async def test_guessed_sitemap_errors_are_not_reported_as_absent(monkeypatch, status, failed):
+    root = "https://example.com/"
+
+    class StatusBackend(TrackingBackend):
+        async def fetch(self, url):
+            response = await super().fetch(url)
+            if url == root + "sitemap.xml":
+                response.status = status
+            return response
+
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", StatusBackend)
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False, detect_challenges=False),
+        store=TrackingStore(),
+    )
+    engine.backend = StatusBackend({root: (b"<html>home</html>", "text/html")})
+    engine._robots = FakeRobots()
+    job = await engine.crawl_open([root], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_failed"] is (True if failed else None)
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_rejected_declared_sitemap_is_incomplete_even_when_scope_rejects_it(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    source = "https://other.example/sitemap.xml"
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, same_host_only=True, respect_robots_txt=False),
+        store=TrackingStore(),
+    )
+    engine.backend = TrackingBackend({root: (b"<html>home</html>", "text/html")})
+    engine._robots = FakeRobots(sitemaps=[source])
+    job = await engine.crawl_open([root], max_urls=10)
+    assert source not in engine.backend.fetched
+    assert job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert job.frontier_coverage["sitemap_rejected_declared_source_count"] == 1
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_rejected_sitemap_index_child_is_incomplete(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    source = root + "sitemap.xml"
+    child = "https://other.example/child.xml"
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, same_host_only=True, respect_robots_txt=False),
+        store=TrackingStore(),
+    )
+    engine.backend = TrackingBackend(
+        {root: (b"<html>home</html>", "text/html"), source: (_sitemap_index(child), "application/xml")}
+    )
+    engine._robots = FakeRobots(sitemaps=[source])
+    job = await engine.crawl_open([root], max_urls=10)
+    assert child not in engine.backend.fetched
+    assert job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert job.frontier_coverage["sitemap_rejected_declared_source_count"] == 1
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_child", [False, True])
+async def test_missing_declared_or_index_sitemap_is_failure(monkeypatch, is_child):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    source = root + "sitemap.xml"
+    pages = {root: (b"<html>home</html>", "text/html")}
+    if is_child:
+        pages[source] = (_sitemap_index(root + "missing.xml"), "application/xml")
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
+    engine.backend = TrackingBackend(pages)
+    engine._robots = FakeRobots(sitemaps=[source])
+    job = await engine.crawl_open([root], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_failed"] is True
+    assert job.frontier_coverage["sitemap_rejected_declared_source_count"] == 0
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_rejected_sitemap_declaration_count_deduplicates_across_seeds(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
+    root = "https://example.com/"
+    source = "https://other.example/sitemap.xml"
+    pages = {root + "a": (b"<html>a</html>", "text/html"), root + "b": (b"<html>b</html>", "text/html")}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, same_host_only=True, respect_robots_txt=False),
+        store=TrackingStore(),
+    )
+    engine.backend = TrackingBackend(pages)
+    engine._robots = FakeRobots(sitemaps=[source])
+    job = await engine.crawl_open([root + "a", root + "b"], max_urls=10)
+    assert source not in engine.backend.fetched
+    assert job.frontier_coverage["sitemap_rejected_declared_source_count"] == 1
+    assert job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert job.frontier_coverage["scope_coverage"] == "unknown"

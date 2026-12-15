@@ -1539,7 +1539,13 @@ unvisited documents might not contain any new URLs. Exceeding the configured
 sitemap nesting or URL limits also marks discovery incomplete.
 `sitemap_discovery_failed` marks fetch failures, truncated or unparseable
 documents, and non-success responses from explicitly declared or indexed
-sitemaps. A non-success response from a guessed well-known sitemap alone is not a failure; an unavailable or malformed response remains unverified.
+sitemaps. For guessed well-known sitemaps, only 404 and 410 are treated as absent; other non-success responses mark failure.
+`sitemap_rejected_declared_source_count` counts distinct observed robots-declared
+or sitemap-index document URLs rejected by scope or URL validation. It is a
+JSON-only session observation, null on resume or when discovery did not run.
+It is a lower bound if discovery stops early; zero does not certify scope.
+Invalid index children can also mark discovery failed, while an intentional
+scope rejection alone does not. These signals do not change the exit code.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 The sitemap failure flag records observed sitemap-fetch failures and known
 unreachable robots.txt sources. `robots_sitemap_discovery` remains `unknown`

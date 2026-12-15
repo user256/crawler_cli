@@ -1737,7 +1737,7 @@ class CrawlEngine:
         self,
         seeds: list[str],
         limit: int,
-    ) -> tuple[list[tuple[str, int, str | None, float]], bool, bool]:
+    ) -> tuple[list[tuple[str, int, str | None, float]], bool, bool, int]:
         """Fetch robots.txt + well-known sitemaps, parse them, enqueue URLs.
 
         Applies the same host-scope, URL-safety, frontier-budget, and
@@ -1748,6 +1748,7 @@ class CrawlEngine:
         rejects: list[tuple[str, str]] = []
         limited = False
         failed = False
+        rejected_declared_sources: set[str] = set()
         for seed in seeds:
             # 1. robots.txt sitemap directives
             robots_sitemaps = await self._robots.sitemaps(seed)
@@ -1771,6 +1772,10 @@ class CrawlEngine:
                 continue
             reason = self._sitemap_url_reject_reason(sm_url, seeds, check_path=False)
             if reason is not None:
+                # A rejected declaration was not read. Track it separately
+                # from fetch failures, including intentional scope exclusions.
+                if source_kind == "robots_sitemap":
+                    rejected_declared_sources.add(sm_url)
                 rejects.append((sm_url, reason))
                 continue
             seen[sm_url] = len(unique_sitemaps)
@@ -1837,9 +1842,10 @@ class CrawlEngine:
                         failed = True
                         continue
                     if response.status != 200:
-                        # Guessed well-known locations may legitimately be
-                        # absent; explicitly listed sitemaps may not.
-                        if source_kind == "robots_sitemap" or depth > 0:
+                        # A guessed source is absent only for 404 or 410.
+                        # Access denial, redirects, throttling and server
+                        # errors leave its contents unknown, not absent.
+                        if source_kind == "robots_sitemap" or depth > 0 or response.status not in {404, 410}:
                             failed = True
                         continue
                     try:
@@ -1858,6 +1864,9 @@ class CrawlEngine:
                                 continue
                             reason = self._sitemap_url_reject_reason(child, seeds, check_path=False)
                             if reason is not None:
+                                # An index explicitly names its child. Keep
+                                # rejected documents distinct from fetch errors.
+                                rejected_declared_sources.add(child)
                                 if reason in {"malformed_url", "unsupported_scheme", "credential_url"}:
                                     failed = True
                                 rejects.append((child, reason))
@@ -1935,7 +1944,7 @@ class CrawlEngine:
         if hreflang_data and self.store is not None:
             await self.store.persist_sitemap_hreflang_bulk(hreflang_data)
 
-        return frontier_data, limited, failed
+        return frontier_data, limited, failed, len(rejected_declared_sources)
 
     def _log_scope_manifest(self) -> None:
         """Log the active manifest by reference and digest, never by contents."""
@@ -2186,6 +2195,7 @@ class CrawlEngine:
         seed_scope_excluded = 0
         sitemap_limited = False
         sitemap_failed = False
+        sitemap_rejected_sources = 0
         if not resume:
             # Fresh crawl: enqueue seeds (record out-of-scope seeds without fetching).
             # The run's config keeps the seeds as given (its hash decides resume
@@ -2210,7 +2220,12 @@ class CrawlEngine:
             if archive_enqueue:
                 await self._enqueue_frontier(archive_enqueue, source="archive_org")
             if self.config.discover_sitemaps and not self.config.skip_sitemaps:
-                _, sitemap_limited, sitemap_failed = await self._discover_and_enqueue_sitemaps(seeds, limit)
+                (
+                    _,
+                    sitemap_limited,
+                    sitemap_failed,
+                    sitemap_rejected_sources,
+                ) = await self._discover_and_enqueue_sitemaps(seeds, limit)
         else:
             # Resume: reset stale pending items back to queued
             reset_count = await self.store.frontier_reset_all_pending_to_queued()
@@ -2698,6 +2713,11 @@ class CrawlEngine:
                 "sitemap_coverage": "unknown"
                 if resume or (self.config.discover_sitemaps and not self.config.skip_sitemaps)
                 else "not_requested",
+                "sitemap_rejected_declared_source_count": (
+                    sitemap_rejected_sources
+                    if not resume and self.config.discover_sitemaps and not self.config.skip_sitemaps
+                    else None
+                ),
                 "sitemap_discovery_limited": (
                     sitemap_limited
                     if not resume and self.config.discover_sitemaps and not self.config.skip_sitemaps
