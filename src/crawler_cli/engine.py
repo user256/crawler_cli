@@ -2698,12 +2698,17 @@ class CrawlEngine:
                 "sitemap_coverage": "unknown"
                 if resume or (self.config.discover_sitemaps and not self.config.skip_sitemaps)
                 else "not_requested",
-                "sitemap_discovery_limited": None if resume else sitemap_limited,
+                "sitemap_discovery_limited": (
+                    sitemap_limited
+                    if not resume and self.config.discover_sitemaps and not self.config.skip_sitemaps
+                    else None
+                ),
+                # An observed failure is meaningful, but absence of one does
+                # not prove robots and sitemap sources were read completely.
                 "sitemap_discovery_failed": (
-                    None
-                    if resume
-                    or (self.config.discover_sitemaps and not self.config.skip_sitemaps and not sitemap_failed)
-                    else sitemap_failed
+                    True
+                    if not resume and self.config.discover_sitemaps and not self.config.skip_sitemaps and sitemap_failed
+                    else None
                 ),
                 "refresh_skipped_count": self._refresh_skipped,
                 "interrupted": interrupted,

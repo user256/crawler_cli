@@ -442,6 +442,8 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert await store.frontier_stats(run_id="resume-run") == (1, 0, 1)
     assert first_job.frontier_coverage["frontier_drained"] is False
     assert first_job.frontier_coverage["resumed"] is False
+    assert first_job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert first_job.frontier_coverage["sitemap_discovery_limited"] is None
 
     second = CrawlEngine(config, store=store)
     second.backend = FakeBackend(pages)
