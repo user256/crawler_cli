@@ -79,27 +79,32 @@ class SitemapParser:
         return self._parse_xml(url, inflated.decode("utf-8", errors="replace"))
 
     def _parse_text(self, url: str, text: str) -> SitemapDocument:
-        urls = [
-            SitemapUrl(loc=line.strip())
-            for line in text.splitlines()
-            if line.strip() and line.strip().startswith(("http://", "https://"))
-        ]
-        return SitemapDocument(url=url, kind="text", urls=urls)
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        urls = [SitemapUrl(loc=line) for line in lines if line.startswith(("http://", "https://"))]
+        return SitemapDocument(url=url, kind="text", urls=urls, incomplete=len(urls) != len(lines))
 
     def _parse_xml(self, url: str, xml_text: str) -> SitemapDocument:
         root = ET.fromstring(xml_text.encode("utf-8"), forbid_dtd=True)
         root_name = _strip_namespace(root.tag).lower()
+        if root.tag not in {f"{{{SITEMAP_XML_NS['sm']}}}sitemapindex", f"{{{SITEMAP_XML_NS['sm']}}}urlset"}:
+            raise ValueError("Unsupported sitemap XML root or namespace")
+        expected_entry = "sitemap" if root_name == "sitemapindex" else "url"
+        incomplete = any(child.tag != f"{{{SITEMAP_XML_NS['sm']}}}{expected_entry}" for child in root)
         if root_name == "sitemapindex":
             children = []
-            for node in root.findall(".//sm:sitemap/sm:loc", SITEMAP_XML_NS):
-                if node.text:
-                    children.append(node.text.strip())
-            return SitemapDocument(url=url, kind="sitemap_index", children=children)
+            for entry in root.findall("sm:sitemap", SITEMAP_XML_NS):
+                node = entry.find("sm:loc", SITEMAP_XML_NS)
+                if node is None or not node.text or not node.text.strip():
+                    incomplete = True
+                    continue
+                children.append(node.text.strip())
+            return SitemapDocument(url=url, kind="sitemap_index", children=children, incomplete=incomplete)
 
         urls: list[SitemapUrl] = []
-        for url_node in root.findall(".//sm:url", SITEMAP_XML_NS):
+        for url_node in root.findall("sm:url", SITEMAP_XML_NS):
             loc_node = url_node.find("sm:loc", SITEMAP_XML_NS)
-            if loc_node is None or not loc_node.text:
+            if loc_node is None or not loc_node.text or not loc_node.text.strip():
+                incomplete = True
                 continue
             hreflangs = []
             for alt in url_node.findall("xhtml:link", SITEMAP_XHTML_NS):
@@ -117,4 +122,4 @@ class SitemapParser:
                     hreflang_links=hreflangs,
                 )
             )
-        return SitemapDocument(url=url, kind="sitemap", urls=urls)
+        return SitemapDocument(url=url, kind="sitemap", urls=urls, incomplete=incomplete)

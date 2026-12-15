@@ -465,6 +465,106 @@ def _anchor_text_for_link(anchor: Tag, href: str) -> str | None:
     return anchor_text or None
 
 
+def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, object]:
+    """Extract bounded static HTTP(S) destinations without changing crawl scope."""
+    soup = parse_html(html)
+    base = document_url
+    base_tag = soup.find("base", href=True)
+
+    # urllib's URL join/parser erase a syntactically present empty query. Portal
+    # identity distinguishes it, so refusing completeness avoids a false green.
+    def has_empty_query(value: str) -> bool:
+        clean = value.strip().strip("".join(map(chr, range(0x21)))).translate(str.maketrans("", "", "\t\r\n"))
+        return clean.split("#", 1)[0].endswith("?")
+
+    try:
+        if "\\" in document_url:
+            raise ValueError("ambiguous document URL")
+        if base_tag is not None:
+            if "\\" in str(base_tag.get("href", "")):
+                raise ValueError("ambiguous base")
+            base = urljoin(document_url, str(base_tag.get("href", "")))
+        parsed_base = urlparse(base)
+        if (
+            parsed_base.scheme not in {"http", "https"}
+            or not parsed_base.hostname
+            or parsed_base.username is not None
+            or parsed_base.password is not None
+            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)
+        ):
+            raise ValueError("unsupported base")
+        # urllib parses a malformed or out-of-range port lazily.
+        _ = parsed_base.port
+    except ValueError:
+        return {
+            "version": "static-anchor-inventory/1",
+            "state": "partial",
+            "reason": "invalid_base",
+            "destinations": [],
+            "extraction_cap": 5000,
+            "truncated": True,
+        }
+    if has_empty_query(document_url) or (base_tag is not None and has_empty_query(str(base_tag.get("href", "")))):
+        return {
+            "version": "static-anchor-inventory/1",
+            "state": "partial",
+            "reason": "ambiguous_empty_query",
+            "destinations": [],
+            "extraction_cap": 5000,
+            "truncated": True,
+        }
+    destinations: list[str] = []
+    seen: set[str] = set()
+    reason = None
+    for anchor in soup.find_all("a", href=True):
+        try:
+            href = str(anchor.get("href", "")).strip()
+            if "\\" in href:
+                reason = "ambiguous_backslash"
+                continue
+            if href.lower().startswith(("http:", "https:")) and not href.lower().startswith(("http://", "https://")):
+                reason = "invalid_destination"
+                continue
+            resolved = urljoin(base, href)
+            parsed = urlparse(resolved)
+            if parsed.scheme not in {"http", "https"}:
+                continue
+            if has_empty_query(href):
+                reason = "ambiguous_empty_query"
+                continue
+            if (
+                not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)
+            ):
+                reason = "invalid_destination"
+                continue
+            _ = parsed.port
+            destination = parsed._replace(fragment="").geturl()
+            if len(destination.encode("utf-8")) > 2048:
+                reason = "destination_too_long"
+                continue
+            if destination in seen:
+                continue
+            if len(destinations) >= 5000:
+                reason = "destination_cap"
+                break
+            seen.add(destination)
+            destinations.append(destination)
+        except (ValueError, UnicodeError):
+            reason = "invalid_destination"
+    return {
+        "version": "static-anchor-inventory/1",
+        "state": "partial" if reason else "complete",
+        "reason": reason,
+        "destinations": destinations,
+        "extraction_cap": 5000,
+        "truncated": reason is not None,
+    }
+
+
 def extract_links(
     html: str,
     base_url: str,

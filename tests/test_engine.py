@@ -195,6 +195,7 @@ async def test_crawl_respects_robots_txt_disallow():
     assert result.allowed_by_robots is False
     assert result.skip_reason == "robots_txt_disallow"
     assert result.status == 0
+    assert result.static_link_inventory["state"] == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -217,11 +218,63 @@ async def test_open_crawl_default_limit_is_safe_bound_and_saves_metadata(tmp_pat
     assert len(job.results) == 200
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
-    assert summary["schema_version"] == "crawler-cli/crawl-artifact/9"
+    assert summary["schema_version"] == "crawler-cli/crawl-artifact/10"
     assert summary["max_urls"] == 200
     assert summary["crawled_count"] == 200
+    assert summary["frontier_coverage"]["frontier_drained"] is True
+    assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 1
+    assert job.crawl_run_status == "complete"
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 200
     assert store.saved_metadata["crawl_open"]["crawled_count"] == 200
+
+
+@pytest.mark.asyncio
+async def test_frontier_summary_reports_offhost_and_failed_admission(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+
+    class FailingLinkStore(FakeStore):
+        async def enqueue_frontier(self, frontier_data, *, source=None, source_detail=None):
+            if source == "link":
+                raise RuntimeError("injected enqueue failure")
+            return await super().enqueue_frontier(frontier_data, source=source, source_detail=source_detail)
+
+    url = "https://example.com/"
+    store = FailingLinkStore()
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False, discover_sitemaps=False), store=store)
+    engine.backend = FakeBackend({url: '<a href="/lost">x</a><a href="https://other.example/x">offsite</a>'})
+    job = await engine.crawl_open([url], max_urls=0)
+    assert job.frontier_coverage["enqueue_failed_batches"] == 1
+    assert job.frontier_coverage["observed_static_offhost_exclusions"] == 1
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+    assert job.crawl_run_status == "complete_with_errors"
+
+
+@pytest.mark.asyncio
+async def test_noncomplete_page_cannot_produce_complete_run():
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False, discover_sitemaps=False), store=FakeStore())
+    engine.backend = FakeBackend({url: "<html></html>"})  # Unknown backend: no trusted raw baseline.
+    job = await engine.crawl_open([url], max_urls=0)
+    assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 1
+    assert job.crawl_run_status == "complete"
+
+
+@pytest.mark.asyncio
+async def test_list_crawl_requires_static_evidence_for_complete_status(monkeypatch):
+    from crawler_cli.exit_codes import EXIT_SUCCESS, resolve_crawl_exit_code
+
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
+    engine.backend = FakeBackend({url: "<html></html>"})
+    unknown = await engine.crawl_list([url])
+    assert unknown.crawl_run_status is None
+    assert unknown.results[0].static_link_inventory["state"] == "unavailable"
+    assert resolve_crawl_exit_code(unknown) == EXIT_SUCCESS
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    complete = await engine.crawl_list([url])
+    assert complete.crawl_run_status is None
+    assert resolve_crawl_exit_code(complete) == EXIT_SUCCESS
 
 
 @pytest.mark.asyncio
@@ -285,7 +338,7 @@ async def test_open_crawl_explicit_finite_limit_saves_output(tmp_path):
     # open crawls now produce JSONL: one result per line, final line is summary
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
-    assert summary["schema_version"] == "crawler-cli/crawl-artifact/9"
+    assert summary["schema_version"] == "crawler-cli/crawl-artifact/10"
     assert summary["mode"] == "open"
     assert summary["max_urls"] == 3
     assert summary["crawled_count"] == 3
@@ -357,6 +410,8 @@ async def test_open_crawl_marks_run_complete_with_errors_when_mark_done_fails():
 
     assert job.crawl_run_status == "complete_with_errors"
     assert job.frontier_mark_done_failed_urls == [url]
+    assert job.frontier_coverage["frontier_drained"] is False
+    assert job.frontier_coverage["frontier_pending"] == 1
     run = await store.get_crawl_run("mark-done-failed-run")
     assert run is not None
     assert run["status"] == "complete_with_errors"
@@ -364,7 +419,31 @@ async def test_open_crawl_marks_run_complete_with_errors_when_mark_done_fails():
 
 
 @pytest.mark.asyncio
-async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
+@pytest.mark.parametrize("skip_sitemaps", [False, True])
+async def test_sitemap_failure_unknown_without_observed_failure(skip_sitemaps, monkeypatch):
+    url = "https://example.com/"
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, skip_sitemaps=skip_sitemaps, respect_robots_txt=False),
+        store=MemoryStore(),
+    )
+    engine.backend = FakeBackend({url: "<html><body>content</body></html>"})
+    calls = []
+
+    async def clean_discovery(seeds, limit):
+        calls.append((seeds, limit))
+        return 0, False, False
+
+    monkeypatch.setattr(engine, "_discover_and_enqueue_sitemaps", clean_discovery)
+    job = await engine.crawl_open([url], max_urls=1, run_id="sitemap-evidence")
+    assert bool(calls) is not skip_sitemaps
+    assert job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert job.frontier_coverage["sitemap_discovery_limited"] is (None if skip_sitemaps else False)
+    assert job.frontier_coverage["sitemap_coverage"] == ("not_requested" if skip_sitemaps else "unknown")
+
+
+@pytest.mark.asyncio
+async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     store = MemoryStore()
     pages = {
         "https://resume.example/a": "<html><body>a</body></html>",
@@ -384,6 +463,10 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
     assert first_job.run_id == "resume-run"
     assert len(first_job.results) == 1
     assert await store.frontier_stats(run_id="resume-run") == (1, 0, 1)
+    assert first_job.frontier_coverage["frontier_drained"] is False
+    assert first_job.frontier_coverage["resumed"] is False
+    assert first_job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert first_job.frontier_coverage["sitemap_discovery_limited"] is None
 
     second = CrawlEngine(config, store=store)
     second.backend = FakeBackend(pages)
@@ -392,6 +475,17 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only():
     assert second_job.run_id == "resume-run"
     assert len(second_job.results) == 1
     assert await store.frontier_stats(run_id="resume-run") == (0, 0, 2)
+    assert second_job.frontier_coverage["frontier_drained"] is True
+    assert second_job.frontier_coverage["resumed"] is True
+    assert second_job.frontier_coverage["prior_session_evidence"] == "unknown"
+    assert second_job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
+    assert second_job.frontier_coverage["sitemap_coverage"] == "unknown"
+    assert second_job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert second_job.frontier_coverage["sitemap_discovery_limited"] is None
+    assert second_job.frontier_coverage["scope_coverage"] == "unknown"
+    assert second_job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
+    assert second_job.crawl_run_status == "complete"
+    assert (await store.get_crawl_run("resume-run"))["status"] == "complete"
 
 
 @pytest.mark.asyncio
@@ -664,6 +758,9 @@ async def test_unlimited_open_crawl_follows_discovered_links(tmp_path):
     lines = [json.loads(ln) for ln in output_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     summary = next(ln for ln in lines if ln.get("__type") == "summary")
     assert summary["max_urls"] == 0
+    assert summary["frontier_coverage"]["frontier_drained"] is True
+    assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 0
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 0
 
 
@@ -749,11 +846,12 @@ async def test_request_stop_drains_crawl_many():
 
 
 @pytest.mark.asyncio
-async def test_open_crawl_jsonl_includes_skipped_results(tmp_path):
+async def test_open_crawl_jsonl_includes_skipped_results(tmp_path, monkeypatch):
     """Robots-blocked results must appear in the JSONL file (ticket-068).
 
     The summary line's blocked_count must reconcile with the actual lines.
     """
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     pages = {
         "https://example.com/": "<html><body>ok</body></html>",
         "https://example.com/blocked": "<html><body>never fetched</body></html>",
@@ -785,6 +883,9 @@ async def test_open_crawl_jsonl_includes_skipped_results(tmp_path):
     blocked_lines = [ln for ln in result_lines if ln["skip_reason"] == "robots_txt_disallow"]
     assert len(blocked_lines) == 1, "blocked result missing from JSONL file"
     assert summary["blocked_count"] == len(blocked_lines)
+    assert summary["frontier_coverage"]["noncomplete_static_inventory_pages"] == 1
+    assert job.crawl_run_status == "complete"
+    assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -816,3 +917,60 @@ async def test_open_crawl_allowed_hosts_enqueues_cross_host_links():
 
     crawled_urls = {r.final_url for r in job.results}
     assert "https://blog.example.com/post" in crawled_urls, "allowed_hosts link was not followed"
+
+
+@pytest.mark.asyncio
+async def test_static_inventory_is_independent_of_frontier_and_rejects_truncation(monkeypatch):
+    url = "https://example.com/"
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
+    engine.backend = FakeBackend({url: '<a href="https://other.example/x">off-host</a><a href="/inside">inside</a>'})
+    result = await engine.crawl(url)
+    assert [link.href for link in result.discovered_links] == ["https://example.com/inside"]
+    assert result.static_link_inventory["state"] == "unavailable"
+    assert result.static_link_inventory["reason"] == "raw_baseline_unavailable"
+
+    # Stand in for an explicitly trusted raw HTTP backend. Arbitrary custom
+    # backends above cannot establish whether their output was rendered.
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    result = await engine.crawl(url)
+    assert result.static_link_inventory["state"] == "complete"
+    assert result.static_link_inventory["destinations"] == ["https://other.example/x", "https://example.com/inside"]
+
+    original_fetch = engine.backend.fetch
+
+    async def wrong_content_type(url):
+        response = await original_fetch(url)
+        response.headers["Content-Type"] = "text/htmlx"
+        return response
+
+    monkeypatch.setattr(engine.backend, "fetch", wrong_content_type)
+    wrong_type = await engine.crawl(url)
+    assert wrong_type.static_link_inventory["state"] == "unavailable"
+
+    unchecked = CrawlEngine(CrawlConfig(respect_robots_txt=False, detect_challenges=False))
+    unchecked.backend = FakeBackend({url: "<html><body>checking your browser</body></html>"})
+    unchecked_result = await unchecked.crawl(url)
+    assert unchecked_result.static_link_inventory["state"] == "unavailable"
+    assert unchecked_result.static_link_inventory["reason"] == "challenge_detection_disabled"
+
+    class PartialContentBackend(FakeBackend):
+        async def fetch(self, url):
+            response = await super().fetch(url)
+            response.status = 206
+            return response
+
+    engine.backend = PartialContentBackend({url: "<html><body>partial response</body></html>"})
+    partial = await engine.crawl(url)
+    assert partial.static_link_inventory["state"] == "partial"
+    assert partial.static_link_inventory["reason"] == "partial_content"
+
+    class TruncatedBackend(FakeBackend):
+        async def fetch(self, url):
+            response = await super().fetch(url)
+            response.body_truncated = True
+            return response
+
+    engine.backend = TruncatedBackend({url: "<a href='/partial'>partial</a>"})
+    result = await engine.crawl(url)
+    assert result.static_link_inventory["state"] == "partial"
+    assert result.static_link_inventory["reason"] == "body_truncated"

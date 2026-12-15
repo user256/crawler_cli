@@ -852,7 +852,7 @@ crawler-cli compare-urls --pairs mapping.csv \
 
 Each row reports both statuses, the redirect verdict (`redirect_ok`, `redirect_wrong_target`, `redirect_temporary`, `redirect_chain`, `no_redirect`, `error_status`, `not_crawled`) and captured hop chain, `sha256_equal` / `simhash_distance` / `content_verdict`, and per-field deltas (title/h1/meta/word_count). It also carries per-side final URL, HTML/X canonical declarations and self-canonical state, meta/X-Robots directives, the crawler's robots.txt allowance, and an evidence state. `target_migration_verdict` independently surfaces `target_noindex`, `target_cross_canonical`, `target_robots_disallowed`, missing/unknown evidence and a fully evidenced healthy target, so a correct redirect is never treated as a proof that its destination can index. `--fail-on` accepts `redirect_mismatch`, `content_changed`, or `any` and exits **3** (findings) when tripped — distinct from `2` (usage error). Replacements are literal strings applied in order (no regex in v1).
 
-JSON outputs are wrapped in a versioned envelope (`{"schema_version": "crawler-cli/compare-urls/1", "rows": [...]}`; `compare` uses `crawler-cli/compare/1`, saved crawl artifacts carry `crawler-cli/crawl-artifact/9`). The exact shapes are frozen by the golden files in `tests/contract/` and documented in `docs/portal-integration-contract.md`.
+JSON outputs are wrapped in a versioned envelope (`{"schema_version": "crawler-cli/compare-urls/1", "rows": [...]}`; `compare` uses `crawler-cli/compare/1`, saved crawl artifacts carry `crawler-cli/crawl-artifact/10`). The exact shapes are frozen by the golden files in `tests/contract/` and documented in `docs/portal-integration-contract.md`.
 JSON outputs are wrapped in a versioned envelope (`{"schema_version": "crawler-cli/compare-urls/1", "rows": [...]}`; `compare` uses `crawler-cli/compare/1`, saved crawl artifacts carry `crawler-cli/crawl-artifact/8`). The exact shapes are frozen by the golden files in `tests/contract/` and documented in `docs/portal-integration-contract.md`.
 
 ### 4. Storage lifecycle
@@ -1500,3 +1500,55 @@ print(len(result.missing_urls), len(result.legacy_issues))
 ```bash
 python -m pytest -q
 ```
+
+### Static anchor inventory in saved crawl artifacts
+
+Crawl artifact schema `crawler-cli/crawl-artifact/10` adds `static_link_inventory`
+per result. Version `static-anchor-inventory/1` records deduplicated absolute
+HTTP(S) anchor destinations, including off-host destinations. It resolves the
+first HTML base URL and removes fragments. It does not change frontier policy.
+At most 5,000 destinations of at most 2,048 UTF-8 bytes each are retained;
+exceeding either limit makes the inventory partial. Complete and empty means
+no HTTP(S) anchors were found in a complete static response. Truncated bodies,
+invalid bases and invalid or oversized destinations are partial. Skipped,
+non-HTML, unsuccessful and browser-rendered responses without a raw baseline
+are unavailable. Consumers must treat missing legacy inventories as unavailable. Query strings are retained
+verbatim for URL matching and may contain secrets; restrict artifact access and retention.
+Ambiguous backslashes yield partial evidence.
+
+Per-page completeness does not prove whole-site coverage: v0.3.0 does not
+record all frontier drops or certify that a resumed run covers the entire site.
+
+Open-crawl summaries also carry `frontier_coverage` (`frontier-coverage/1`).
+`frontier_drained` describes only whether the recorded frontier has queued or
+pending rows at termination; it is not a site-coverage verdict. The summary
+records session-only observed link-candidate occurrences omitted at the page
+limit (which can include duplicates or previously queued URLs), exclusions
+observed by frontier scope checks, failed enqueue batches, pages without a
+complete static inventory, interruptions, refresh skips and budget stops.
+Host filtering occurs before frontier scope checks. A separate
+`observed_static_offhost_exclusions` count records retained per-page static
+destinations excluded by host policy; unavailable or partial inventories and
+sitemap discovery can omit entries, so these counts are not an exhaustive
+omission census. Coverage signals do not independently change the normal crawl exit code. Budget stops return exit 1.
+Consumers must evaluate these fields and each page inventory before treating
+evidence as complete. Failed enqueue batches produce `complete_with_errors`.
+`sitemap_discovery_limited` is conservative: exhausting the sitemap budget
+before the discovery work is exhausted marks the run incomplete even when the
+unvisited documents might not contain any new URLs. Exceeding the configured
+sitemap nesting or URL limits also marks discovery incomplete.
+`sitemap_discovery_failed` marks fetch failures, truncated or unparseable
+documents, and non-success responses from explicitly declared or indexed
+sitemaps. A non-success response from a guessed well-known sitemap alone is not a failure; an unavailable or malformed response remains unverified.
+`scope_coverage` therefore remains `unknown`, even when the frontier is drained.
+The sitemap failure flag records observed sitemap-fetch failures and known
+unreachable robots.txt sources. `robots_sitemap_discovery` remains `unknown`
+until robots response completeness can be authenticated.
+`prior_session_evidence` is `unknown` for resumed runs. When robots
+completeness is unproven, `sitemap_discovery_failed` is null unless a failure
+is actually observed; null is not a successful discovery, including when
+sitemap discovery was not requested.
+`sitemap_discovery_limited` is null when discovery did not run or the crawl resumed; otherwise it records observed local limits.
+Resumed output contains this session's observations, not a complete run history;
+prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
+List crawls and older artifacts do not provide this summary.

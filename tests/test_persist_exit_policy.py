@@ -230,6 +230,21 @@ def test_resolve_crawl_exit_code_precedence():
     assert resolve_crawl_exit_code(frontier_incomplete) == EXIT_FAILURE
     assert resolve_crawl_exit_code(frontier_incomplete, allow_persist_failures=True) == EXIT_FAILURE
 
+    for signal in (
+        {"frontier_drained": False},
+        {"link_candidate_occurrences_omitted_by_limit": 1},
+        {"sitemap_discovery_limited": True},
+        {"sitemap_discovery_failed": True},
+        {"noncomplete_static_inventory_pages": 1},
+        {"resumed": True},
+    ):
+        incomplete = CrawlJobResult(mode="open", seed_urls=[], results=[], frontier_coverage=signal)
+        assert resolve_crawl_exit_code(incomplete) == EXIT_SUCCESS
+        assert resolve_crawl_exit_code(incomplete, allow_persist_failures=True) == EXIT_SUCCESS
+
+    budget = CrawlJobResult(mode="open", seed_urls=[], results=[], budget_stop_reason="max_requests")
+    assert resolve_crawl_exit_code(budget) == EXIT_FAILURE
+
     interrupted = CrawlJobResult(
         mode="list",
         seed_urls=[],
@@ -268,6 +283,18 @@ async def test_terminal_persist_error_leaves_frontier_pending(tmp_path: Path):
     assert summary["persist_error_count"] == 1
     assert summary["persist_failed_urls"] == [url]
     assert summary["durability"] == "saved_output_only"
+
+
+@pytest.mark.asyncio
+async def test_allow_persistence_failure_with_only_its_pending_row(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+    url = "https://example.com/"
+    store = ControllableStore(persist_fail_urls={url})
+    job = await _engine(store, _page(url)).crawl_open([url])
+    assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
+    assert job.frontier_coverage["frontier_pending"] == 1
+    assert resolve_crawl_exit_code(job) == EXIT_FAILURE
+    assert resolve_crawl_exit_code(job, allow_persist_failures=True) == EXIT_SUCCESS
 
 
 @pytest.mark.asyncio
@@ -310,6 +337,35 @@ async def test_mark_done_failure_after_persist_is_signaled_and_leaves_pending(tm
     assert summary["frontier_mark_done_error_count"] == 1
     assert summary["frontier_mark_done_failed_urls"] == [url]
     assert summary["crawl_run_status"] == "complete_with_errors"
+
+
+@pytest.mark.asyncio
+async def test_run_crawl_reports_incomplete_coverage(monkeypatch, capsys):
+    class StubEngine:
+        def __init__(self, config, store=None) -> None:
+            pass
+
+        def request_stop(self) -> None:
+            pass
+
+        async def crawl_open(self, *args, **kwargs):
+            return CrawlJobResult(
+                mode="open",
+                seed_urls=["https://x.com"],
+                results=[],
+                crawl_run_status="complete_with_errors",
+                frontier_coverage={"link_candidate_occurrences_omitted_by_limit": 1},
+            )
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("crawler_cli.__main__.CrawlEngine", StubEngine)
+    args = _build_parser().parse_args(["crawl", "https://x.com", "--max-pages", "1"])
+    assert await _run_crawl(args) == EXIT_SUCCESS
+    output = capsys.readouterr().out
+    assert "Crawl incomplete:" in output
+    assert "1 link candidates omitted by limit" in output
 
 
 @pytest.mark.asyncio

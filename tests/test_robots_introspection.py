@@ -531,7 +531,9 @@ async def test_failed_robots_origin_does_not_poison_other_scheme(monkeypatch):
 
     monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
     assert await cache.is_allowed("http://example.com/page") is False
+    assert cache.sitemap_source_failed("http://example.com/page") is True
     assert await cache.is_allowed("https://example.com/page") is True
+    assert cache.sitemap_source_failed("https://example.com/page") is False
 
 
 @pytest.mark.asyncio
