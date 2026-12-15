@@ -431,7 +431,7 @@ async def test_sitemap_failure_unknown_without_observed_failure(skip_sitemaps, m
 
     async def clean_discovery(seeds, limit):
         calls.append((seeds, limit))
-        return 0, False, False
+        return 0, False, False, 0
 
     monkeypatch.setattr(engine, "_discover_and_enqueue_sitemaps", clean_discovery)
     job = await engine.crawl_open([url], max_urls=1, run_id="sitemap-evidence")
@@ -481,6 +481,7 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert second_job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
     assert second_job.frontier_coverage["sitemap_coverage"] == "unknown"
     assert second_job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert second_job.frontier_coverage["sitemap_rejected_declared_source_count"] is None
     assert second_job.frontier_coverage["sitemap_discovery_limited"] is None
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"
     assert second_job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
