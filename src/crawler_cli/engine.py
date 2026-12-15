@@ -2454,6 +2454,7 @@ class CrawlEngine:
                             source_detail="render_dom_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - render link enqueue is best-effort
+                    enqueue_failed_batches += 1
                     logger.warning(
                         "Failed to enqueue %d rendered DOM links (%s)",
                         len(render_dom_to_enqueue),
@@ -2504,6 +2505,7 @@ class CrawlEngine:
                                 source_detail="javascript_candidate",
                             )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    enqueue_failed_batches += 1
                     logger.warning(
                         "Failed to enqueue %d JavaScript URL candidates (%s)",
                         len(javascript_to_enqueue),
@@ -2526,6 +2528,7 @@ class CrawlEngine:
                             source_detail="css_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    enqueue_failed_batches += 1
                     logger.warning(
                         "Failed to enqueue %d CSS URL candidates (%s)",
                         len(css_to_enqueue),
@@ -2674,8 +2677,8 @@ class CrawlEngine:
                 "sitemap_coverage": "unknown"
                 if self.config.discover_sitemaps and not self.config.skip_sitemaps
                 else "not_requested",
-                "sitemap_discovery_limited": sitemap_limited,
-                "sitemap_discovery_failed": sitemap_failed,
+                "sitemap_discovery_limited": None if resume else sitemap_limited,
+                "sitemap_discovery_failed": None if resume else sitemap_failed,
                 "refresh_skipped_count": self._refresh_skipped,
                 "interrupted": interrupted,
                 "budget_stop_reason": job.budget_stop_reason,

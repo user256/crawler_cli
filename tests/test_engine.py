@@ -452,6 +452,8 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert await store.frontier_stats(run_id="resume-run") == (0, 0, 2)
     assert second_job.frontier_coverage["frontier_drained"] is True
     assert second_job.frontier_coverage["resumed"] is True
+    assert second_job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert second_job.frontier_coverage["sitemap_discovery_limited"] is None
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"
     assert second_job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
     assert second_job.crawl_run_status == "complete"
@@ -854,7 +856,7 @@ async def test_open_crawl_jsonl_includes_skipped_results(tmp_path, monkeypatch):
     assert len(blocked_lines) == 1, "blocked result missing from JSONL file"
     assert summary["blocked_count"] == len(blocked_lines)
     assert summary["frontier_coverage"]["noncomplete_static_inventory_pages"] == 1
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
     assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
 
 

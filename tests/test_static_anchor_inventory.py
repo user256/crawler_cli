@@ -73,3 +73,10 @@ def test_empty_query_trailing_c0_is_incomplete_even_with_absolute_anchors():
                            ("https://example.test/", '<base href="/p?\x01"><a href="https://other.test/">x</a>')):
         result = extract_static_anchor_inventory(html, document)
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
+
+
+def test_userinfo_is_never_saved_in_inventory():
+    result = extract_static_anchor_inventory('<a href="https://user:secret@example.com/private">x</a>', "https://example.com/")
+    assert result["state"] == "partial"
+    assert result["destinations"] == []
+    assert "secret" not in str(result)

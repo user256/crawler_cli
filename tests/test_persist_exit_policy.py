@@ -242,6 +242,9 @@ def test_resolve_crawl_exit_code_precedence():
         assert resolve_crawl_exit_code(incomplete) == EXIT_SUCCESS
         assert resolve_crawl_exit_code(incomplete, allow_persist_failures=True) == EXIT_SUCCESS
 
+    budget = CrawlJobResult(mode="open", seed_urls=[], results=[], budget_stop_reason="max_requests")
+    assert resolve_crawl_exit_code(budget) == EXIT_FAILURE
+
     interrupted = CrawlJobResult(
         mode="list",
         seed_urls=[],

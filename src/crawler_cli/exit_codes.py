@@ -46,6 +46,8 @@ def resolve_crawl_exit_code(
     """
     if job.interrupted:
         return EXIT_INTERRUPTED
+    if job.budget_stop_reason is not None:
+        return EXIT_FAILURE
     if job.frontier_mark_done_error_count or (job.frontier_coverage or {}).get("enqueue_failed_batches", 0):
         return EXIT_FAILURE
     if job.persist_error_count and not allow_persist_failures:

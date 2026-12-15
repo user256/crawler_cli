@@ -1537,8 +1537,8 @@ unvisited documents might not contain any new URLs. Exceeding the configured
 sitemap nesting or URL limits also marks discovery incomplete.
 `sitemap_discovery_failed` marks fetch failures, truncated or unparseable
 documents, and non-success responses from explicitly declared or indexed
-sitemaps. A missing guessed well-known sitemap alone is not a failure.
+sitemaps. A non-success response from a guessed well-known sitemap alone is not a failure; an unavailable or malformed response remains unverified.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 Resumed output contains this session's observations, not a complete run history;
-prior-session evidence remains unverified even when the run status is complete.
+prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
 List crawls and older artifacts do not provide this summary.
