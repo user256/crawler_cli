@@ -46,3 +46,5 @@ seal or readiness-signing test. Main-branch reconciliation and final QA remain.
 - 2026-12-15 — Claude reviewed `3ba0132`: prior four defects resolved; review identified lost historical resume status, robots sitemap-discovery uncertainty and budget documentation, plus browser/backslash URL ambiguity. Scope remains unknown on resumed runs, robots proof is required and ambiguity remediation is in progress. Final approval not claimed. Full suite at `3ba0132`: 2305 passed, 76 skipped.
 
 - 2026-12-15 — Claude re-reviewed backslash guard at dd09379: safe for reviewed cases; requested document-URL ambiguity protection and noted query-string sensitivity. Follow-up adds conservative guards and documents query retention. Final acceptance, robots discovery provenance, resumed history and review remain open.
+
+- 2026-12-15 — Added explicit unknown robots sitemap and prior-session evidence states and mark known unreachable robots sitemap sources failed. This does not certify robots response completeness or recover prior sessions. Downstream must reject unknown. Focused regression, sitemap and artifact suites passed (39 tests). Claude QA pending.

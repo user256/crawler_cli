@@ -613,3 +613,22 @@ async def test_sitemap_hreflang_targets_respect_host_scope():
     persisted_hrefs = {hl.href for _loc, links in store.hreflang_pairs for hl in links}
     assert "https://example.com/" in persisted_hrefs
     assert "https://evil.example/fr/" not in persisted_hrefs
+
+
+@pytest.mark.asyncio
+async def test_unreachable_robots_declaration_marks_sitemap_evidence_failed():
+    root = "https://example.com/"
+
+    class FailedRobots(FakeRobots):
+        def sitemap_source_failed(self, url):
+            return True
+
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
+    engine.backend = TrackingBackend({root: (b"<html>home</html>", "text/html")})
+    engine._robots = FailedRobots()
+    job = await engine.crawl_open([root], max_urls=10)
+    assert job.frontier_coverage["sitemap_discovery_failed"] is True
+    assert job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
+    assert job.frontier_coverage["prior_session_evidence"] == "not_applicable"

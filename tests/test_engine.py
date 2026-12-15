@@ -452,6 +452,7 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert await store.frontier_stats(run_id="resume-run") == (0, 0, 2)
     assert second_job.frontier_coverage["frontier_drained"] is True
     assert second_job.frontier_coverage["resumed"] is True
+    assert second_job.frontier_coverage["prior_session_evidence"] == "unknown"
     assert second_job.frontier_coverage["sitemap_discovery_failed"] is None
     assert second_job.frontier_coverage["sitemap_discovery_limited"] is None
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"

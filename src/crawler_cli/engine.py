@@ -1751,6 +1751,9 @@ class CrawlEngine:
         for seed in seeds:
             # 1. robots.txt sitemap directives
             robots_sitemaps = await self._robots.sitemaps(seed)
+            robots_failed = getattr(self._robots, "sitemap_source_failed", None)
+            if callable(robots_failed) and robots_failed(seed):
+                failed = True
             for sm in robots_sitemaps:
                 sitemap_urls.append((sm, "robots_sitemap"))
             # 2. well-known paths
@@ -2677,6 +2680,10 @@ class CrawlEngine:
                 "scope_coverage_reason": "source_scope_not_certified",
                 "session_only": True,
                 "resumed": resume,
+                "prior_session_evidence": "unknown" if resume else "not_applicable",
+                "robots_sitemap_discovery": (
+                    "unknown" if self.config.discover_sitemaps and not self.config.skip_sitemaps else "not_requested"
+                ),
                 "frontier_drained": queued_count == 0 and pending_count == 0,
                 "frontier_queued": queued_count,
                 "frontier_pending": pending_count,

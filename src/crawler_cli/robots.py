@@ -423,6 +423,14 @@ class RobotsPolicyCache:
             return []
         return rules.sitemaps()
 
+    def sitemap_source_failed(self, url: str) -> bool:
+        """Whether robots discovery is known unreachable during this session.
+
+        False is not a completeness assertion: truncation and cache provenance
+        require separate validation before sitemap coverage can be certified.
+        """
+        return self.cache.is_failed(urlparse(url).netloc.lower())
+
     async def _fetch_robots_txt(self, url: str) -> tuple[str | None, dict[str, str], int]:
         """Fetch robots.txt for the scheme+netloc of *url*.
 

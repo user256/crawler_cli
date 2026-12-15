@@ -1541,8 +1541,10 @@ sitemap nesting or URL limits also marks discovery incomplete.
 documents, and non-success responses from explicitly declared or indexed
 sitemaps. A non-success response from a guessed well-known sitemap alone is not a failure; an unavailable or malformed response remains unverified.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
-The sitemap failure flag records observed sitemap-fetch failures and cannot certify
-robots.txt discovery succeeded; inspect robots evidence separately.
+The sitemap failure flag records observed sitemap-fetch failures and known
+unreachable robots.txt sources. `robots_sitemap_discovery` remains `unknown`
+until robots response completeness can be authenticated.
+`prior_session_evidence` is `unknown` for resumed runs.
 Resumed output contains this session's observations, not a complete run history;
 prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
 List crawls and older artifacts do not provide this summary.
