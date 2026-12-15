@@ -1893,9 +1893,13 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             allow_persist_failures=bool(getattr(args, "allow_persist_failures", False)),
         )
         persist_errors = job.persist_error_count
-        label = ("Crawl interrupted" if job.interrupted else
-                 "Crawl incomplete" if job.crawl_run_status in {"complete_with_errors", "partial_budget_exhausted"}
-                 else "Crawl complete")
+        label = (
+            "Crawl interrupted"
+            if job.interrupted
+            else "Crawl incomplete"
+            if job.crawl_run_status in {"complete_with_errors", "partial_budget_exhausted"}
+            else "Crawl complete"
+        )
         durability_label = {
             "durable": "durable",
             "partially_durable": "partially durable",
@@ -1922,8 +1926,11 @@ async def _run_crawl(args: argparse.Namespace) -> int:
         if coverage.get("sitemap_discovery_failed") is True:
             summary += ", sitemap discovery failed"
         if job.mode == "list":
-            unverified = sum(1 for result in job.results if not result.static_link_inventory
-                             or result.static_link_inventory.get("state") != "complete")
+            unverified = sum(
+                1
+                for result in job.results
+                if not result.static_link_inventory or result.static_link_inventory.get("state") != "complete"
+            )
             if unverified:
                 summary += f", {unverified} pages with unverified static links"
         if job.refresh_skipped_count:

@@ -25,7 +25,14 @@ from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
 from .authorisation import ScopeManifestDenied, ScopePurpose, describe_manifest
 from .destination_policy import DestinationRejection, destination_capabilities
-from .backends import AiohttpBackend, CurlCffiBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import (
+    AiohttpBackend,
+    CurlCffiBackend,
+    ObscuraFetchBackend,
+    PlaywrightBackend,
+    RateLimiter,
+    build_backend,
+)
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -1139,8 +1146,12 @@ class CrawlEngine:
                     # A partial-content response is not a complete
                     # representation even when the transport read all bytes.
                     static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
-                elif (challenge_kind is None and response.status == 200 and raw_html is not None
-                      and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"):
+                elif (
+                    challenge_kind is None
+                    and response.status == 200
+                    and raw_html is not None
+                    and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"
+                ):
                     if (
                         type(self.backend) not in (AiohttpBackend, CurlCffiBackend)
                         or self.config.backend == "playwright"
@@ -1784,8 +1795,9 @@ class CrawlEngine:
             if page_budget is not None and len(all_page_urls) >= page_budget:
                 limited = True
                 break
-            if any(sm_url not in fetched and depth > self.config.sitemap_max_depth
-                   for sm_url, _, depth in current_level):
+            if any(
+                sm_url not in fetched and depth > self.config.sitemap_max_depth for sm_url, _, depth in current_level
+            ):
                 limited = True
             # Filter out already-fetched or too-deep items.
             to_fetch_now = [

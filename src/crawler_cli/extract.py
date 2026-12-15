@@ -470,6 +470,7 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
     soup = parse_html(html)
     base = document_url
     base_tag = soup.find("base", href=True)
+
     # urllib's URL join/parser erase a syntactically present empty query. Portal
     # identity distinguishes it, so refusing completeness avoids a false green.
     def has_empty_query(value: str) -> bool:
@@ -477,14 +478,20 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
         return clean.split("#", 1)[0].endswith("?")
 
     try:
+        if "\\" in document_url:
+            raise ValueError("ambiguous document URL")
         if base_tag is not None:
             if "\\" in str(base_tag.get("href", "")):
                 raise ValueError("ambiguous base")
             base = urljoin(document_url, str(base_tag.get("href", "")))
         parsed_base = urlparse(base)
-        if (parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname
-            or parsed_base.username is not None or parsed_base.password is not None
-            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)):
+        if (
+            parsed_base.scheme not in {"http", "https"}
+            or not parsed_base.hostname
+            or parsed_base.username is not None
+            or parsed_base.password is not None
+            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)
+        ):
             raise ValueError("unsupported base")
         # urllib parses a malformed or out-of-range port lazily.
         _ = parsed_base.port
@@ -515,6 +522,9 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
             if "\\" in href:
                 reason = "ambiguous_backslash"
                 continue
+            if href.lower().startswith(("http:", "https:")) and not href.lower().startswith(("http://", "https://")):
+                reason = "invalid_destination"
+                continue
             resolved = urljoin(base, href)
             parsed = urlparse(resolved)
             if parsed.scheme not in {"http", "https"}:
@@ -522,8 +532,13 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
             if has_empty_query(href):
                 reason = "ambiguous_empty_query"
                 continue
-            if (not parsed.netloc or not parsed.hostname or parsed.username is not None or parsed.password is not None
-                or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)):
+            if (
+                not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)
+            ):
                 reason = "invalid_destination"
                 continue
             _ = parsed.port

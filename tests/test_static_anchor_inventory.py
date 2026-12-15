@@ -44,8 +44,10 @@ def test_empty_query_is_never_treated_as_a_complete_different_url():
         result = extract_static_anchor_inventory(f'<a href="{href}">x</a>', "https://example.test/page")
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
         assert result["truncated"] is True
-    for document, html in (("https://example.test/page?", '<a href="#x">x</a>'),
-                           ("https://example.test/", '<base href="/page?"><a href="next">x</a>')):
+    for document, html in (
+        ("https://example.test/page?", '<a href="#x">x</a>'),
+        ("https://example.test/", '<base href="/page?"><a href="next">x</a>'),
+    ):
         result = extract_static_anchor_inventory(html, document)
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
     result = extract_static_anchor_inventory('<a href="/retired?x=1#top">x</a>', "https://example.test/")
@@ -54,14 +56,20 @@ def test_empty_query_is_never_treated_as_a_complete_different_url():
 
 def test_empty_query_controls_and_non_http_anchors():
     for href in ("/p?\t#x", "/p?\n", "?\t#x"):
-        result = extract_static_anchor_inventory(f'<a href="{href}">x</a><a href="/safe">safe</a>', "https://example.test/")
+        result = extract_static_anchor_inventory(
+            f'<a href="{href}">x</a><a href="/safe">safe</a>', "https://example.test/"
+        )
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
         assert result["destinations"] == ["https://example.test/safe"]
-    for document, html in (("https://example.test/p?\t#x", '<a href="https://safe.test/">x</a>'),
-                           ("https://example.test/", '<base href="/p?\t#x"><a href="https://safe.test/">x</a>')):
+    for document, html in (
+        ("https://example.test/p?\t#x", '<a href="https://safe.test/">x</a>'),
+        ("https://example.test/", '<base href="/p?\t#x"><a href="https://safe.test/">x</a>'),
+    ):
         result = extract_static_anchor_inventory(html, document)
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
-    result = extract_static_anchor_inventory('<a href="mailto:a@b.test?">x</a><a href="javascript:void(0)?">y</a>', "https://example.test/")
+    result = extract_static_anchor_inventory(
+        '<a href="mailto:a@b.test?">x</a><a href="javascript:void(0)?">y</a>', "https://example.test/"
+    )
     assert result["state"] == "complete" and result["destinations"] == []
 
 
@@ -69,14 +77,18 @@ def test_empty_query_trailing_c0_is_incomplete_even_with_absolute_anchors():
     for href in ("/p?\x01", "/p?\x1f"):
         result = extract_static_anchor_inventory(f'<a href="{href}">x</a>', "https://example.test/")
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
-    for document, html in (("https://example.test/p?\x01", '<a href="https://other.test/">x</a>'),
-                           ("https://example.test/", '<base href="/p?\x01"><a href="https://other.test/">x</a>')):
+    for document, html in (
+        ("https://example.test/p?\x01", '<a href="https://other.test/">x</a>'),
+        ("https://example.test/", '<base href="/p?\x01"><a href="https://other.test/">x</a>'),
+    ):
         result = extract_static_anchor_inventory(html, document)
         assert result["state"] == "partial" and result["reason"] == "ambiguous_empty_query"
 
 
 def test_userinfo_is_never_saved_in_inventory():
-    result = extract_static_anchor_inventory('<a href="https://user:secret@example.com/private">x</a>', "https://example.com/")
+    result = extract_static_anchor_inventory(
+        '<a href="https://user:secret@example.com/private">x</a>', "https://example.com/"
+    )
     assert result["state"] == "partial"
     assert result["destinations"] == []
     assert "secret" not in str(result)
@@ -87,3 +99,12 @@ def test_browser_ambiguous_backslash_is_partial():
     assert result["state"] == "partial"
     assert result["reason"] == "ambiguous_backslash"
     assert result["destinations"] == []
+
+
+def test_ambiguous_document_base_and_special_scheme_stay_partial():
+    for html, document in [
+        ('<a href="/x">x</a>', "https://example.com/\\x"),
+        ('<base href="/\\evil.test/"><a href="/x">x</a>', "https://example.com/"),
+        ('<a href="http:evil.test/x">x</a>', "https://example.com/"),
+    ]:
+        assert extract_static_anchor_inventory(html, document)["state"] == "partial"

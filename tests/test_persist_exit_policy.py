@@ -349,9 +349,13 @@ async def test_run_crawl_reports_incomplete_coverage(monkeypatch, capsys):
             pass
 
         async def crawl_open(self, *args, **kwargs):
-            return CrawlJobResult(mode="open", seed_urls=["https://x.com"], results=[],
-                                  crawl_run_status="complete_with_errors",
-                                  frontier_coverage={"link_candidate_occurrences_omitted_by_limit": 1})
+            return CrawlJobResult(
+                mode="open",
+                seed_urls=["https://x.com"],
+                results=[],
+                crawl_run_status="complete_with_errors",
+                frontier_coverage={"link_candidate_occurrences_omitted_by_limit": 1},
+            )
 
         async def close(self) -> None:
             pass

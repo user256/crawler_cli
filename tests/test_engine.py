@@ -909,10 +909,12 @@ async def test_static_inventory_is_independent_of_frontier_and_rejects_truncatio
     assert result.static_link_inventory["destinations"] == ["https://other.example/x", "https://example.com/inside"]
 
     original_fetch = engine.backend.fetch
+
     async def wrong_content_type(url):
         response = await original_fetch(url)
         response.headers["Content-Type"] = "text/htmlx"
         return response
+
     monkeypatch.setattr(engine.backend, "fetch", wrong_content_type)
     wrong_type = await engine.crawl(url)
     assert wrong_type.static_link_inventory["state"] == "unavailable"

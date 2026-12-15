@@ -1512,7 +1512,9 @@ exceeding either limit makes the inventory partial. Complete and empty means
 no HTTP(S) anchors were found in a complete static response. Truncated bodies,
 invalid bases and invalid or oversized destinations are partial. Skipped,
 non-HTML, unsuccessful and browser-rendered responses without a raw baseline
-are unavailable. Consumers must treat missing legacy inventories as unavailable.
+are unavailable. Consumers must treat missing legacy inventories as unavailable. Query strings are retained
+verbatim for URL matching and may contain secrets; restrict artifact access and retention.
+Ambiguous backslashes yield partial evidence.
 
 Per-page completeness does not prove whole-site coverage: v0.3.0 does not
 record all frontier drops or certify that a resumed run covers the entire site.
