@@ -80,3 +80,10 @@ def test_userinfo_is_never_saved_in_inventory():
     assert result["state"] == "partial"
     assert result["destinations"] == []
     assert "secret" not in str(result)
+
+
+def test_browser_ambiguous_backslash_is_partial():
+    result = extract_static_anchor_inventory('<a href="/\\evil.example/x">x</a>', "https://example.com/")
+    assert result["state"] == "partial"
+    assert result["reason"] == "ambiguous_backslash"
+    assert result["destinations"] == []

@@ -478,6 +478,8 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
 
     try:
         if base_tag is not None:
+            if "\\" in str(base_tag.get("href", "")):
+                raise ValueError("ambiguous base")
             base = urljoin(document_url, str(base_tag.get("href", "")))
         parsed_base = urlparse(base)
         if (parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname
@@ -510,6 +512,9 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
     for anchor in soup.find_all("a", href=True):
         try:
             href = str(anchor.get("href", "")).strip()
+            if "\\" in href:
+                reason = "ambiguous_backslash"
+                continue
             resolved = urljoin(base, href)
             parsed = urlparse(resolved)
             if parsed.scheme not in {"http", "https"}:

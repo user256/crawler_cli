@@ -3,7 +3,7 @@
 | Code | Meaning |
 |------|---------|
 | 0    | Complete success — crawl finished and required persistence succeeded |
-| 1    | Persistence or frontier bookkeeping, or total crawl failure |
+| 1    | Budget stop, persistence or frontier bookkeeping failure, or total crawl failure |
 | 2    | Validation / usage error (bad args, missing config, run selection) |
 | 3    | Findings gate tripped — the run itself succeeded, but ``--fail-on`` matched (``compare-urls``, ``intent-overlap``) |
 | 130  | Interrupted by signal (SIGINT/SIGTERM drain) |

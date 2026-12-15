@@ -1528,7 +1528,7 @@ Host filtering occurs before frontier scope checks. A separate
 `observed_static_offhost_exclusions` count records retained per-page static
 destinations excluded by host policy; unavailable or partial inventories and
 sitemap discovery can omit entries, so these counts are not an exhaustive
-omission census. Coverage signals do not independently change the normal crawl exit code.
+omission census. Coverage signals do not independently change the normal crawl exit code. Budget stops return exit 1.
 Consumers must evaluate these fields and each page inventory before treating
 evidence as complete. Failed enqueue batches produce `complete_with_errors`.
 `sitemap_discovery_limited` is conservative: exhausting the sitemap budget
@@ -1539,6 +1539,8 @@ sitemap nesting or URL limits also marks discovery incomplete.
 documents, and non-success responses from explicitly declared or indexed
 sitemaps. A non-success response from a guessed well-known sitemap alone is not a failure; an unavailable or malformed response remains unverified.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
+The sitemap failure flag records observed sitemap-fetch failures and cannot certify
+robots.txt discovery succeeded; inspect robots evidence separately.
 Resumed output contains this session's observations, not a complete run history;
 prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
 List crawls and older artifacts do not provide this summary.
