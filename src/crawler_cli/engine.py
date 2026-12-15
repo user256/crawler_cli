@@ -2151,6 +2151,20 @@ class CrawlEngine:
             resume=resume,
             allow_run_config_mismatch=allow_run_config_mismatch,
         )
+        # Observations are best-effort. Old workers, failed writes and crashes
+        # can leave gaps, so this history never certifies coverage or ordering.
+        session_id = uuid.uuid4().hex
+        record_session = getattr(self.store, "record_session_observation", None)
+
+        async def observe_session(event: str, payload: dict[str, object]) -> None:
+            if record_session is None:
+                return
+            try:
+                await asyncio.wait_for(record_session(crawl_run_id, session_id, event, payload), timeout=5.0)
+            except Exception:
+                logger.warning("Crawl session observation could not be persisted")
+
+        await observe_session("started", {"resumed": resume, "evidence_status": "unverified_session_observation"})
         results: list[CrawlResult] = []
         # Open the JSONL output file early so results stream out incrementally
         # rather than buffering the whole crawl in RAM (ticket-059).
@@ -2812,9 +2826,15 @@ class CrawlEngine:
                     "compatibility_config": run_snapshot,
                 },
             )
+            await observe_session("finished", {
+                "crawl_run_status": crawl_run_status,
+                "frontier_coverage": job.frontier_coverage,
+                "evidence_status": "unverified_session_observation",
+            })
             return job
         except Exception:
             await self._set_crawl_run_status(crawl_run_id, "failed")
+            await observe_session("finished", {"crawl_run_status": "failed", "evidence_status": "unverified_session_observation"})
             raise
         finally:
             if _jsonl_fh is not None:

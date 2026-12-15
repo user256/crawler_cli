@@ -350,6 +350,17 @@ SCHEMA_STATEMENTS = [
         updated_at INTEGER NOT NULL
     )
     """,
+    # Observational only: mixed-version workers and crashes make history incomplete.
+    """
+    CREATE TABLE IF NOT EXISTS crawl_session_observations (
+        session_id TEXT NOT NULL,
+        run_id TEXT NOT NULL REFERENCES crawl_runs(run_id) ON DELETE CASCADE,
+        event TEXT NOT NULL CHECK (event IN ('started', 'finished')),
+        observed_at BIGINT NOT NULL,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (session_id, event)
+    )
+    """,
     # Ticket 095: immutable fetch values.  The original tables remain the
     # latest-write-wins convenience projection; reporting/enrichment reads this
     # table (and its run-keyed derivatives) so a later crawl cannot rewrite a
@@ -1225,6 +1236,7 @@ CRAWL_TABLES: tuple[str, ...] = SECURITY_TABLES + (
     "analytics_vendors",
     "crawl_comparison_sessions",
     "crawl_metadata",
+    "crawl_session_observations",
     "crawl_runs",
 )
 
@@ -1300,6 +1312,7 @@ class MemoryStore:
                 "updated_at": now,
             }
         }
+        self.session_observations: list[dict[str, object]] = []
         self.sources: dict[str, set[tuple[str, str | None]]] = {}
         self.javascript_url_candidates: dict[tuple[str, str], list[JavaScriptUrlCandidate]] = {}
         self.css_url_candidates: dict[tuple[str, str], list[CssUrlCandidate]] = {}
@@ -1345,6 +1358,13 @@ class MemoryStore:
 
     async def get_crawl_run(self, run_id: str) -> CrawlRunRecord | None:
         return self.crawl_runs.get(run_id)
+
+    async def record_session_observation(self, run_id: str, session_id: str, event: str, payload: dict[str, object]) -> None:
+        if event not in {"started", "finished"} or run_id not in self.crawl_runs:
+            raise ValueError("invalid crawl session observation")
+        if any(row["session_id"] == session_id and row["event"] == event for row in self.session_observations):
+            raise ValueError("duplicate crawl session observation")
+        self.session_observations.append({"run_id": run_id, "session_id": session_id, "event": event, "payload": dict(payload)})
 
     async def update_crawl_run_status(self, run_id: str, status: str) -> None:
         run = self.crawl_runs.get(run_id)
@@ -1970,6 +1990,15 @@ class AsyncpgStore:
                             ],
                         )
         return int(session_id)
+
+    async def record_session_observation(self, run_id: str, session_id: str, event: str, payload: dict[str, object]) -> None:
+        await self.connect()
+        assert self.pool is not None
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO crawl_session_observations (run_id, session_id, event, observed_at, payload_json) VALUES ($1, $2, $3, $4, $5)",
+                run_id, session_id, event, int(time.time()), json.dumps(payload, sort_keys=True),
+            )
 
     async def update_crawl_run_status(self, run_id: str, status: str) -> None:
         await self.connect()
