@@ -463,6 +463,10 @@ class RobotsPolicyCache:
         if self._fetch_response is not None:
             try:
                 guarded_response = await self._fetch_response(robots_url, "robots")
+                # A retained prefix can omit Disallow or Sitemap directives.
+                # Treat it as unreachable rather than caching partial rules.
+                if guarded_response.status == 200 and guarded_response.body_truncated:
+                    return None, {}, 0
                 return (
                     guarded_response.text if guarded_response.status == 200 else None,
                     guarded_response.headers,
