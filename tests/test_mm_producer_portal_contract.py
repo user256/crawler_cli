@@ -34,7 +34,8 @@ class _Site(BaseHTTPRequestHandler):
         pass
 
 
-def test_unreleased_v10_producer_is_rejected_by_current_worker(tmp_path):
+@pytest.mark.parametrize("skip_sitemaps", [True, False])
+def test_real_v10_partial_contract_and_current_worker_rejection(tmp_path, skip_sitemaps):
     if not shutil.which("php"):
         pytest.skip("php is required for the cross-repository contract")
     portal = os.environ.get("MM_PORTAL_WORKTREE")
@@ -65,7 +66,7 @@ def test_unreleased_v10_producer_is_rejected_by_current_worker(tmp_path):
                 f"http://127.0.0.1:{server.server_port}/",
                 "--max-pages",
                 "1",
-                "--skip-sitemaps",
+                *(["--skip-sitemaps"] if skip_sitemaps else []),
                 "--no-challenge-escalation",
                 "--save-to",
                 str(artifact),
@@ -87,6 +88,36 @@ def test_unreleased_v10_producer_is_rejected_by_current_worker(tmp_path):
     summaries = [row for row in records if row.get("__type") == "summary"]
     assert len(rows) == 1 and len(summaries) == 1
     assert summaries[0]["schema_version"] == "crawler-cli/crawl-artifact/10"
+    coverage = summaries[0]["frontier_coverage"]
+    assert coverage["scope_coverage"] == "unknown"
+    assert coverage["sitemap_discovery_failed"] is (None if skip_sitemaps else True)
+    assert coverage["robots_sitemap_discovery"] == ("not_requested" if skip_sitemaps else "unknown")
+    # Translate the real summary through Portal's offline-only /10 path. It
+    # currently drops scope signals and must therefore remain terminal partial.
+    # This assertion is not an authenticated producer or worker seal.
+    php_partial = r"""require getenv('MM_PORTAL_WORKTREE').'/modules/migration-manager/lib/CrawlResultAdapter.php';
+    $envelope = MigrationManager_CrawlResultAdapter::buildExperimentalV10Envelope($argv[1],
+        ['job_id'=>str_repeat('a',32),'attempt_id'=>str_repeat('b',32),'run_id'=>str_repeat('c',32)]);
+    $normalized = MigrationManager_RunResultEnvelope::normalize(str_repeat('c',32), $envelope);
+    $bad = $envelope; $bad['observations'][0]['http_status'] = 200;
+    try { MigrationManager_RunResultEnvelope::normalize(str_repeat('c',32), $bad); exit(2); }
+    catch (InvalidArgumentException $e) {
+        if (!str_contains($e->getMessage(), 'observations with HTTP responses')) throw $e;
+    }
+    $envelope['terminal']['status'] = 'complete';
+    try { MigrationManager_RunResultEnvelope::normalize(str_repeat('c',32), $envelope); exit(3); }
+    catch (InvalidArgumentException $e) {
+        if (!str_contains($e->getMessage(), 'Experimental v10 evidence must remain partial')) throw $e;
+    }
+    echo json_encode($normalized, JSON_THROW_ON_ERROR);"""
+    translated = subprocess.run(
+        ["php", "-r", php_partial, str(artifact)], env=env, capture_output=True, text=True, timeout=20
+    )
+    assert translated.returncode == 0, translated.stderr
+    envelope = json.loads(translated.stdout)
+    assert envelope["terminal"]["status"] == "partial"
+    assert envelope["crawler_schema_version"] == "crawler-cli/crawl-artifact/10"
+    assert "frontier_coverage" not in envelope
     # Current destination policy blocks this loopback fixture; it must not
     # produce complete evidence. Extractor edge cases are covered separately.
     assert rows[0]["static_link_inventory"]["state"] == "unavailable"
@@ -96,7 +127,9 @@ def test_unreleased_v10_producer_is_rejected_by_current_worker(tmp_path):
     php_reject = r"""require getenv('MM_PORTAL_WORKTREE').'/modules/migration-manager/lib/CrawlResultAdapter.php';
     try { MigrationManager_CrawlResultAdapter::buildEnvelope($argv[1],
         ['job_id'=>str_repeat('a',32),'attempt_id'=>str_repeat('b',32),'run_id'=>str_repeat('c',32)]); exit(1); }
-    catch (MigrationManager_CrawlResultAdapterException $e) { exit(0); }"""
+    catch (MigrationManager_CrawlResultAdapterException $e) {
+        exit($e->getMessage() === 'Crawler artifact summary does not match the expected schema.' ? 0 : 4);
+    }"""
     rejected = subprocess.run(
         ["php", "-r", php_reject, str(artifact)], env=env, capture_output=True, text=True, timeout=20
     )
