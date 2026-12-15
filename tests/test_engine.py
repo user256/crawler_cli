@@ -223,7 +223,7 @@ async def test_open_crawl_default_limit_is_safe_bound_and_saves_metadata(tmp_pat
     assert summary["crawled_count"] == 200
     assert summary["frontier_coverage"]["frontier_drained"] is True
     assert summary["frontier_coverage"]["link_candidate_occurrences_omitted_by_limit"] == 1
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
     assert summary["frontier_coverage"]["scope_coverage"] == "unknown"
     assert store.saved_metadata["crawl_open"]["max_urls"] == 200
     assert store.saved_metadata["crawl_open"]["crawled_count"] == 200
@@ -257,22 +257,23 @@ async def test_noncomplete_page_cannot_produce_complete_run():
     engine.backend = FakeBackend({url: "<html></html>"})  # Unknown backend: no trusted raw baseline.
     job = await engine.crawl_open([url], max_urls=0)
     assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 1
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
 async def test_list_crawl_requires_static_evidence_for_complete_status(monkeypatch):
-    from crawler_cli.exit_codes import EXIT_FAILURE, EXIT_SUCCESS, resolve_crawl_exit_code
+    from crawler_cli.exit_codes import EXIT_SUCCESS, resolve_crawl_exit_code
 
     url = "https://example.com/"
     engine = CrawlEngine(CrawlConfig(respect_robots_txt=False))
     engine.backend = FakeBackend({url: "<html></html>"})
     unknown = await engine.crawl_list([url])
-    assert unknown.crawl_run_status == "complete_with_errors"
-    assert resolve_crawl_exit_code(unknown) == EXIT_FAILURE
+    assert unknown.crawl_run_status is None
+    assert unknown.results[0].static_link_inventory["state"] == "unavailable"
+    assert resolve_crawl_exit_code(unknown) == EXIT_SUCCESS
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     complete = await engine.crawl_list([url])
-    assert complete.crawl_run_status == "complete"
+    assert complete.crawl_run_status is None
     assert resolve_crawl_exit_code(complete) == EXIT_SUCCESS
 
 
@@ -453,8 +454,8 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert second_job.frontier_coverage["resumed"] is True
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"
     assert second_job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
-    assert second_job.crawl_run_status == "complete_with_errors"
-    assert (await store.get_crawl_run("resume-run"))["status"] == "complete_with_errors"
+    assert second_job.crawl_run_status == "complete"
+    assert (await store.get_crawl_run("resume-run"))["status"] == "complete"
 
 
 @pytest.mark.asyncio

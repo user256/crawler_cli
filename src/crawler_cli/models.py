@@ -430,3 +430,4 @@ class SitemapDocument:
     kind: Literal["sitemap", "sitemap_index", "text"]
     urls: list[SitemapUrl] = field(default_factory=list)
     children: list[str] = field(default_factory=list)
+    incomplete: bool = False

@@ -241,7 +241,7 @@ async def test_malformed_sitemap_locations_are_incomplete(monkeypatch):
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
     assert job.frontier_coverage["sitemap_discovery_failed"] is True
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
@@ -256,7 +256,7 @@ async def test_html_interstitial_for_declared_sitemap_is_incomplete(monkeypatch)
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
     assert job.frontier_coverage["sitemap_discovery_failed"] is True
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
@@ -276,7 +276,7 @@ async def test_later_robots_declaration_upgrades_guessed_sitemap_failure(monkeyp
     engine._robots = LaterDeclaration()
     job = await engine.crawl_open([first, second], max_urls=10)
     assert job.frontier_coverage["sitemap_discovery_failed"] is True
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
@@ -299,7 +299,7 @@ async def test_truncated_declared_sitemap_is_reported_as_incomplete(monkeypatch)
     job = await engine.crawl_open([root], max_urls=10)
     assert job.frontier_coverage["noncomplete_static_inventory_pages"] == 0
     assert job.frontier_coverage["sitemap_discovery_failed"] is True
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
@@ -317,7 +317,7 @@ async def test_sitemap_depth_limit_is_reported_as_incomplete(monkeypatch):
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
     assert job.frontier_coverage["sitemap_discovery_limited"] is True
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio
@@ -338,7 +338,7 @@ async def test_sitemap_budget_stop_is_reported_as_incomplete(monkeypatch):
     assert any(url == root and source == "sitemap" for url, source, _ in store.recorded)
     assert job.frontier_coverage["sitemap_discovery_limited"] is True
     assert job.frontier_coverage["scope_coverage"] == "unknown"
-    assert job.crawl_run_status == "complete_with_errors"
+    assert job.crawl_run_status == "complete"
 
 
 @pytest.mark.asyncio

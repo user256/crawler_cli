@@ -1370,7 +1370,6 @@ class CrawlEngine:
                 render_discovery_attempt_count=sum(result.render_discovery_attempted for result in results),
             )
             await self._apply_budget_summary(job)
-            self._apply_list_evidence_status(job)
             await self._save_results(job, save_to)
         return results
 
@@ -1459,7 +1458,6 @@ class CrawlEngine:
                 else "complete"
             )
             await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
-        self._apply_list_evidence_status(job)
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -1476,20 +1474,6 @@ class CrawlEngine:
         if save_to:
             await self._save_results(job, save_to)
         return job
-
-    @staticmethod
-    def _apply_list_evidence_status(job: CrawlJobResult) -> None:
-        """List artifacts cannot certify sources whose static evidence is missing."""
-        if job.interrupted:
-            job.crawl_run_status = "interrupted"
-        elif job.budget_stop_reason is not None:
-            job.crawl_run_status = "partial_budget_exhausted"
-        elif (len(job.results) != len(job.seed_urls)
-              or any(not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results)
-              or job.persist_error_count):
-            job.crawl_run_status = "complete_with_errors"
-        else:
-            job.crawl_run_status = "complete"
 
     def _sitemap_url_reject_reason(
         self,
@@ -1851,6 +1835,8 @@ class CrawlEngine:
                         logger.warning("Skipping unparseable sitemap %s: %s", sm_url, exc)
                         failed = True
                         continue
+                    if doc.incomplete:
+                        failed = True
                     if doc.kind == "sitemap_index":
                         for child in doc.children:
                             if child in fetched:
@@ -2726,8 +2712,7 @@ class CrawlEngine:
                 else "partial_budget_exhausted"
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
-                if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
-                    or budget_omitted_candidates or sitemap_limited or sitemap_failed or noncomplete_pages or queued_count or pending_count)
+                if job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status

@@ -233,15 +233,14 @@ def test_resolve_crawl_exit_code_precedence():
     for signal in (
         {"frontier_drained": False},
         {"link_candidate_occurrences_omitted_by_limit": 1},
-        {"enqueue_failed_batches": 1},
         {"sitemap_discovery_limited": True},
         {"sitemap_discovery_failed": True},
         {"noncomplete_static_inventory_pages": 1},
         {"resumed": True},
     ):
         incomplete = CrawlJobResult(mode="open", seed_urls=[], results=[], frontier_coverage=signal)
-        assert resolve_crawl_exit_code(incomplete) == EXIT_FAILURE
-        assert resolve_crawl_exit_code(incomplete, allow_persist_failures=True) == EXIT_FAILURE
+        assert resolve_crawl_exit_code(incomplete) == EXIT_SUCCESS
+        assert resolve_crawl_exit_code(incomplete, allow_persist_failures=True) == EXIT_SUCCESS
 
     interrupted = CrawlJobResult(
         mode="list",
@@ -356,7 +355,7 @@ async def test_run_crawl_reports_incomplete_coverage(monkeypatch, capsys):
 
     monkeypatch.setattr("crawler_cli.__main__.CrawlEngine", StubEngine)
     args = _build_parser().parse_args(["crawl", "https://x.com", "--max-pages", "1"])
-    assert await _run_crawl(args) == EXIT_FAILURE
+    assert await _run_crawl(args) == EXIT_SUCCESS
     output = capsys.readouterr().out
     assert "Crawl incomplete:" in output
     assert "1 link candidates omitted by limit" in output

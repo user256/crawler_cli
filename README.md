@@ -1528,8 +1528,9 @@ Host filtering occurs before frontier scope checks. A separate
 `observed_static_offhost_exclusions` count records retained per-page static
 destinations excluded by host policy; unavailable or partial inventories and
 sitemap discovery can omit entries, so these counts are not an exhaustive
-omission census. Known admission failures, limits, noncomplete page inventories
-or pending frontier rows produce `complete_with_errors`, not `complete`.
+omission census. Coverage signals do not independently change the normal crawl exit code.
+Consumers must evaluate these fields and each page inventory before treating
+evidence as complete. Failed enqueue batches produce `complete_with_errors`.
 `sitemap_discovery_limited` is conservative: exhausting the sitemap budget
 before the discovery work is exhausted marks the run incomplete even when the
 unvisited documents might not contain any new URLs. Exceeding the configured
@@ -1539,5 +1540,5 @@ documents, and non-success responses from explicitly declared or indexed
 sitemaps. A missing guessed well-known sitemap alone is not a failure.
 `scope_coverage` therefore remains `unknown`, even when the frontier is drained.
 Resumed output contains this session's observations, not a complete run history;
-until prior-session evidence can be reconciled it reports `complete_with_errors`.
+prior-session evidence remains unverified even when the run status is complete.
 List crawls and older artifacts do not provide this summary.

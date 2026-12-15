@@ -86,8 +86,8 @@ def test_xml_sitemap_rejects_unrecognized_roots_and_namespaces(body):
 
 
 def test_text_sitemap_rejects_unrecognized_lines():
-    with pytest.raises(ValueError):
-        SitemapParser().parse("https://example.com/sitemap.txt", b"<html>interstitial</html>", "text/plain")
+    doc = SitemapParser().parse("https://example.com/sitemap.txt", b"<html>interstitial</html>\nhttps://example.com/good", "text/plain")
+    assert doc.incomplete and [item.loc for item in doc.urls] == ["https://example.com/good"]
 
 
 @pytest.mark.parametrize("body", [
@@ -95,6 +95,11 @@ def test_text_sitemap_rejects_unrecognized_lines():
     b'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap/></sitemapindex>',
     b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><unexpected/></urlset>',
 ])
-def test_xml_sitemap_rejects_entries_without_locations(body):
-    with pytest.raises(ValueError):
-        SitemapParser().parse("https://example.com/sitemap.xml", body, "application/xml")
+def test_xml_sitemap_marks_entries_without_locations_incomplete(body):
+    assert SitemapParser().parse("https://example.com/sitemap.xml", body, "application/xml").incomplete
+
+
+def test_xml_sitemap_salvages_valid_entries_and_marks_incomplete():
+    body = b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url/><url><loc>https://example.com/good</loc></url></urlset>'
+    doc = SitemapParser().parse("https://example.com/sitemap.xml", body)
+    assert doc.incomplete and [item.loc for item in doc.urls] == ["https://example.com/good"]

@@ -38,3 +38,5 @@ MM_PORTAL_WORKTREE; it is not a released producer, worker integration, trusted
 seal or readiness-signing test. Main-branch reconciliation and final QA remain.
 
 - 2026-12-15 — Forward-porting the prototype from v0.3.0 to current master. Current master already uses artifact /9, so the combined contract uses /10. Portal support, exact release provenance and Claude QA remain outstanding. Earlier ticket number 431 collided with an unrelated merged ticket; this file is now unnumbered pending a project ticket claim.
+
+- 2026-12-15 — Claude reviewed forward port `1696fbd` and found compatibility regressions: migration evidence downgraded normal exit statuses, and malformed sitemap entries discarded valid siblings. Remediation is in progress; coverage signals remain conservative and consumers must inspect them, regardless of generic crawl status. No QA pass claimed.
