@@ -359,18 +359,20 @@ class RobotsPolicyCache:
 
     async def get_rules(self, url: str) -> _RobotsRules | None:
         parsed = urlparse(url)
-        domain = parsed.netloc.lower()
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
 
-        if self.cache.is_failed(domain):
+        if self.cache.is_failed(origin):
             return None
 
-        cached = self.cache.get_rules(domain)
+        cached = self.cache.get_rules(origin)
         if cached is not None:
             return cached
 
-        lock = self._locks.setdefault(domain, asyncio.Lock())
+        lock = self._locks.setdefault(origin, asyncio.Lock())
         async with lock:
-            cached = self.cache.get_rules(domain)
+            if self.cache.is_failed(origin):
+                return None
+            cached = self.cache.get_rules(origin)
             if cached is not None:
                 return cached
             return await self._fetch_and_parse(url)
@@ -379,7 +381,8 @@ class RobotsPolicyCache:
         parsed = urlparse(url)
         domain = parsed.netloc.lower()
         source_url = f"{parsed.scheme}://{domain}/robots.txt"
-        if self.cache.is_failed(domain):
+        origin = f"{parsed.scheme.lower()}://{domain}"
+        if self.cache.is_failed(origin):
             # RFC 9309 §2.3.1.4: unreachable → complete disallow.
             return RobotsDecision(
                 allowed=False,
@@ -391,7 +394,7 @@ class RobotsPolicyCache:
         rules = await self.get_rules(url)
         if rules is None:
             # Still unreachable after fetch attempt (or mark_failed mid-flight).
-            if self.cache.is_failed(domain):
+            if self.cache.is_failed(origin):
                 return RobotsDecision(
                     allowed=False,
                     matched_rule="robots.txt unreachable",
@@ -413,9 +416,10 @@ class RobotsPolicyCache:
         return decision.allowed
 
     async def get_crawl_delay(self, url: str) -> Optional[float]:
-        domain = urlparse(url).netloc.lower()
+        parsed = urlparse(url)
+        origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
         await self.get_rules(url)
-        return self.cache.get_crawl_delay(domain, self._user_agent_for(url))
+        return self.cache.get_crawl_delay(origin, self._user_agent_for(url))
 
     async def sitemaps(self, url: str) -> list[str]:
         rules = await self.get_rules(url)
@@ -455,6 +459,10 @@ class RobotsPolicyCache:
         if self._fetch_response is not None:
             try:
                 guarded_response = await self._fetch_response(robots_url, "robots")
+                # A retained prefix can omit Disallow or Sitemap directives.
+                # Treat it as unreachable rather than caching partial rules.
+                if guarded_response.status == 200 and guarded_response.body_truncated:
+                    return None, {}, 0
                 return (
                     guarded_response.text if guarded_response.status == 200 else None,
                     guarded_response.headers,
@@ -486,26 +494,27 @@ class RobotsPolicyCache:
     async def _fetch_and_parse(self, url: str) -> _RobotsRules | None:
         parsed = urlparse(url)
         domain = parsed.netloc.lower()
+        origin = f"{parsed.scheme.lower()}://{domain}"
         robots_content, headers, status = await self._fetch_robots_txt(url)
 
         if robots_content is None:
             if status >= 500 or status == 0:
                 # RFC 9309 §2.3.1.4: server/network unreachable → complete
                 # disallow for this session (see RobotsPolicyCache.check).
-                self.cache.mark_failed(domain)
+                self.cache.mark_failed(origin)
             # 4xx (including 404): allow-all per RFC 9309 §2.3.1.3.
             elif 400 <= status < 500:
                 rules = _RobotsRules(domain, "", scheme=urlparse(url).scheme, status=status)
                 # Do not cache CDN max-age=0 headers on a missing robots.txt —
                 # they are not robots policy and must not force per-URL refetch.
-                self.cache.set_rules(domain, rules, {})
+                self.cache.set_rules(origin, rules, {})
                 return rules
             return None
 
         try:
             rules = _RobotsRules(domain, robots_content, scheme=parsed.scheme, status=status)
-            self.cache.set_rules(domain, rules, headers)
+            self.cache.set_rules(origin, rules, headers)
             return rules
         except Exception:
-            self.cache.mark_failed(domain)
+            self.cache.mark_failed(origin)
             return None
