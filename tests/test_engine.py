@@ -453,6 +453,7 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert second_job.frontier_coverage["frontier_drained"] is True
     assert second_job.frontier_coverage["resumed"] is True
     assert second_job.frontier_coverage["prior_session_evidence"] == "unknown"
+    assert second_job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
     assert second_job.frontier_coverage["sitemap_discovery_failed"] is None
     assert second_job.frontier_coverage["sitemap_discovery_limited"] is None
     assert second_job.frontier_coverage["scope_coverage"] == "unknown"

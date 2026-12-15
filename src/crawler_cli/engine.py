@@ -2682,7 +2682,9 @@ class CrawlEngine:
                 "resumed": resume,
                 "prior_session_evidence": "unknown" if resume else "not_applicable",
                 "robots_sitemap_discovery": (
-                    "unknown" if self.config.discover_sitemaps and not self.config.skip_sitemaps else "not_requested"
+                    "unknown"
+                    if resume or (self.config.discover_sitemaps and not self.config.skip_sitemaps)
+                    else "not_requested"
                 ),
                 "frontier_drained": queued_count == 0 and pending_count == 0,
                 "frontier_queued": queued_count,
@@ -2697,7 +2699,12 @@ class CrawlEngine:
                 if self.config.discover_sitemaps and not self.config.skip_sitemaps
                 else "not_requested",
                 "sitemap_discovery_limited": None if resume else sitemap_limited,
-                "sitemap_discovery_failed": None if resume else sitemap_failed,
+                "sitemap_discovery_failed": (
+                    None
+                    if resume
+                    or (self.config.discover_sitemaps and not self.config.skip_sitemaps and not sitemap_failed)
+                    else sitemap_failed
+                ),
                 "refresh_skipped_count": self._refresh_skipped,
                 "interrupted": interrupted,
                 "budget_stop_reason": job.budget_stop_reason,
