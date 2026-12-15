@@ -1548,6 +1548,7 @@ until robots response completeness can be authenticated.
 completeness is unproven, `sitemap_discovery_failed` is null unless a failure
 is actually observed; null is not a successful discovery, including when
 sitemap discovery was not requested.
+`sitemap_discovery_limited` is null when discovery did not run or the crawl resumed; otherwise it records observed local limits.
 Resumed output contains this session's observations, not a complete run history;
 prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
 List crawls and older artifacts do not provide this summary.

@@ -419,6 +419,29 @@ async def test_open_crawl_marks_run_complete_with_errors_when_mark_done_fails():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("skip_sitemaps", [False, True])
+async def test_sitemap_failure_unknown_without_observed_failure(skip_sitemaps, monkeypatch):
+    url = "https://example.com/"
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, skip_sitemaps=skip_sitemaps, respect_robots_txt=False),
+        store=MemoryStore(),
+    )
+    engine.backend = FakeBackend({url: "<html><body>content</body></html>"})
+    calls = []
+
+    async def clean_discovery(seeds, limit):
+        calls.append((seeds, limit))
+        return 0, False, False
+
+    monkeypatch.setattr(engine, "_discover_and_enqueue_sitemaps", clean_discovery)
+    job = await engine.crawl_open([url], max_urls=1, run_id="sitemap-evidence")
+    assert bool(calls) is not skip_sitemaps
+    assert job.frontier_coverage["sitemap_discovery_failed"] is None
+    assert job.frontier_coverage["sitemap_discovery_limited"] is (None if skip_sitemaps else False)
+    assert job.frontier_coverage["sitemap_coverage"] == ("not_requested" if skip_sitemaps else "unknown")
+
+
+@pytest.mark.asyncio
 async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch):
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
     store = MemoryStore()
