@@ -9,7 +9,7 @@ from .url_credentials import CredentialsInURLError, has_userinfo
 
 def _refuse(url: str, path: Path, row: int, refuse: bool) -> None:
     if refuse and has_userinfo(url):
-        raise CredentialsInURLError(f"{path} row {row}")
+        raise CredentialsInURLError(f"{path} line {row}")
 
 
 def load_urls_from_csv(path: str | Path, *, column: str = "url", refuse_credentials: bool = False) -> list[str]:

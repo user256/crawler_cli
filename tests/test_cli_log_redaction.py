@@ -25,7 +25,7 @@ import pytest
 import crawler_cli
 from crawler_cli.__main__ import _build_parser
 from crawler_cli.cli_secrets import register_run_secrets
-from crawler_cli.redaction import SECRETS, install_cli_redaction, scrub_text
+from crawler_cli.redaction import SECRETS, RedactionPolicy, install_cli_redaction, scrub_text
 
 SECRET = "FAKEsecret7Qx9"
 
@@ -225,7 +225,7 @@ def test_a_mistyped_flag_does_not_echo_its_value(tmp_path: Path, argv: list[str]
 
     assert result.returncode == 2
     assert SECRET not in result.stdout + result.stderr
-    assert f"unrecognized arguments: {argv[0].split('=')[0]}" in result.stderr
+    assert "not recognised (not shown); did you mean --" in result.stderr
 
 
 def test_part_of_an_unencoded_database_password_is_not_quoted_back(tmp_path: Path) -> None:
@@ -433,7 +433,7 @@ def test_no_parser_error_repeats_a_value(capsys: pytest.CaptureFixture[str]) -> 
         (["crawl", f"--auth={SECRET}"], "ambiguous option: --auth could match "),
         (["report", "--format", SECRET], "argument --format: invalid choice (choose from "),
         (["crawl", "--cookie"], "argument --cookie: expected one argument"),
-        (["crawl", "http://h/", "--headr", SECRET, SECRET], "unrecognized arguments: --headr"),
+        (["crawl", "http://h/", "--headr", SECRET], "2 arguments not recognised (not shown); did you mean --header?"),
     ],
 )
 def test_argument_errors_name_the_option_only(tmp_path: Path, argv: list[str], expected: str) -> None:
@@ -442,6 +442,70 @@ def test_argument_errors_name_the_option_only(tmp_path: Path, argv: list[str], e
     assert result.returncode == 2
     assert SECRET not in result.stdout + result.stderr
     assert expected in result.stderr
+
+
+@pytest.mark.parametrize("value", [f"--{SECRET}", f"-{SECRET}", f"--k={SECRET}"])
+def test_an_unknown_value_that_looks_like_an_option_is_not_echoed(tmp_path: Path, value: str) -> None:
+    result = _cli(tmp_path, "crawl", "http://127.0.0.1:1/", "--headr", value)
+
+    assert result.returncode == 2
+    assert SECRET not in result.stderr and "--headr" not in result.stderr
+    assert "2 arguments not recognised (not shown); did you mean --header?" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("password=ab", "password=[REDACTED]"),
+        ("password='abc'", "password='[REDACTED]'"),
+        ('token="a"', 'token="[REDACTED]"'),
+        ("secret='two words' next", "secret='[REDACTED]' next"),
+        ("pwd: x", "pwd: [REDACTED]"),
+        ("?api_key=1&page=2", "?api_key=[REDACTED]&page=2"),
+        ('password="unterminated', 'password="[REDACTED]'),
+    ],
+)
+def test_a_short_or_quoted_credential_value_is_redacted(text: str, expected: str) -> None:
+    assert scrub_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["password reset", "password=", "password=''", 'password=""', "password= \nok", "passwords: 3", "page=2&q=ab"],
+)
+def test_ordinary_text_keeps_its_words(text: str) -> None:
+    assert scrub_text(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://FAKEtoken@host/", "https://[REDACTED]@host/"),
+        ("git+https://FAKEtoken@host:8443/x", "git+https://[REDACTED]@host:8443/x"),
+        ("https://u:p@ss@host/", "https://[REDACTED]@host/"),
+        ("https://u:@host/", "https://[REDACTED]@host/"),
+        ("https://u:pa?ss#@host/", "https://[REDACTED]@host/"),
+        ("https://u:12,ab@host/", "https://[REDACTED]@host/"),
+    ],
+)
+def test_any_userinfo_in_a_url_is_redacted(text: str, expected: str) -> None:
+    assert scrub_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://host/@handle",
+        "https://host?to=a@b.test",
+        "https://host#a@b",
+        "https://host:8080?to=a@b.test",
+        "https://host, a@b.test",
+        '{"url":"https://host","mail":"a@b.test"}',
+        "mailto:a@b.test",
+    ],
+)
+def test_an_at_sign_outside_the_authority_is_left_alone(text: str) -> None:
+    assert scrub_text(text, policy=RedactionPolicy(redact_emails_in_text=False)) == text
 
 
 def test_the_guard_stops_a_test_reaching_a_local_database(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import threading
@@ -12,9 +13,12 @@ from pathlib import Path
 import pytest
 
 from crawler_cli import archive
+from crawler_cli.__main__ import _build_parser, _refuse_credential_urls
+from crawler_cli.audit_probes import load_utility_policy
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine, CrawlRunSelectionError, _archive_seed_target
 from crawler_cli.persistence import MemoryStore
+from crawler_cli.url_arguments import CHECKED_FILES, EXPORTED_DATA, NOT_A_URL, SERVICES, SITE_ARGUMENTS
 from crawler_cli.url_credentials import has_userinfo, host_and_port
 
 from test_cli_log_redaction import _cli
@@ -135,11 +139,13 @@ def test_a_command_line_url_with_userinfo_is_refused(
         (["compare-renders", "--csv-file", "in.csv"], "url,template\nOK,a\nBAD,b\n", 3),
         (["compare-urls", "--pairs", "in.csv", "--fetch-missing"], "source_url,target_url\nOK,OK\nBAD,OK\n", 3),
         (["compare-urls", "--pairs", "in.csv", "--fetch-missing"], "source_url,target_url\nOK,BAD\n", 2),
+        # Blank lines count: the line is the one in the file.
+        (["compare-urls", "--pairs", "in.csv"], "source_url,target_url\n\nOK,OK\n\nBAD,OK\n", 5),
         # A row that would be skipped, and its source quoted in the reason.
         (["compare-urls", "--pairs", "in.csv"], "source_url,target_url\nBAD,\n", 2),
     ],
 )
-def test_a_listed_url_with_userinfo_is_refused_with_its_row(
+def test_a_listed_url_with_userinfo_is_refused_with_its_line(
     server: _Server, tmp_path: Path, command: list[str], text: str, row: int
 ) -> None:
     base = f"127.0.0.1:{server.server_port}"
@@ -148,7 +154,7 @@ def test_a_listed_url_with_userinfo_is_refused_with_its_row(
         text = text.replace(name, url)
     (tmp_path / "in.csv").write_text(text, encoding="utf-8")
 
-    _refused(tmp_path, server, [urls.get(item, item) for item in command], f"in.csv row {row} ")
+    _refused(tmp_path, server, [urls.get(item, item) for item in command], f"in.csv line {row} ")
 
 
 def test_a_site_profile_host_with_userinfo_is_refused(server: _Server, tmp_path: Path) -> None:
@@ -157,6 +163,88 @@ def test_a_site_profile_host_with_userinfo_is_refused(server: _Server, tmp_path:
     argv = ["technical-audit-questions", "--audit", "a.json", "--out", "o.json", "--site-profile", "p.json"]
 
     _refused(tmp_path, server, argv, "--site-profile host number 1")
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "named"),
+    [
+        ("--robots-txt", "BAD=robots.txt", "--robots-txt number 1"),
+        ("--robots-txt", f"https://{USER}:pa=ss@example.test=robots.txt", "--robots-txt number 1"),
+        ("--site-host", f"{USER}:{PASSWORD}@example.test", "--site-host number 1"),
+    ],
+)
+def test_an_observation_host_with_userinfo_is_refused(
+    server: _Server, tmp_path: Path, option: str, value: str, named: str
+) -> None:
+    (tmp_path / "robots.txt").write_text("User-agent: *\n", encoding="utf-8")
+    value = value.replace("BAD", f"https://{USER}:{PASSWORD}@example.test")
+    argv = ["technical-audit-observations", "--crawl-run-id", "r", "--out", "o.json", option, value]
+
+    _refused(tmp_path, server, argv, named)
+    assert not (tmp_path / "o.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("argv", "named"),
+    [
+        (["crawl", "OK", "--ua", "BAD=bot/1.0"], "--ua number 1"),
+        (["compare", "a", "b", "--replace", "https://old.test=BAD"], "--replace number 1"),
+        (["exposure-inventory", "--label", "BAD", "--scope-manifest", "m.json"], "--label number 1"),
+    ],
+)
+def test_a_host_inside_another_argument_is_refused(
+    server: _Server, tmp_path: Path, argv: list[str], named: str
+) -> None:
+    ok = f"http://127.0.0.1:{server.server_port}/"
+    bad = f"{USER}:{PASSWORD}@example.test"
+
+    _refused(tmp_path, server, [item.replace("OK", ok).replace("BAD", bad) for item in argv], named)
+
+
+@pytest.mark.parametrize("entry", ["BAD", {"path": "BAD"}])
+def test_a_utility_policy_url_with_userinfo_is_refused(tmp_path: Path, entry: object) -> None:
+    url = f"https://{USER}:{PASSWORD}@example.test/admin"
+    policy = json.dumps({"protected": [entry]}).replace("BAD", url)
+    (tmp_path / "policy.json").write_text(policy, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="entry 1 contains a user name") as caught:
+        load_utility_policy(tmp_path / "policy.json")
+
+    assert USER not in str(caught.value) and PASSWORD not in str(caught.value)
+
+
+def test_a_user_agent_with_an_e_mail_address_is_not_refused() -> None:
+    args = argparse.Namespace(ua=["example.test=bot/1.0 (+ops@example.test)", "example.test=bot@example.test"])
+
+    _refuse_credential_urls(args)
+
+
+def _text_arguments(parser: argparse.ArgumentParser) -> Iterator[argparse.Action]:
+    """Every argument of every subcommand that accepts free text."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _text_arguments(child)
+        elif action.nargs != 0 and not action.choices and action.type in (None, str, Path):
+            yield action
+
+
+def test_every_argument_that_takes_text_is_classified() -> None:
+    groups = [set(SITE_ARGUMENTS), CHECKED_FILES, EXPORTED_DATA, SERVICES, NOT_A_URL]
+    defined = {action.dest for action in _text_arguments(_build_parser())}
+    listed = [name for group in groups for name in group]
+
+    assert sorted(defined - set(listed)) == [], "add new arguments to crawler_cli/url_arguments.py"
+    assert sorted(set(listed) - defined) == [], "remove arguments the parser no longer has"
+    assert len(listed) == len(set(listed)), "an argument is in two groups"
+
+
+@pytest.mark.parametrize("dest", sorted(SITE_ARGUMENTS))
+def test_every_site_argument_is_refused(dest: str) -> None:
+    value = f"{USER}:{PASSWORD}@example.test"
+
+    with pytest.raises(ValueError, match="contains a user name"):
+        _refuse_credential_urls(argparse.Namespace(**{dest: [value]}))
 
 
 def test_a_resume_refusal_says_the_run_cannot_be_resumed(server: _Server, tmp_path: Path) -> None:

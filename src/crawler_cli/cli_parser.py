@@ -7,20 +7,17 @@ messages could print a password given to the wrong or a misspelt option.
 from __future__ import annotations
 
 import argparse
-import re
-from typing import NoReturn
+import difflib
+from collections.abc import Iterator, Sequence
+from typing import Any, NoReturn
 
-# Only these shapes are shown for an unknown argument; anything else may be a value.
-_OPTION_NAME = re.compile(r"--[a-z][a-z0-9-]*|-[A-Za-z]")
 # Messages that argparse builds from option names alone.
 _NAMES_ONLY = ("the following arguments are required: ", "one of the arguments ")
 
 
 def _safe_message(message: str) -> str:
     if message.startswith("unrecognized arguments: "):
-        names = [token.partition("=")[0] for token in message.split()[2:]]
-        shown = " ".join(name for name in names if _OPTION_NAME.fullmatch(name))
-        return f"unrecognized arguments: {shown}" if shown else "unrecognized arguments (values not shown)"
+        return "unrecognized arguments (not shown)"
     if message.startswith("ambiguous option: "):
         typed, _, matches = message.removeprefix("ambiguous option: ").rpartition(" could match ")
         return f"ambiguous option: {typed.partition('=')[0].split(' ')[0]} could match {matches}"
@@ -37,8 +34,40 @@ def _safe_message(message: str) -> str:
     return "invalid arguments"
 
 
+def _option_names(parser: argparse.ArgumentParser) -> Iterator[str]:
+    for action in parser._actions:
+        yield from (name for name in action.option_strings if name.startswith("--"))
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _option_names(child)
+
+
+def _unknown_message(unknown: Sequence[str], known: set[str]) -> str:
+    """Count the unknown arguments and suggest known options; print nothing typed.
+
+    A value can look like an option (``--headr --s3cret``), so no token is safe
+    to show.
+    """
+    suggestions: dict[str, None] = {}
+    for token in unknown:
+        if token.startswith("--"):
+            for name in difflib.get_close_matches(token.partition("=")[0], sorted(known), n=1, cutoff=0.8):
+                suggestions[name] = None
+    noun = "argument" if len(unknown) == 1 else "arguments"
+    message = f"{len(unknown)} {noun} not recognised (not shown)"
+    if suggestions:
+        message += f"; did you mean {', '.join(suggestions)}?"
+    return message
+
+
 class SafeArgumentParser(argparse.ArgumentParser):
     """``add_subparsers`` builds its parsers with this class too."""
+
+    def parse_args(self, args: Any = None, namespace: Any = None) -> Any:
+        parsed, unknown = self.parse_known_args(args, namespace)
+        if unknown:
+            super().error(_unknown_message(unknown, set(_option_names(self))))
+        return parsed
 
     def error(self, message: str) -> NoReturn:
         super().error(_safe_message(message))

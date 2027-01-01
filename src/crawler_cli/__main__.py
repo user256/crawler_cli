@@ -11,7 +11,7 @@ import os
 import sys
 import uuid
 import asyncpg
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Required, TypedDict, cast
@@ -100,6 +100,7 @@ from .remap import Remap
 from .response_headers import ResponseHeaders
 from .reports import TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports, mark_heading_wrapping_links
 from .technical_audit import TECHNICAL_AUDIT_REPORTS, audit_sheet_tables, build_technical_audit
+from .url_arguments import SITE_ARGUMENTS
 from .url_credentials import ADVICE, CredentialsInURLError, has_userinfo, host_and_port, refuse_userinfo
 from .technical_audit_tickets import (
     TicketLanguageError,
@@ -6003,27 +6004,33 @@ async def _dispatch(args: argparse.Namespace) -> int:
     return 2
 
 
+def _web_urls(value: object) -> Iterator[str]:
+    """Every ``http``/``https`` string anywhere in a JSON value."""
+    if isinstance(value, str):
+        if value.strip().lower().startswith(("http://", "https://")):
+            yield value
+    elif isinstance(value, dict | list):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _web_urls(item)
+
+
 def _refuse_credential_urls(args: argparse.Namespace) -> None:
     """Refuse site URLs with userinfo before anything is logged, stored or requested.
 
     URL lists read from files are checked by their loaders, which name the row.
     """
 
-    def values(name: str) -> list[str]:
-        value = getattr(args, name, None)
-        items = value if isinstance(value, list) else [value]
-        return [item for item in items if isinstance(item, str)]
-
     try:
-        for name, label in (
-            ("url", "the URL argument"),
-            ("seed_urls", "--seed-url"),
-            ("urls", "--urls"),
-            ("base_url", "--base-url"),
-            ("site_host", "--site-host"),
-        ):
-            refuse_userinfo(values(name), label)
-        refuse_userinfo(",".join(values("allowed_hosts")).split(","), "--allowed-hosts")
+        for name, (label, urls_in) in SITE_ARGUMENTS.items():
+            value = getattr(args, name, None)
+            items = value if isinstance(value, list) else [value]
+            for number, item in enumerate((item for item in items if isinstance(item, str)), start=1):
+                # ``--allowed-hosts`` is one comma-separated value: number its parts.
+                parts = urls_in(item)
+                if name == "allowed_hosts":
+                    refuse_userinfo(parts, label)
+                elif any(has_userinfo(part) for part in parts):
+                    raise CredentialsInURLError(f"{label} number {number}")
         profile = Path(getattr(args, "site_profile", None) or "")
         if profile.is_file():
             try:
@@ -6034,6 +6041,7 @@ def _refuse_credential_urls(args: argparse.Namespace) -> None:
                 hosts = loaded.get("nonproduction_hosts")
                 named = [loaded.get("canonical_host"), *(hosts if isinstance(hosts, list) else [])]
                 refuse_userinfo([str(item) for item in named], "--site-profile host")
+                refuse_userinfo([url for url in _web_urls(loaded)], "--site-profile URL")
     except CredentialsInURLError as exc:
         if getattr(args, "resume", None):
             raise ValueError(f"{exc}. A run started with such a URL cannot be resumed; start a new run") from None

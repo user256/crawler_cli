@@ -379,14 +379,20 @@ _SET_COOKIE_LINE_RE = re.compile(r"(?i)(\bset-cookie\b\s*[:=]\s*)([^=;,\s]+)=([^
 _COOKIE_LINE_RE = re.compile(r"(?i)(?<!set-)(\bcookie\b\s*[:=]\s*)([^\r\n]+)")
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(basic|bearer|token|digest|negotiate)\s+([A-Za-z0-9._~+/=-]{6,})")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
-_URL_USERINFO_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*)://([^/\s:@]+):([^/\s@]*)@")
+# ``user:password@``, or a lone ``token@``. An ``@`` after the authority (path,
+# query, fragment) or after a port number is left alone.
+_URL_USERINFO_RE = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.\-]*)://"
+    r"(?:[^/\s:@\"<>]+:(?!\d+[?#\"<>])[^/\s@]*@(?:[^/\s?#@\"'<>]*@)*"
+    r"|(?:[^/\s?#:@\"'<>,;`]+@)+)"
+)
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _KEY_VALUE_RE = re.compile(
     r"(?i)\b(pass(?:word|wd|code)?|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token"
     r"|refresh[_-]?token|id[_-]?token|auth|authorization|signature|sig|session(?:[_-]?id)?"
     r"|csrf(?:[_-]?token)?|xsrf|otp|private[_-]?key)"
     r"(\s*[=:]\s*)"
-    r"(\"?)([^\s&\"',;]{3,})"
+    r"""(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(["']?)([^\s&"',;]+))"""
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # A populated form input is one of the classic accidental disclosures: an HTML
@@ -395,6 +401,18 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # generic, so the rule is anchored to an `<input>` tag rather than added to the
 # generic key/value rule above.
 _HTML_INPUT_VALUE_RE = re.compile(r"(?i)(<input\b[^>]*?\bvalue\s*=\s*)([\"']?)([^\"'>\s]+)")
+
+
+def _redact_key_value(match: re.Match[str]) -> str:
+    key, separator, double, single, quote_mark, bare = match.groups()
+    if double is not None:
+        return f'{key}{separator}"{REDACTED}"'
+    if single is not None:
+        return f"{key}{separator}'{REDACTED}'"
+    # A one or two character word on the next line is prose after an empty value.
+    if len(bare) < 3 and "\n" in separator:
+        return match.group(0)
+    return f"{key}{separator}{quote_mark}{REDACTED}"
 
 
 def scrub_text(
@@ -421,7 +439,7 @@ def scrub_text(
     result = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", result)
     result = _JWT_RE.sub(REDACTED, result)
     result = _AWS_ACCESS_KEY_RE.sub(REDACTED, result)
-    result = _KEY_VALUE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}", result)
+    result = _KEY_VALUE_RE.sub(_redact_key_value, result)
     result = _HTML_INPUT_VALUE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", result)
     if policy.redact_emails_in_text:
         result = _EMAIL_RE.sub(REDACTED_EMAIL, result)
