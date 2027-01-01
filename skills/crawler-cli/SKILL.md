@@ -274,7 +274,7 @@ robots-disallowed, unknown/missing evidence and a healthy target.
 changes about the served HTML, not what two crawls disagree about.
 
 JSON outputs use versioned envelopes — `crawler-cli/compare-urls/1`,
-`crawler-cli/compare/1`, crawl artifacts `crawler-cli/crawl-artifact/8` — frozen
+`crawler-cli/compare/1`, crawl artifacts `crawler-cli/crawl-artifact/9` — frozen
 by golden files in `tests/contract/` and documented in
 `docs/portal-integration-contract.md`. Treat those shapes as a contract.
 

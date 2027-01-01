@@ -281,7 +281,9 @@ domain first requested (apex to `www`, say) and drops them for any other domain
 or a fall from https to http. `Authorization`, `Proxy-Authorization` and
 `Cookie` stay as tightly scoped as other credentials; `User-Agent` is always
 kept and wins over `--custom-ua` and `--ua`. The archive.org lookup gets none of
-these headers. This
+these headers. The
+Obscura fetch mode takes a single User-Agent for everything it loads, so there a
+`--header` User-Agent also reaches other hosts' resources. This
 is how Shopify "Crawler access" Web Bot Auth works: the store owner issues a
 `Signature`, `Signature-Input` and `Signature-Agent` set from Shopify admin,
 valid for one domain and at most three months.
@@ -886,7 +888,6 @@ crawler-cli compare-urls --pairs mapping.csv \
 Each row reports both statuses, the redirect verdict (`redirect_ok`, `redirect_wrong_target`, `redirect_temporary`, `redirect_chain`, `no_redirect`, `error_status`, `not_crawled`) and captured hop chain, `sha256_equal` / `simhash_distance` / `content_verdict`, and per-field deltas (title/h1/meta/word_count). It also carries per-side final URL, HTML/X canonical declarations and self-canonical state, meta/X-Robots directives, the crawler's robots.txt allowance, and an evidence state. `target_migration_verdict` independently surfaces `target_noindex`, `target_cross_canonical`, `target_robots_disallowed`, missing/unknown evidence and a fully evidenced healthy target, so a correct redirect is never treated as a proof that its destination can index. `--fail-on` accepts `redirect_mismatch`, `content_changed`, or `any` and exits **3** (findings) when tripped — distinct from `2` (usage error). Replacements are literal strings applied in order (no regex in v1).
 
 JSON outputs are wrapped in a versioned envelope (`{"schema_version": "crawler-cli/compare-urls/1", "rows": [...]}`; `compare` uses `crawler-cli/compare/1`, saved crawl artifacts carry `crawler-cli/crawl-artifact/9`). The exact shapes are frozen by the golden files in `tests/contract/` and documented in `docs/portal-integration-contract.md`.
-JSON outputs are wrapped in a versioned envelope (`{"schema_version": "crawler-cli/compare-urls/1", "rows": [...]}`; `compare` uses `crawler-cli/compare/1`, saved crawl artifacts carry `crawler-cli/crawl-artifact/8`). The exact shapes are frozen by the golden files in `tests/contract/` and documented in `docs/portal-integration-contract.md`.
 
 ### 4. Storage lifecycle
 
