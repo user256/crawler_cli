@@ -32,7 +32,7 @@ from .backends import (
     RateLimiter,
     build_backend,
     fetch_purpose,
-    limit_cookies_to_seeds,
+    limit_to_seed_sites,
 )
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
@@ -943,7 +943,7 @@ class CrawlEngine:
         job.budget_stop_reason = snapshot.stop_reason
 
     async def crawl(self, url: str, *, purpose: ScopePurpose = "discovered") -> CrawlResult:
-        limit_cookies_to_seeds(self.config, [url])
+        limit_to_seed_sites(self.config, [url])
         async with self._semaphore:
             try:
                 admission_reason = self.config.url_admission_reason(url, purpose=purpose)
@@ -1305,7 +1305,7 @@ class CrawlEngine:
         The worker limit shrinks under memory pressure via _current_worker_limit().
         """
         url_list = list(urls)
-        limit_cookies_to_seeds(self.config, url_list)
+        limit_to_seed_sites(self.config, url_list)
         if not url_list:
             return []
         await self._calibrate_adaptive_rate(url_list)
@@ -1418,7 +1418,7 @@ class CrawlEngine:
         self, urls: Iterable[str], *, save_to: str | None = None, run_id: str | None = None
     ) -> CrawlJobResult:
         seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
-        limit_cookies_to_seeds(self.config, seed_urls)
+        limit_to_seed_sites(self.config, seed_urls)
         self._log_browser_runtime()
         list_run_id = await self._register_list_run(seed_urls, run_id)
         try:
@@ -2044,7 +2044,7 @@ class CrawlEngine:
         archive_seed_urls: list[str] = []
         if self.config.csv_urls and self.config.csv_seed_mode:
             seeds = list(dict.fromkeys([*self.config.csv_urls, *seeds]))
-        limit_cookies_to_seeds(self.config, seeds)
+        limit_to_seed_sites(self.config, seeds)
         if self.config.seed_from_archive:
             archive_candidates: list[str] = []
             archive_targets = list(

@@ -5,14 +5,22 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from curl_cffi import CurlOpt
+from curl_cffi.requests import AsyncSession
+from playwright.async_api._generated import BrowserType
 
 from crawler_cli.__main__ import _build_config, _build_parser
+from crawler_cli.auth import AuthConfig
+from crawler_cli.backends import _RedirectChain, _request_headers, limit_to_seed_sites
+from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.persistence import MemoryStore
 
@@ -273,3 +281,162 @@ async def test_robots_txt_still_authenticates_to_the_proxy(site, backend):
     headers = dict(site.received("/robots.txt")[0])
     assert headers.pop("Proxy-Authorization") == "Basic cHJveHl1c2VyOnByb3h5cGFzcw=="
     _assert_clean(headers)
+
+
+def _auth_options(auth: str, header: bool) -> tuple[str, ...]:
+    return (*AUTH[auth], *(("--header", "X-API-Key: fake-api-key") if header else ()))
+
+
+def _sent(auth: str) -> str:
+    return {"bearer": "Bearer fake-bearer", "basic": "Basic ZmFrZTpmYWtl"}[auth]
+
+
+def _local_names(monkeypatch) -> None:
+    """Resolve the test's domains to the fixture, for aiohttp."""
+
+    class Resolver(aiohttp.abc.AbstractResolver):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def resolve(self, host, port=0, family=socket.AF_INET):
+            return [
+                {"hostname": host, "host": "127.0.0.1", "port": port, "family": socket.AF_INET, "proto": 0, "flags": 0}
+            ]
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiohttp, "DefaultResolver", Resolver)
+    monkeypatch.setattr(aiohttp.resolver, "DefaultResolver", Resolver)
+    monkeypatch.setattr(aiohttp.connector, "DefaultResolver", Resolver)
+
+
+HOSTS = ("site.test", "www.site.test", "other.test")
+
+
+async def _engine_for(config: CrawlConfig, port: int, monkeypatch) -> CrawlEngine:
+    """An engine whose requests for ``HOSTS`` reach the fixture, on every backend."""
+    _local_names(monkeypatch)
+    rules = ", ".join(f"MAP {host} 127.0.0.1" for host in HOSTS)
+    launch = BrowserType.launch
+
+    async def mapped_launch(self, *args, **kwargs):
+        kwargs["args"] = [*kwargs.get("args", []), f"--host-resolver-rules={rules}"]
+        return await launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(BrowserType, "launch", mapped_launch)
+    resolve = [f"{host}:{port}:127.0.0.1" for host in HOSTS]
+    original = AsyncSession.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs["curl_options"] = {CurlOpt.RESOLVE: resolve}
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "__init__", init)
+    return CrawlEngine(config)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright", "pinned", "off"))
+@pytest.mark.parametrize("auth", AUTH)
+@pytest.mark.parametrize("header", [False, True], ids=["auth-only", "with-header"])
+@pytest.mark.parametrize("seed_host", ["site.test", "127.0.0.1"], ids=["domain-seed", "ip-seed"])
+async def test_auth_credentials_stay_with_the_seeds_site(site, monkeypatch, backend, auth, header, seed_host):
+    if backend == "pinned" and seed_host == "site.test":
+        pytest.skip("the pinned guard resolves names itself")
+    options, guard = BACKENDS[backend]
+    seed = site.url("/", seed_host)
+    config = _config(seed, *options, *_auth_options(auth, header), guard=guard)
+    config.respect_robots_txt = False
+    others = ["www.site.test", "other.test"] if seed_host == "site.test" else ["localhost"]
+    if backend == "pinned":
+        others = ["localhost"]
+    # A direct request to each host, and a redirect from the seed to each.
+    for other in others:
+        site.routes[f"{seed_host}/to-{other}"] = (302, {"Location": f"http://{other}:{{port}}/landed"}, "")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        await engine.crawl(seed)
+        for other in others:
+            await engine.crawl(site.url("/direct", other))
+            await engine.crawl(site.url(f"/to-{other}", seed_host))
+    finally:
+        await engine.close()
+
+    assert site.received("/", seed_host)[0]["Authorization"] == _sent(auth)
+    for other in others:
+        expected = _sent(auth) if other == "www.site.test" else None
+        direct = site.received("/direct", other)[0]
+        landed = site.received("/landed", other)[0]
+        assert (direct.get("Authorization"), landed.get("Authorization")) == (expected, expected), other
+        # --header keeps its own scope: the seed host, and redirects within its site.
+        assert "X-API-Key" not in direct
+        assert ("X-API-Key" in landed) is (header and other == "www.site.test")
+    assert ("X-API-Key" in site.received("/", seed_host)[0]) is header
+
+
+@pytest.mark.parametrize(
+    ("seeds", "url", "allowed"),
+    [
+        (["http://10.0.0.1:8080/"], "http://10.0.0.1:8080/x", True),
+        (["http://10.0.0.1/"], "http://99.9.0.1/x", False),
+        (["http://localhost/"], "http://a.localhost/x", False),
+        (["https://site.test/"], "https://www.site.test/x", True),
+        (["https://site.test/"], "http://site.test/x", False),
+        (["http://site.test/"], "https://site.test/x", True),
+        (["http://site.test/"], "http://site.test/x", True),
+        (["https://site.test/", "http://site.test/old"], "http://site.test/x", False),
+        (["https://site.test/", "http://other.test/"], "http://other.test/x", True),
+    ],
+)
+def test_unscoped_credentials_and_cookies_follow_one_rule(seeds, url, allowed):
+    config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"), cookies={"sid": "fake-cookie"})
+    limit_to_seed_sites(config, seeds)
+    headers = _request_headers(config, url)
+
+    assert ("Authorization" in headers, "Cookie" in headers) == (allowed, allowed)
+
+
+def test_an_explicit_auth_domain_keeps_its_own_matching():
+    config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer", domain="other.test"))
+    limit_to_seed_sites(config, ["https://site.test/"])
+
+    assert "Authorization" in _request_headers(config, "http://other.test/x")
+    assert "Authorization" not in _request_headers(config, "https://site.test/x")
+
+
+@pytest.mark.parametrize(
+    ("first", "hop", "kept"),
+    [
+        ("http://site.test/", "https://site.test/", True),
+        ("http://site.test/", "https://www.site.test/", True),
+        ("https://site.test/", "http://site.test/", False),
+        ("http://site.test/", "http://site.test:8080/", False),
+        ("http://site.test/", "http://other.test/", False),
+    ],
+)
+def test_auth_credentials_across_a_redirect(first, hop, kept):
+    config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"))
+    limit_to_seed_sites(config, [first])
+    chain = _RedirectChain(first)
+    chain.visit(hop)
+
+    assert ("Authorization" in _request_headers(config, hop, chain)) is kept
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("http://site.test:3000/x", True),
+        ("http://www.site.test:3000/x", True),
+        ("https://site.test/x", True),
+        ("http://site.test:4000/x", False),
+    ],
+)
+def test_auth_credentials_keep_to_the_seeds_ports(url, allowed):
+    config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"), cookies={"sid": "fake-cookie"})
+    limit_to_seed_sites(config, ["http://site.test:3000/"])
+    headers = _request_headers(config, url)
+
+    # A cookie ignores ports, as it does in a browser.
+    assert ("Authorization" in headers, "Cookie" in headers) == (allowed, True)

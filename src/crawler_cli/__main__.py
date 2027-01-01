@@ -362,8 +362,9 @@ def _build_auth(args: argparse.Namespace) -> AuthConfig | None:
         password=password,
         token=token,
         # Custom headers are scoped to the primary seed host so a per-domain
-        # credential is never offered to a third-party host.
-        domain=_primary_seed_host(args) if custom_headers else "",
+        # credential is never offered to a third-party host. The --auth-*
+        # credentials keep to the seeds' sites.
+        headers_domain=_primary_seed_host(args) if custom_headers else "",
         custom_headers=custom_headers,
     )
 

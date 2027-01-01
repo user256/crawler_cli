@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 from contextvars import ContextVar
 import ipaddress
@@ -385,14 +384,66 @@ def _site_key(url: str) -> str:
     return registrable_domain(host) or host
 
 
-def limit_cookies_to_seeds(config: CrawlConfig, seed_urls: Iterable[str]) -> None:
-    """Keep domainless cookies within the seeds' sites; the run's first seeds decide."""
-    if config.cookie_sites is None:
-        config.cookie_sites = {_site_key(url) for url in seed_urls}
+def _named_port(url: str) -> int | None:
+    """The port of *url*, or None for its scheme's own, so an https upgrade keeps it."""
+    parsed = urlparse(url)
+    return None if parsed.port == {"http": 80, "https": 443}.get(parsed.scheme.lower()) else parsed.port
 
 
-def _domainless_cookies_reach(config: CrawlConfig, url: str) -> bool:
-    return config.cookie_sites is None or _site_key(url) in config.cookie_sites
+def limit_to_seed_sites(config: CrawlConfig, seed_urls: Iterable[str]) -> None:
+    """Keep unscoped cookies and credentials to the seeds' sites; the run's first seeds decide."""
+    if config.seed_sites is None:
+        sites: dict[str, bool] = {}
+        for url in seed_urls:
+            key = _site_key(url)
+            if port := _named_port(url):
+                config.seed_ports.add((key, port))
+            sites[key] = sites.get(key, False) or urlparse(url).scheme.lower() == "https"
+        config.seed_sites = sites
+
+
+def _seed_site_reaches(config: CrawlConfig, url: str) -> bool:
+    """Whether a cookie or credential with no scope of its own may go to *url*."""
+    if config.seed_sites is None:
+        return True
+    secure = config.seed_sites.get(_site_key(url))
+    return secure is not None and not (secure and urlparse(url).scheme.lower() == "http")
+
+
+def _auth_port_allowed(config: CrawlConfig, url: str, chain: _RedirectChain | None) -> bool:
+    """Unscoped credentials also stay off ports the seeds did not name.
+
+    A cookie ignores ports, an ``Authorization`` value does not: the scheme's
+    own port and a seed's are allowed, and without seeds (direct backend use) a
+    redirect must keep the first URL's.
+    """
+    port = _named_port(url)
+    if port is None:
+        return True
+    if config.seed_sites is not None:
+        return (_site_key(url), port) in config.seed_ports
+    return chain is None or port == _named_port(chain.first_url)
+
+
+def _authorization(config: CrawlConfig, url: str, chain: _RedirectChain | None) -> str:
+    """The ``Authorization`` that the ``--auth-*`` credentials add to one request.
+
+    With an explicit domain: that host, and across redirects only the first
+    origin.  Without one they follow the domainless-cookie rule, narrowed by
+    ``_auth_port_allowed``.
+    """
+    auth = config.auth
+    if not auth:
+        return ""
+    if auth.domain:
+        allowed = auth.applies_to_domain(url) and (chain is None or chain.credentials_allowed)
+    else:
+        allowed = (
+            _seed_site_reaches(config, url)
+            and _auth_port_allowed(config, url, chain)
+            and (chain is None or chain.custom_allowed)
+        )
+    return auth.authorization() if allowed else ""
 
 
 class _RedirectChain:
@@ -447,10 +498,10 @@ def _cookie_header(config: CrawlConfig, url: str, chain: _RedirectChain | None) 
 
     A cookie with a domain matches by its own rules (ticket 048). A domainless
     one (``--cookie name=value``) goes only to the seeds' registrable domains
-    (``cookie_sites``), and within a redirect chain also follows the
+    (``seed_sites``), and within a redirect chain also follows the
     custom-header rule.
     """
-    follow = (chain is None or chain.custom_allowed) and _domainless_cookies_reach(config, url)
+    follow = (chain is None or chain.custom_allowed) and _seed_site_reaches(config, url)
     return build_scoped_cookie_header([cookie for cookie in _all_cookies(config) if cookie.domain or follow], url)
 
 
@@ -490,15 +541,6 @@ def _merge_header_cookie(header: str, cookies: str) -> str:
     return _merge_cookie_header("; ".join(by_name.values()), cookies)
 
 
-def _browser_auth_headers(auth: Any) -> dict[str, str]:
-    """*auth*'s headers, Basic included, for requests whose headers are written by hand."""
-    headers = auth.auth_headers()
-    basic = auth.basic_credentials()
-    if basic:
-        headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode("ascii")
-    return headers
-
-
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
     """Headers for a request to *url*; *chain* is given when it belongs to a redirect chain."""
     headers = _user_agent_headers(config, url)
@@ -511,7 +553,7 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
     if auth:
         credentials = chain is None or chain.credentials_allowed
         if auth.applies_to(url) and credentials:
-            _override_headers(headers, auth.auth_headers())
+            _override_headers(headers, auth.custom_headers)
         elif auth.applies_to(url) or (chain is not None and auth.applies_to(chain.first_url)):
             # A redirect off the credential origin: only non-credential headers go on.
             _override_headers(headers, _without_headers(auth.custom_headers, _CREDENTIAL_HEADERS))
@@ -521,6 +563,9 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
             headers = _without_headers(headers, _CREDENTIAL_HEADERS)
         if not chain.custom_allowed:
             headers = _without_headers(headers, _custom_header_names(config))
+    authorization = _authorization(config, url, chain)
+    if authorization:
+        _override_headers(headers, {"Authorization": authorization})
     # Whatever Cookie header is still in scope for this hop joins the cookies.
     header_cookie = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
     merged = _merge_header_cookie(header_cookie, cookie_value)
@@ -574,17 +619,6 @@ def _playwright_proxy(config: CrawlConfig) -> dict[str, str] | None:
         proxy_setting["username"] = user
         proxy_setting["password"] = password
     return proxy_setting
-
-
-def _basic_credentials(config: CrawlConfig, url: str) -> tuple[str, str] | None:
-    if _for_robots() or not (config.auth and config.auth.applies_to(url)):
-        return None
-    return config.auth.basic_credentials()
-
-
-def _basic_auth(config: CrawlConfig, url: str):
-    creds = _basic_credentials(config, url)
-    return aiohttp.BasicAuth(*creds) if creds else None
 
 
 def _robots_hop_scope(config: CrawlConfig):
@@ -1139,6 +1173,9 @@ class AiohttpBackend(FetchBackend):
             return {"middlewares": (_robots_hop_scope(self.config),)}
         names = _custom_header_names(self.config)
         configured = [*self.config.request_headers, *(self.config.auth.custom_headers if self.config.auth else ())]
+        authorization = self.config.auth.authorization() if self.config.auth else ""
+        if authorization:
+            configured.append("Authorization")
         carries_credentials = any(name.lower() in _CREDENTIAL_HEADERS for name in configured)
         if not (names or carries_credentials or self.config.cookies or self.config.scoped_cookies):
             return {}
@@ -1150,14 +1187,17 @@ class AiohttpBackend(FetchBackend):
             for name in names:
                 request.headers.popall(name, None)
             computed = _request_headers(self.config, url, chain)
-            for name, value in computed.items():
-                if name.lower() in names:
-                    request.headers[name] = value
+            if authorization:
+                # Decided afresh for each hop, like the Cookie below.
+                request.headers.popall("Authorization", None)
             if not chain.credentials_allowed:
                 # Not left to aiohttp: releases within our pin drop only
                 # Authorization, and it removes one spelling of a header.
                 for name in _CREDENTIAL_HEADERS:
                     request.headers.popall(name, None)
+            for name, value in computed.items():
+                if name.lower() in names or name.lower() == "authorization":
+                    request.headers[name] = value
             # aiohttp carries the first request's Cookie along, whatever the
             # path, so rebuild it for each hop and merge the session jar back.
             request.headers.popall("Cookie", None)
@@ -1177,7 +1217,6 @@ class AiohttpBackend(FetchBackend):
         self._guard_request_url(url)
         session = await self._get_session()
         headers = _request_headers(self.config, url)
-        auth = _basic_auth(self.config, url)
         proxy = self._select_proxy(url)
         started = time.monotonic()
         try:
@@ -1186,7 +1225,6 @@ class AiohttpBackend(FetchBackend):
                 headers=headers,
                 allow_redirects=self.config.follow_redirects,
                 ssl=self._get_ssl_context(),
-                auth=auth,
                 proxy=proxy,
                 **self._redirect_header_kwargs(url),
             )
@@ -1326,7 +1364,6 @@ class AiohttpBackend(FetchBackend):
                     headers=_guarded_request_headers(self.config, url, chain=chain),
                     allow_redirects=False,
                     ssl=self._get_ssl_context(),
-                    auth=None if chain is not None and not chain.credentials_allowed else _basic_auth(self.config, url),
                 ) as response:
                     ttfb = time.monotonic() - started
                     header_map = ResponseHeaders(response.headers.items())
@@ -1485,7 +1522,6 @@ class CurlCffiBackend(FetchBackend):
     async def _open(self, session: AsyncSession, url: str, chain: _RedirectChain) -> tuple[Any, str | None]:
         """Open one hop (no redirect following); return the streamed response and its proxy."""
         headers = _request_headers(self.config, url, chain)
-        auth = _basic_credentials(self.config, url) if chain.credentials_allowed else None
         # Per-request proxy only when a pool is active; otherwise the session's
         # single proxy is already bound in _get_session.
         request_proxy = self._proxy_pool.select(url) if self._proxy_pool is not None else None
@@ -1503,7 +1539,6 @@ class CurlCffiBackend(FetchBackend):
             response = await session.get(
                 url,
                 headers=headers,
-                auth=auth,
                 timeout=self.config.timeout_seconds,
                 allow_redirects=False,
                 stream=True,
@@ -1712,10 +1747,12 @@ class PlaywrightBackend(FetchBackend):
         auth = self.config.auth if self.config.auth and self.config.auth.enabled else None
         if not configured and not auth and not configured_cookies:
             return
-        auth_netloc, auth_headers = "", {}
+        auth_netloc: str = ""
+        auth_headers: dict[str, str] = {}
         if auth:
-            auth_netloc = (auth.domain or urlparse(url).netloc).lower()
-            auth_headers = _browser_auth_headers(auth)
+            auth_netloc = (auth.headers_domain or auth.domain or urlparse(url).netloc).lower()
+            auth_headers = auth.custom_headers
+        own = auth.authorization() if auth else ""
 
         session = await context.new_cdp_session(page)
         chains: dict[str, tuple[_RedirectChain, dict[str, str], list[Cookie]]] = {}
@@ -1743,12 +1780,19 @@ class PlaywrightBackend(FetchBackend):
             if policy is not None and _browser_request_denied(target, policy):
                 return "Fetch.failRequest", {**params, "errorReason": "BlockedByClient"}
             chain, send, cookies = entry
-            domainless = chain.custom_allowed and _domainless_cookies_reach(self.config, target)
+            domainless = chain.custom_allowed and _seed_site_reaches(self.config, target)
             allowed_cookies = [cookie for cookie in cookies if cookie.domain or domainless]
             cookie_header = build_scoped_cookie_header(allowed_cookies, target)
-            if send or cookie_header:
+            if send or cookie_header or own:
                 replaced = {name.lower() for name in send} - {"cookie"}
                 headers = _without_headers(request["headers"], replaced)
+                if own:
+                    # Chromium carries an earlier hop's overrides forward.
+                    headers = {
+                        name: value
+                        for name, value in headers.items()
+                        if name.lower() != "authorization" or value != own
+                    }
                 header_cookie = ""
                 for name, value in send.items():
                     lowered = name.lower()
@@ -1764,6 +1808,9 @@ class PlaywrightBackend(FetchBackend):
                         header_cookie = value
                     else:
                         _override_headers(headers, {name: value})
+                authorization = _authorization(self.config, target, chain)
+                if authorization:
+                    _override_headers(headers, {"Authorization": authorization})
                 # An overridden Cookie replaces the jar's, so keep what Chromium put there.
                 jar = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
                 merged = _merge_cookie_header(jar, _merge_header_cookie(header_cookie, cookie_header))

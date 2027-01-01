@@ -24,7 +24,6 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 from .audit_observations import collection
 from .backends import (
     _CREDENTIAL_HEADERS,
-    _browser_auth_headers,
     _merge_cookie_header,
     _override_headers,
     _RedirectChain,
@@ -350,8 +349,6 @@ class PageProbe:
         config, url = self._config, str(request.url)
         scoped = _request_headers(config, url, self.chain)
         auth = config.auth
-        if auth and auth.applies_to(url) and (self.chain is None or self.chain.credentials_allowed):
-            _override_headers(scoped, _browser_auth_headers(auth))
         # Drop whatever the interception already wrote for this hop.
         configured = {name.lower() for name in config.request_headers} | _CREDENTIAL_HEADERS
         if auth:
