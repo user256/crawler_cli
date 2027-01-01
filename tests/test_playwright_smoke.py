@@ -15,6 +15,7 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.compare_renders import compare_rendered_result
 from crawler_cli.cookies import Cookie
 from crawler_cli.engine import CrawlEngine
+from crawler_cli.extract import extract_page_data
 
 
 pytestmark = pytest.mark.playwright_smoke
@@ -301,3 +302,45 @@ async def test_playwright_backend_recovers_after_timeout_and_cleans_up(playwrigh
     assert backend._playwright is None
     assert backend._active_pages == 0
     assert not backend._tracked_browser_pids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", [False, True])
+async def test_playwright_keeps_repeated_header_lines(unused_tcp_port: int, auth: bool) -> None:
+    # With auth the response is re-served by ``route.fulfill``, which folds lines (ticket 433).
+    async def page(request: web.Request) -> web.Response:
+        response = web.Response(text="<html><body>x</body></html>", content_type="text/html")
+        response.headers.add("X-Robots-Tag", "foobot: index, noindex")
+        response.headers.add("X-Robots-Tag", "nofollow")
+        response.headers.add("Link", '<https://example.com/c>; rel="canonical"')
+        response.headers.add("Link", '<https://example.com/fr>; rel="alternate"; hreflang="fr"')
+        response.headers.add("Set-Cookie", "a=1")
+        return response
+
+    app = web.Application()
+    app.router.add_get("/", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+    config = CrawlConfig(
+        destination_guard="off",  # loopback fixture server
+        auth=AuthConfig(username="u", password="p", auth_type="basic", domain=f"127.0.0.1:{unused_tcp_port}")
+        if auth
+        else None,
+        playwright_executable_path=os.environ.get("CRAWLER_CLI_TEST_CHROMIUM_EXECUTABLE", ""),
+    )
+    backend = PlaywrightBackend(config)
+    try:
+        response = await backend.fetch(f"http://127.0.0.1:{unused_tcp_port}/")
+    finally:
+        await backend.close()
+        await runner.cleanup()
+
+    extracted = extract_page_data(response.text, response.url, response.headers)
+    assert {item.user_agent: item.directives for item in extracted.robots_directive_evidence} == {
+        "foobot": ["index", "noindex"],
+        "*": ["nofollow"],
+    }
+    assert extracted.canonical_evidence[0]["href"] == "https://example.com/c"
+    assert [link.hreflang for link in extracted.hreflang_links] == ["fr"]
+    assert "set-cookie" not in response.headers

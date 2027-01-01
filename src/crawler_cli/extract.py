@@ -15,6 +15,7 @@ from .models import (
     RobotsDirectiveEvidence,
     RobotsDirectives,
 )
+from .response_headers import header_lines
 from .schema import _PARSER, extract_schema_data
 
 
@@ -61,11 +62,16 @@ _HEADER_ROBOT_NAMES = {
 }
 
 
+# ``name: value`` directives; any other ``name:`` prefix names a crawler.
+_VALUED_DIRECTIVES = frozenset({"max-snippet", "max-image-preview", "max-video-preview", "unavailable_after"})
+_AGENT_TOKEN = re.compile(r"[a-z0-9_.*-]*[a-z*][a-z0-9_.*-]*")
+
+
 def _directive_tokens(value: str) -> list[str]:
     return [token.strip().lower() for token in value.split(",") if token.strip()]
 
 
-def _robots_declaration_evidence(soup: BeautifulSoup, headers: dict[str, str]) -> list[RobotsDirectiveEvidence]:
+def _robots_declaration_evidence(soup: BeautifulSoup, x_robots_lines: list[str]) -> list[RobotsDirectiveEvidence]:
     evidence: list[RobotsDirectiveEvidence] = []
     for tag in soup.find_all("meta", attrs={"name": True, "content": True}):
         name = str(tag.get("name", "")).strip().lower()
@@ -75,20 +81,21 @@ def _robots_declaration_evidence(soup: BeautifulSoup, headers: dict[str, str]) -
             evidence.append(
                 RobotsDirectiveEvidence("html_meta", "*" if name == "robots" else name, raw, _directive_tokens(raw))
             )
-    header = headers.get("x-robots-tag", "")
-    if header.strip():
-        grouped: dict[str, list[str]] = {}
+    grouped: dict[str, list[str]] = {}
+    for line in x_robots_lines:
+        # An agent prefix scopes the rest of its own field line only.
         active_agent = "*"
-        for segment in header.split(","):
+        for segment in line.split(","):
             prefix, separator, rest = segment.partition(":")
-            if separator and prefix.strip().lower() in _HEADER_ROBOT_NAMES:
-                active_agent = prefix.strip().lower()
-                segment = rest.strip()
+            name = prefix.strip().lower()
+            if separator and _AGENT_TOKEN.fullmatch(name) and name not in _VALUED_DIRECTIVES:
+                active_agent = name
+                segment = rest
             if segment.strip():
                 grouped.setdefault(active_agent, []).append(segment.strip())
-        for agent, segments in grouped.items():
-            raw = ", ".join(segments)
-            evidence.append(RobotsDirectiveEvidence("http_header", agent, raw, _directive_tokens(raw)))
+    for agent, segments in grouped.items():
+        raw = ", ".join(segments)
+        evidence.append(RobotsDirectiveEvidence("http_header", agent, raw, _directive_tokens(raw)))
     return evidence
 
 
@@ -344,13 +351,17 @@ def extract_page_data(
         )
     ]
     meta_robots = _parse_directives(meta_robots_values)
-    declaration_evidence = _robots_declaration_evidence(soup, header_values)
-    x_robots_tag = _parse_directives([item.raw_value for item in declaration_evidence if item.channel == "http_header"])
+    declaration_evidence = _robots_declaration_evidence(soup, header_lines(headers, "x-robots-tag"))
+    # Rules for an unlisted bot stay in the evidence but do not decide indexability.
+    applicable = [
+        item
+        for item in declaration_evidence
+        if item.channel == "http_header" and (item.user_agent == "*" or item.user_agent in _HEADER_ROBOT_NAMES)
+    ]
+    x_robots_tag = _parse_directives([item.raw_value for item in applicable])
     # The user-agent-qualified header form is ``googlebot: noindex``; its
     # prefix is metadata, not a directive token.
-    x_robots_tag.raw = [
-        token for item in declaration_evidence if item.channel == "http_header" for token in item.directives
-    ]
+    x_robots_tag.raw = [token for item in applicable for token in item.directives]
 
     canonical_evidence = _extract_canonical_evidence(soup, headers, base_url)
     html_canonicals = [item["href"] for item in canonical_evidence if item["source"] == "html_head" and item["href"]]

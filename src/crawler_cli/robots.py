@@ -18,6 +18,7 @@ from .config import CrawlConfig
 from .models import FetchResponse
 from .portal_policy import ConnectionPurpose
 from .proxy_pool import ProxyPool
+from .response_headers import ResponseHeaders
 
 logger = logging.getLogger(__name__)
 
@@ -482,7 +483,7 @@ class RobotsPolicyCache:
                     proxy=proxy or None,
                     allow_redirects=True,
                 ) as http_response:
-                    headers = dict(http_response.headers)
+                    headers = ResponseHeaders(http_response.headers.items())
                     status = http_response.status
                     if status == 200:
                         return await http_response.text(errors="ignore"), headers, status
