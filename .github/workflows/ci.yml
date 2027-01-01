@@ -2,6 +2,8 @@ name: CI
 
 # Feature branches are tested by their pull request, so push runs are limited to
 # the branches whose exact commits need their own CI run (see RELEASING.md).
+# A release branch with an open pull request therefore runs twice on purpose:
+# the pull_request run tests the merge result, the push run the exact commit.
 # Use workflow_dispatch to run a branch that has no pull request.
 on:
   push:
@@ -11,10 +13,11 @@ on:
 
 # A new push to a pull request cancels its older run. Every other run gets its
 # own group: in a shared group GitHub replaces pending runs even when
-# cancel-in-progress is false.
+# cancel-in-progress is false. Re-runs (run_attempt > 1) also get their own
+# group, so re-running an old run cannot cancel the run for a newer commit.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   test:
