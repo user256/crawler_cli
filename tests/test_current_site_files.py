@@ -3,11 +3,18 @@ from __future__ import annotations
 import gzip
 from types import SimpleNamespace
 
-import pytest
+import aiohttp
 
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from crawler_cli.backends import AiohttpBackend, _read_budgeted_body
+from crawler_cli.config import CrawlConfig
 from crawler_cli.current_site_files import build_site_file_scope, collect_current_site_files, project_current_site_files
 from crawler_cli.models import FetchResponse
-from crawler_cli.robots import _RobotsRules
+from crawler_cli.robots import RobotsPolicyCache, _RobotsRules
+from crawler_cli.sitemap import discover_sitemap_paths
 
 
 BASE = "https://example.com"
@@ -37,9 +44,14 @@ class _Engine:
         del check_path
         return None if url.startswith(f"{BASE}/") and seeds == [BASE] else "host_out_of_scope"
 
-    async def _bounded_fetch_response(self, url: str):
+    async def _bounded_fetch_response(self, url: str, on_skip=None):
         self.fetched.append(url)
-        return self.responses.get(url)
+        response = self.responses.get(url)
+        if isinstance(response, str):  # the reason the engine skipped it
+            if on_skip is not None:
+                on_skip(response)
+            return None
+        return response
 
 
 def _response(url: str, body: bytes, content_type: str, status: int = 200) -> FetchResponse:
@@ -216,3 +228,118 @@ async def test_sitemap_fanout_is_bounded_before_unbounded_children_are_queued():
     assert result["complete"] is False
     assert len(engine.fetched) <= 2
     assert any(row["reason"] == "max_sitemaps_budget" for row in result["rejected_sitemaps"])
+
+
+def _cut(url: str, body: bytes, content_type: str) -> FetchResponse:
+    response = _response(url, body, content_type)
+    response.body_truncated = True
+    return response
+
+
+_URLSET = (
+    b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>'
+    + f"{BASE}/a".encode()
+    + b"</loc></url></urlset>"
+)
+_INDEX = (
+    b'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap><loc>'
+    + f"{BASE}/child.xml".encode()
+    + b"</loc></sitemap></sitemapindex>"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skipped_by_engine", [True, False])
+@pytest.mark.parametrize(
+    ("name", "body", "content_type"),
+    [
+        ("map.txt", f"{BASE}/a\n".encode(), "text/plain"),
+        ("map.xml.gz", gzip.compress(_URLSET), "application/gzip"),
+        ("index.xml", _INDEX, "application/xml"),
+    ],
+)
+async def test_a_truncated_sitemap_is_recorded_and_never_complete(skipped_by_engine, name, body, content_type):
+    url = f"{BASE}/{name}"
+    rules = _RobotsRules("example.com", f"User-agent: *\nSitemap: {url}\n", status=200)
+    missing = {path: _response(path, b"", "text/plain", status=404) for path in discover_sitemap_paths(BASE)}
+    response = "truncated:max_response_bytes" if skipped_by_engine else _cut(url, body, content_type)
+    result = await collect_current_site_files(
+        _Engine({**missing, url: response}, rules),  # type: ignore[arg-type]
+        seed_origins=[BASE],
+        allowed_hosts=set(),
+        historical_pages={},
+        max_live_samples=0,
+    )
+    document = next(row for row in result["documents"] if row["url"] == url)
+    assert document["state"] == "truncated" and result["complete"] is False
+    assert result["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_truncated_robots_txt_is_recorded_and_the_collection_is_incomplete():
+    async def fetch(url: str, _purpose: str) -> FetchResponse:
+        return _cut(url, b"User-agent: *\n", "text/plain")
+
+    engine = _Engine({}, _RobotsRules("example.com", "", status=200))
+    engine._robots = RobotsPolicyCache(CrawlConfig(), fetch_response=fetch)
+    result = await collect_current_site_files(
+        engine,  # type: ignore[arg-type]
+        seed_origins=[BASE],
+        allowed_hosts=set(),
+        historical_pages={},
+        max_live_samples=0,
+    )
+    assert result["robots_documents"][0]["truncated"] is True
+    assert result["complete"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["robots.txt", "sitemap.xml", "sitemap.xml.gz", "sitemap.txt"])
+async def test_a_mislabelled_site_file_is_read_in_full(name):
+    """Servers label these as binary; the 256-byte sniff must not cut them."""
+    body = b"x" * 2000
+
+    async def handler(_request):
+        return web.Response(body=body, content_type="application/octet-stream")
+
+    app = web.Application()
+    app.router.add_get(f"/{name}", handler)
+    app.router.add_get("/file.bin", handler)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    backend = AiohttpBackend(CrawlConfig(destination_guard="off"))
+    try:
+        response = await backend.fetch(str(server.make_url(f"/{name}")))
+        assert response.body == body
+        # Other binaries are still only sniffed.
+        assert len((await backend.fetch(str(server.make_url("/file.bin")))).body) <= 256
+    finally:
+        await backend.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_policy_read_path_takes_a_gzipped_sitemap_whole():
+    """The path ``technical-audit`` uses (pinned destination guard)."""
+    body = b"x" * 2000
+
+    async def handler(_request):
+        return web.Response(body=body, content_type="application/gzip")
+
+    app = web.Application()
+    app.router.add_get("/sitemap.xml.gz", handler)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(server.make_url("/sitemap.xml.gz")) as response:
+                read, _, _, truncated, _ = await _read_budgeted_body(
+                    response,
+                    budget=None,
+                    reservation=None,
+                    max_response_bytes=10_000,
+                    content_type="application/gzip",
+                )
+    finally:
+        await server.close()
+    assert read == body and truncated is False

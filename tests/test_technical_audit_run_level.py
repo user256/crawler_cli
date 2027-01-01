@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -126,7 +127,12 @@ def test_exhausted_server_errors_are_partial_and_named() -> None:
     check = _integrity(_context(error_response_count=30, error_responses=failed))
     assert check["status"] == "partial"
     assert check["evidence"] == [
-        {"condition": "5xx, 408 or 429 responses, so untested", "observed": 30, "expected": 0, "examples": failed}
+        {
+            "condition": "304, 408, 429, 5xx or status-less responses, so untested",
+            "observed": 30,
+            "expected": 0,
+            "examples": failed,
+        }
     ]
     assert _integrity(_context(error_response_count=None))["status"] == "partial"
 
@@ -633,3 +639,24 @@ def test_the_engine_records_which_urls_robots_txt_blocked(monkeypatch, mode) -> 
 
 def test_the_context_reads_every_end_record_field_integrity_requires() -> None:
     assert set(_LIST_RECORD) <= set(_CRAWL_END_FIELDS)
+
+
+def test_the_coverage_queries_never_carry_page_bodies_between_rows() -> None:
+    queries: list[str] = []
+
+    class Reports(CrawlReports):
+        async def _run_id(self) -> str:
+            return RUN
+
+        async def _fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+            queries.append(query)
+            if "information_schema.columns" in query:
+                return [{"column_name": name} for name in ("content_extracted", "images_json")]
+            return []
+
+    asyncio.run(Reports(_ContextStore()).technical_audit_context())  # type: ignore[arg-type]
+    coverage = next(query for query in queries if "AS snapshot_count" in query)
+    # A whole-row projection in a reused CTE would materialise every stored body.
+    assert not re.search(r"\b[a-z]\.\*|SELECT\s+\*", " ".join(queries))
+    assert re.findall(r"html_compressed(?! IS NOT NULL)", " ".join(queries)) == []
+    assert "WITH " not in coverage

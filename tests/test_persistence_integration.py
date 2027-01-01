@@ -220,6 +220,15 @@ async def test_technical_audit_counts_responses_by_what_was_served(store: Asyncp
         ("e524", 524, {"Content-Type": "text/plain"}),
         ("e429", 429, {"Content-Type": "text/plain"}),
         ("e410", 410, {"Content-Type": "text/plain"}),
+        # Valid answers without a content type are not HTML waiting to be parsed.
+        ("bare404", 404, {"Content-Length": "9"}),
+        ("bare410", 410, {}),
+        ("bare401", 401, {}),
+        ("bare403", 403, {}),
+        # Nothing was served: the crawler keeps no earlier body to reuse.
+        ("c304", 304, {}),
+        ("c304html", 304, {"Content-Type": "text/html"}),
+        ("c000", 0, {}),
     ]
     for path, status, headers in responses:
         await store.persist(
@@ -239,11 +248,20 @@ async def test_technical_audit_counts_responses_by_what_was_served(store: Asyncp
     context = await CrawlReports(store, run_id=run_id).technical_audit_context()
 
     assert context["unparsed_html_count"] == 3  # unparsed, xhtml and untyped
-    assert context["error_response_count"] == 4
+    assert context["error_response_count"] == 7
     assert context["error_responses"] == [
-        {"url": f"{base}/{path}", "status": int(path[1:])} for path in ("e429", "e500", "e502", "e524")
+        {"url": f"{base}/{path}", "status": status}
+        for path, status in (
+            ("c000", 0),
+            ("c304", 304),
+            ("c304html", 304),
+            ("e429", 429),
+            ("e500", 500),
+            ("e502", 502),
+            ("e524", 524),
+        )
     ]
-    assert context["refused_count"] == 0
+    assert context["refused_count"] == 2
 
 
 @pytest.mark.asyncio
