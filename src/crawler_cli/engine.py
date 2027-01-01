@@ -25,7 +25,14 @@ from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
 from .authorisation import ScopeManifestDenied, ScopePurpose, describe_manifest
 from .destination_policy import DestinationRejection, destination_capabilities
-from .backends import AiohttpBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import (
+    AiohttpBackend,
+    ObscuraFetchBackend,
+    PlaywrightBackend,
+    RateLimiter,
+    build_backend,
+    fetch_purpose,
+)
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -891,6 +898,24 @@ class CrawlEngine:
             skip_reason=reason,
         )
 
+    def _robots_blocked_urls(self, results: Iterable[CrawlResult]) -> list[str]:
+        """URLs a readable robots.txt disallowed, kept by run integrity (ticket 430).
+
+        A host whose robots.txt could not be fetched is disallowed too, but that
+        is a failure rather than a rule, so those URLs are left out.
+        """
+        cache = getattr(getattr(self, "_robots", None), "cache", None)
+        blocked = []
+        for result in results:
+            if result.skip_reason != "robots_txt_disallow":
+                continue
+            parts = urlparse(result.requested_url)
+            origin = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+            if cache is not None and cache.is_failed(origin):
+                continue
+            blocked.append(result.requested_url)
+        return blocked
+
     def _scope_snapshot(self) -> dict[str, Any] | None:
         """Return the run's canonical scope snapshot, or None without a manifest."""
         predicate = self.config.scope_predicate
@@ -961,13 +986,18 @@ class CrawlEngine:
                 # Unresolved challenges hard-stop before extraction/persistence
                 # of interstitial HTML as page content (ticket 089).
                 challenge_kind = None
+                if self.config.detect_challenges and not (
+                    response.body_truncated and not response.body_sniffed and response.body_truncation_reason
+                ):
+                    response, challenge_kind = await self._handle_challenge(url, response)
+                # Judged after any challenge escalation has replaced the response.
                 # ``body_truncation_reason`` is set only by the budget-aware
                 # guarded path.  Legacy backends keep their prior behaviour for
                 # a plain max_response_bytes prefix; this feature must not
                 # silently change ordinary crawls.
-                body_opaque = response.body_truncated and response.body_truncation_reason is not None
-                if self.config.detect_challenges and not body_opaque:
-                    response, challenge_kind = await self._handle_challenge(url, response)
+                # Leaving the rest of a sniffed binary unread is not a cut-off document.
+                cut_off = response.body_truncated and not response.body_sniffed
+                body_opaque = cut_off and response.body_truncation_reason is not None
                 if self._adaptive is not None and challenge_kind is None:
                     # A bot challenge is not origin load (ticket 181 keeps the
                     # two apart), so only unchallenged responses feed pressure.
@@ -1132,7 +1162,7 @@ class CrawlEngine:
                         if self.config.capture_render_baseline and self.config.backend == "playwright"
                         else False
                     ),
-                    body_truncated=response.body_truncated,
+                    body_truncated=cut_off,
                     wire_bytes=response.wire_bytes,
                     decoded_bytes=response.decoded_bytes,
                     accounted_bytes=response.accounted_bytes,
@@ -1406,6 +1436,8 @@ class CrawlEngine:
         await self._apply_budget_summary(job)
         if list_run_id is not None:
             job.run_id = list_run_id
+            robots_blocked_urls = self._robots_blocked_urls(results)
+            explained = set(robots_blocked_urls)
             job.crawl_run_status = (
                 "interrupted"
                 if job.interrupted
@@ -1416,6 +1448,25 @@ class CrawlEngine:
                 else "complete"
             )
             await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
+            save_metadata = getattr(self.store, "save_metadata", None)
+            if save_metadata is not None:
+                # A list run has no page limit and cannot be resumed as a list.
+                await save_metadata(
+                    "crawl_list",
+                    {
+                        **serialize_job_summary_metadata(job, saved_to=save_to),
+                        "max_urls": 0,
+                        "resume": False,
+                        "enqueue_error_count": 0,
+                        "truncated_body_count": sum(result.body_truncated for result in results),
+                        "skipped_count": sum(result.skip_reason is not None for result in results),
+                        "unexplained_skip_count": sum(
+                            result.skip_reason is not None and result.requested_url not in explained
+                            for result in results
+                        ),
+                        "robots_blocked_urls": robots_blocked_urls,
+                    },
+                )
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -1642,6 +1693,10 @@ class CrawlEngine:
 
     async def _fetch_unscoped(self, url: str, purpose: ConnectionPurpose):
         """Perform the backend fetch itself, after admission has been decided."""
+        with fetch_purpose(purpose):
+            return await self._fetch_from_backend(url, purpose)
+
+    async def _fetch_from_backend(self, url: str, purpose: ConnectionPurpose):
         if purpose in ("robots", "sitemap"):
             document_backend = self._get_document_backend()
             if document_backend is not None:
@@ -2112,6 +2167,7 @@ class CrawlEngine:
         session_render_candidates = 0
         session_render_dom_enqueued = 0
         session_render_attempts = 0
+        session_enqueue_errors = 0
         frontier_mark_done_failed_urls: list[str] = []
         # in_flight maps task → (url, depth, parent_url, retry_count)
         in_flight: dict[asyncio.Task, tuple[str, int, str | None, int]] = {}
@@ -2129,6 +2185,7 @@ class CrawlEngine:
             nonlocal session_render_candidates
             nonlocal session_render_dom_enqueued
             nonlocal session_render_attempts
+            nonlocal session_enqueue_errors
             nonlocal _jsonl_fh
             nonlocal frontier_mark_done_failed_urls
             discovered_to_enqueue: list[tuple[str, int, str | None, float]] = []
@@ -2323,6 +2380,7 @@ class CrawlEngine:
                                 discovered_to_enqueue[:remaining_frontier_budget], source="link"
                             )
                 except Exception as exc:  # noqa: BLE001 - link enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d discovered links (%s) — they will be rediscovered from sibling pages",
                         len(discovered_to_enqueue),
@@ -2345,6 +2403,7 @@ class CrawlEngine:
                             source_detail="render_dom_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - render link enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d rendered DOM links (%s)",
                         len(render_dom_to_enqueue),
@@ -2395,6 +2454,7 @@ class CrawlEngine:
                                 source_detail="javascript_candidate",
                             )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d JavaScript URL candidates (%s)",
                         len(javascript_to_enqueue),
@@ -2417,6 +2477,7 @@ class CrawlEngine:
                             source_detail="css_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d CSS URL candidates (%s)",
                         len(css_to_enqueue),
@@ -2605,6 +2666,9 @@ class CrawlEngine:
                     **_open_crawl_metadata(job),
                     "run_id": crawl_run_id,
                     "resume": resume,
+                    "enqueue_error_count": session_enqueue_errors,
+                    "truncated_body_count": sum(result.body_truncated for result in results),
+                    "robots_blocked_urls": self._robots_blocked_urls(results),
                     "config_hash": run_config_hash,
                     "compatibility_config": run_snapshot,
                 },

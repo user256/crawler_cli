@@ -2691,10 +2691,11 @@ async def _collect_run_current_site_files(
 ) -> dict[str, object] | None:
     """Fetch current robots.txt and sitemaps for a stored run's hosts through the guarded engine.
 
-    Shared by ``technical-audit --fetch-current-robots-sitemaps`` and
+    Network access happens only when the operator asks for it, through
+    ``technical-audit --fetch-current-robots-sitemaps`` or
     ``reconcile-sources --fetch-current-sitemaps``. Returns ``None`` after
-    printing the error when the run's authorization or connection policy
-    cannot be honoured.
+    printing the error when the run records no origins, or its authorization
+    or connection policy cannot be honoured.
     """
     if run_context.get("authorization_scope_active") is True and not args.scope_manifest:
         print(
@@ -2708,12 +2709,15 @@ async def _collect_run_current_site_files(
             file=sys.stderr,
         )
         return None
-    historical_rows = await reports.current_site_join_inventory()
-    historical_pages = {str(row["url"]): row for row in historical_rows if row.get("url")}
     allowed = run_context.get("declared_allowed_hosts", [])
     seeds = run_context.get("seed_origins", [])
     allowed_hosts = {str(host).lower() for host in (allowed if isinstance(allowed, list) else []) if host}
     seed_origins = [str(origin) for origin in seeds] if isinstance(seeds, list) else []
+    if not seed_origins:
+        print("Error: the run records no seed origins, so there are no current site files to fetch", file=sys.stderr)
+        return None
+    historical_rows = await reports.current_site_join_inventory()
+    historical_pages = {str(row["url"]): row for row in historical_rows if row.get("url")}
     scope_predicate = None
     if args.scope_manifest:
         from .authorisation import compile_scope_predicate, load_scope_manifest
@@ -2842,6 +2846,9 @@ async def _run_reconcile_sources(args: argparse.Namespace) -> int:
 
 async def _run_technical_audit(args: argparse.Namespace) -> int:
     """Build one deterministic evidence bundle from a stored crawl run."""
+    if args.scope_manifest and not args.fetch_current_robots_sitemaps:
+        print("Error: --scope-manifest requires --fetch-current-robots-sitemaps", file=sys.stderr)
+        return EXIT_VALIDATION
     import asyncpg
 
     store = _store_from_args(args)
@@ -2883,7 +2890,7 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
             if name in supplied_inputs:
                 evidence[name] = supplied_inputs[name]
                 continue
-            if name in {"inventory-interactions", "supplied-search-evidence"}:
+            if name in {"inventory-interactions", "supplied-search-evidence", "current-site-files"}:
                 continue
             # An older snapshot table lacks newer columns: leave the report
             # out so its checks read as unavailable instead of failing the run.
@@ -2891,6 +2898,13 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
             if any(capabilities.get(capability) is not True for capability in required):
                 continue
             evidence[name] = await _fetch_report(reports, name, args)
+        if args.fetch_current_robots_sitemaps:
+            collected = await _collect_run_current_site_files(
+                args, reports, run_context, max_live_samples=args.current_max_live_samples
+            )
+            if collected is None:
+                return EXIT_VALIDATION
+            evidence["current-site-files"], _graph_urls = project_current_site_files(collected)
         # Q39 (tickets 393, 421): count the heading-link population, inside or
         # wrapping an H2/H3, and flag failing links whose page links to the
         # same target from an anchor that wraps a heading.
@@ -5077,6 +5091,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "source_url, action, initial_document_url_count, post_interaction_document_url_count."
         ),
     )
+    audit_parser.add_argument(
+        "--fetch-current-robots-sitemaps",
+        action="store_true",
+        help=(
+            "Fetch the current robots.txt, sitemaps and a sample of sitemap URLs for the run's hosts "
+            "(robots-controls and sitemap-integrity). No network requests are made without this flag."
+        ),
+    )
+    audit_parser.add_argument("--current-max-sitemaps", type=positive_int, default=100)
+    audit_parser.add_argument("--current-max-sitemap-urls", type=positive_int, default=100_000)
+    audit_parser.add_argument("--current-max-live-samples", type=non_negative_int, default=25)
+    audit_parser.add_argument("--scope-manifest", help="Authorization manifest for --fetch-current-robots-sitemaps")
     audit_parser.add_argument(
         "--ticket-language",
         help="Ticket-language JSON. Defaults to the bundled crawler_cli/templates/technical-audit-ticket-language.json.",

@@ -341,3 +341,21 @@ def test_serialize_crawl_job_includes_challenge_counts():
     assert payload["challenge_blocked_count"] == 1
     assert payload["crawled_count"] == 0
     assert payload["persist_error_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_truncated_challenge_replacement_is_not_stored_as_complete(monkeypatch):
+    engine = CrawlEngine(CrawlConfig(respect_robots_txt=False, destination_guard="off"))
+    engine.backend = _ChallengedHTTPBackend()
+
+    async def replace(url, _response):
+        replacement = await _CleanBrowserBackend().fetch(url)
+        replacement.body_truncated = True
+        replacement.body_truncation_reason = "max_response_bytes"
+        return replacement, None
+
+    monkeypatch.setattr(engine, "_handle_challenge", replace)
+    result = await engine.crawl("https://example.com/")
+    await engine.close()
+    assert result.body_truncated is True and result.skip_reason == "body_truncated"
+    assert result.extracted is None
