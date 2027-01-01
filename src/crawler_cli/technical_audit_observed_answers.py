@@ -24,6 +24,7 @@ from .audit_observations import observation_collections
 from .audit_observation_adapters import LLMS_TXT_UNREAD_STATES
 from .robots import _RobotsRules
 from .transport_security import HSTS_PRELOAD_MIN_MAX_AGE, parse_strict_transport_security
+from .technical_audit_run_checks import _untested_status
 from .technical_audit_evidence import (
     Answerer,
     Evidence,
@@ -70,6 +71,18 @@ _RECORD_UNITS = {
 _NO_ROBOTS_STATUSES = frozenset({404, 410})
 
 
+# Kinds collected by live probes of a run's pages and links (ticket 409).
+_PROBE_KINDS = frozenset({"host-probe", "utility-path-probe", "external-link-recheck", "render-trace", "mobile-render"})
+
+
+def _run_is_whole(audit: Json) -> bool:
+    return any(
+        check.get("id") == "audit-run-integrity" and check.get("status") == "pass"
+        for check in audit.get("checks", []) or []
+        if isinstance(check, Mapping)
+    )
+
+
 class _Observed:
     """Records of one observation kind with their collection provenance."""
 
@@ -86,8 +99,12 @@ class _Observed:
             for record in item["records"]:
                 if isinstance(record, Mapping):
                     self.records.append({**record, "_provenance": provenance})
-        self.complete = bool(self.collections) and all(
-            item.get("coverage_state") == "complete" for item in self.collections
+        # As with the current site-file checks, a probe cannot pass for a run that is not whole.
+        self.run_gap = kind in _PROBE_KINDS and not _run_is_whole(audit)
+        self.complete = (
+            bool(self.collections)
+            and all(item.get("coverage_state") == "complete" for item in self.collections)
+            and not self.run_gap
         )
 
     @property
@@ -98,7 +115,8 @@ class _Observed:
         )
 
     def scopes(self) -> str:
-        return "; ".join(f"{item.get('source')}: {item.get('scope')}" for item in self.collections)
+        scopes = "; ".join(f"{item.get('source')}: {item.get('scope')}" for item in self.collections)
+        return f"{scopes}; the run did not pass audit-run-integrity" if self.run_gap else scopes
 
 
 def _row(record: Json, fields: Iterable[str], finding: object) -> dict[str, object]:
@@ -792,7 +810,7 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
         for record in observed.records:
             host = str(record["host"]).casefold()
             status = _int_or_none(record.get("status"))
-            if status is None:
+            if status is None or _untested_status(status):
                 continue
             tested.add(host)
             content_type = record.get("content_type")
@@ -835,8 +853,9 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
 
 def _external_links(record: Json, _q: Json, profile: Json | None) -> object:
     status = _int_or_none(record.get("status"))
-    if status is None:
+    if _untested_status(status):
         return UNTESTED
+    assert status is not None
     problems = []
     if status >= 400:
         problems.append(f"returns {status}")
@@ -897,7 +916,7 @@ def _hsts_ocsp_answer(audit: Json, question: Json, profile: Json | None) -> Evid
 def _utility_paths(record: Json, _q: Json, _p: Json | None) -> object:
     path_class = record.get("path_class")
     status = _int_or_none(record.get("status"))
-    if path_class not in {"protected", "public-utility"} or status is None:
+    if path_class not in {"protected", "public-utility"} or _untested_status(status):
         return UNTESTED
     if path_class == "protected":
         if "exposes_content" not in record:

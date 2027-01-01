@@ -34,16 +34,17 @@ from crawler_cli.engine import CrawlEngine
 from crawler_cli.models import FetchResponse
 from crawler_cli.technical_audit import build_technical_audit
 from crawler_cli.technical_audit_questions import answer_questions, load_question_registry
+from test_technical_audit_observed_answers import _context
 
 REGISTRY = load_question_registry()
-CONTEXT = {
-    "completion_state": "complete",
-    "snapshot_consistency": "stable",
-    "html_count": 1,
-    "parsed_html_count": 1,
-    "seed_hosts": ["example.com"],
-    "coverage": {"successful_html_count": 1},
-}
+# A run that passes audit-run-integrity, without which no probe answer is Healthy.
+CONTEXT = _context(
+    run_id="qa",
+    html_count=1,
+    parsed_html_count=1,
+    seed_hosts=["example.com"],
+    coverage={"successful_html_count": 1},
+)
 PROFILE = {"canonical_host": "https://example.com", "nonproduction_hosts": ["staging.example.com"], "templates": {}}
 
 
@@ -335,7 +336,7 @@ async def test_intermittent_blocked_unauthorised_and_capped_links_are_untested(t
 
     def flaky(_engine, url):
         seen.append(url)
-        return page(url, 500 if len(seen) == 1 else 200)
+        return page(url, 404 if len(seen) == 1 else 200)
 
     requests: list[str] = []
     bundle = await link_run(
@@ -593,3 +594,63 @@ def test_a_metric_missing_from_some_pages_is_not_healthy() -> None:
 )
 def test_other_absent_trace_fields_are_untested(qid: str, fields: dict) -> None:
     assert _trace({**_VITALS, **fields})[qid]["status"] == "Pending"
+
+
+_CLEAN = {
+    "utility-path-probe": (
+        "Q102",
+        {"url": "https://example.com/admin/", "path_class": "protected", "status": 401, "exposes_content": False},
+    ),
+    "external-link-recheck": (
+        "Q28",
+        {"source_url": "https://example.com/", "target_url": "https://other.test/", "status": 200, "rel": None},
+    ),
+    "render-trace": ("Q29", {**_VITALS, "images_total": 0}),
+    "mobile-render": (
+        "Q95",
+        {
+            "url": "https://example.com/",
+            "overlay_viewport_share": 0.0,
+            "raw_primary_words": 5,
+            "rendered_primary_words": 5,
+        },
+    ),
+}
+
+
+def _answer_for(kind: str, record: dict, context: dict) -> dict:
+    bundle = new_bundle("qa", [collection(kind, [record], source="t", scope="t", coverage_state="complete")])
+    audit = attach_observations(build_technical_audit(crawl_run_id="qa", reports={}, run_context=context), [bundle])
+    question, _ = _CLEAN[kind]
+    return {row["id"]: row for row in answer_questions(audit, REGISTRY, PROFILE)}[question]
+
+
+@pytest.mark.parametrize("kind", sorted(_CLEAN))
+def test_a_probe_cannot_pass_for_a_run_that_is_not_whole(kind: str) -> None:
+    record = _CLEAN[kind][1]
+    assert _answer_for(kind, record, CONTEXT)["status"] == "Healthy"
+    for context in ({**CONTEXT, "error_response_count": 3}, {**CONTEXT, "frontier_pending": 2}):
+        row = _answer_for(kind, record, context)
+        assert row["status"] != "Healthy", row
+
+
+@pytest.mark.parametrize("status", [304, 408, 429, 500, 503])
+@pytest.mark.parametrize("kind", ["external-link-recheck", "utility-path-probe"])
+def test_a_status_that_says_nothing_about_the_page_is_untested(kind: str, status: int) -> None:
+    row = _answer_for(kind, {**_CLEAN[kind][1], "status": status}, CONTEXT)
+    assert row["status"] == "Pending", row
+
+
+@pytest.mark.parametrize("status", [304, 408, 500])
+def test_an_untested_host_status_is_not_a_clean_host(status: int) -> None:
+    record = {"host": "staging.example.com", "status": status, "discovered_via": "t"}
+    bundle = new_bundle("qa", [collection("host-probe", [record], source="t", scope="t", coverage_state="complete")])
+    assert answers(bundle)["Q27"]["status"] == "Pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,state", [(304, "inconclusive"), (408, "timeout"), (429, "rate_limited")])
+async def test_probes_record_untested_statuses_as_unread(tmp_path: Path, status: int, state: str) -> None:
+    bundle = await host_run(tmp_path, {"https://staging.example.com/": page("u", status)})
+    (record,) = only(bundle)["records"]
+    assert (record["state"], record["status"]) == (state, None)

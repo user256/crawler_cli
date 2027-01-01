@@ -239,3 +239,9 @@ runner always leaves Q104 Pending and never drafts a ticket for it.
   only. They do not claim that crawler_cli queried Google or observed all
   search results.
 - A failed Q26 run gate downgrades every observed Yes answer to Needs validation.
+- `host-probe`, `utility-path-probe`, `external-link-recheck`, `render-trace`
+  and `mobile-render` answers are never Healthy, and a Yes is only Needs
+  validation, unless the audit's `audit-run-integrity` check passed.
+- A status of 304, 408, 429, 5xx or below 200 says nothing about the page, as
+  in the current site-file checks: such a record is untested, and a probe
+  records it as `rate_limited`, `server_error`, `timeout` or `inconclusive`.

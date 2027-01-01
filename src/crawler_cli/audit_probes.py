@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from .technical_audit_run_checks import _untested_status
 from .accept_language_audit import _challenge_vendor
 from .audit_observations import collection
 from .destination_policy import (
@@ -106,8 +107,15 @@ async def classify(engine: Any, url: str, result: Any) -> tuple[str, str | None]
     status = int(result.status or 0)
     if status <= 0:
         return "transport_error", "no_status"
-    if status == 429 or (status == 503 and _header(result.headers, "retry-after")):
-        return "rate_limited", f"http_{status}"
+    if _untested_status(status):
+        # The same responses run integrity and the site-file checks leave untested.
+        if status == 429 or (status == 503 and _header(result.headers, "retry-after")):
+            state = "rate_limited"
+        elif status >= 500:
+            state = "server_error"
+        else:
+            state = "timeout" if status == 408 else "inconclusive"
+        return state, f"http_{status}"
     if status == 403:
         return "blocked", "http_403"
     return "answered", None
@@ -294,8 +302,6 @@ async def collect_host_probes(
             continue
         fetch = await probe_same_host(engine, url)
         record["state"] = fetch.state
-        if fetch.answered and fetch.status is not None and fetch.status >= 500:
-            record["state"] = "server_error"
         if record["state"] != "answered":
             record["reason"] = fetch.reason
             if fetch.result is not None and fetch.result.status:
@@ -380,8 +386,6 @@ async def collect_utility_path_probes(
         records.append(record)
         fetch = await probe_same_host(engine, url)
         record["state"] = fetch.state
-        if fetch.answered and fetch.status is not None and fetch.status >= 500:
-            record["state"] = "server_error"
         if record["state"] != "answered":
             record["reason"] = fetch.reason
             if fetch.result is not None and fetch.result.status:
