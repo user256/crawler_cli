@@ -152,7 +152,7 @@ async def _serve_fixture_site():
     app.router.add_get("/new", page("<html><head><title>New</title></head><body>new</body></html>"))
     app.router.add_get("/gone", page("<html><body>not here</body></html>", status=404))
     app.router.add_get("/gone-text", page("not here", "text/plain", 404))
-    app.router.add_get("/report.pdf", page("%PDF-1.4 fixture", "application/pdf"))
+    app.router.add_get("/report.pdf", page("%PDF-1.4 " + "x" * 2000, "application/pdf"))
     app.router.add_get("/private", page("<html><body>private</body></html>"))
     server = TestServer(app, host="127.0.0.1")
     await server.start_server()

@@ -9,8 +9,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from crawler_cli.backends import AiohttpBackend, _read_budgeted_body
+from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _read_budgeted_body
 from crawler_cli.config import CrawlConfig
+from crawler_cli.engine import CrawlEngine
 from crawler_cli.current_site_files import build_site_file_scope, collect_current_site_files, project_current_site_files
 from crawler_cli.models import FetchResponse
 from crawler_cli.robots import RobotsPolicyCache, _RobotsRules
@@ -293,29 +294,111 @@ async def test_a_truncated_robots_txt_is_recorded_and_the_collection_is_incomple
     assert result["complete"] is False
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["robots.txt", "sitemap.xml", "sitemap.xml.gz", "sitemap.txt"])
-async def test_a_mislabelled_site_file_is_read_in_full(name):
-    """Servers label these as binary; the 256-byte sniff must not cut them."""
-    body = b"x" * 2000
-
-    async def handler(_request):
-        return web.Response(body=body, content_type="application/octet-stream")
-
+async def _serve(routes: dict[str, tuple[bytes, str]], **headers: str) -> TestServer:
     app = web.Application()
-    app.router.add_get(f"/{name}", handler)
-    app.router.add_get("/file.bin", handler)
+    for path, (body, content_type) in routes.items():
+
+        async def handler(_request, body=body, content_type=content_type):
+            return web.Response(body=body, content_type=content_type, headers=headers)
+
+        app.router.add_get(path, handler)
     server = TestServer(app, host="127.0.0.1")
     await server.start_server()
-    backend = AiohttpBackend(CrawlConfig(destination_guard="off"))
+    return server
+
+
+_BINARY = "application/octet-stream"
+
+
+def _local_config(guard: str, **changes) -> CrawlConfig:
+    if guard != "off":
+        changes.update(allow_private_network=True, allow_network_cidrs=("127.0.0.0/8",))
+    return CrawlConfig(destination_guard=guard, **changes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_class", [AiohttpBackend, CurlCffiBackend])
+async def test_a_sniffed_body_says_it_was_cut_and_a_site_file_purpose_reads_it_whole(backend_class):
+    body = b"x" * 2000
+    server = await _serve({"/map": (body, _BINARY), "/tiny": (b"x" * 256, _BINARY)})
+    backend = backend_class(CrawlConfig(destination_guard="off"))
     try:
-        response = await backend.fetch(str(server.make_url(f"/{name}")))
-        assert response.body == body
-        # Other binaries are still only sniffed.
-        assert len((await backend.fetch(str(server.make_url("/file.bin")))).body) <= 256
+        page = await backend.fetch(str(server.make_url("/map")))
+        assert len(page.body) <= 256 and page.body_truncated is True and page.body_sniffed is True
+        tiny = await backend.fetch(str(server.make_url("/tiny")))
+        assert tiny.body_truncated is False and tiny.body_sniffed is False
+        for purpose in ("sitemap", "robots"):
+            whole = await backend.fetch_for_purpose(str(server.make_url("/map")), purpose)
+            assert whole.body == body and whole.body_truncated is False
+        # The purpose does not leak into the next page fetch.
+        assert (await backend.fetch(str(server.make_url("/map")))).body_sniffed is True
     finally:
         await backend.close()
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_an_extensionless_binary_sitemap_is_collected_whole():
+    locs = [f"http://127.0.0.1/page-{number}" for number in range(40)]
+    xml = "".join(f"<url><loc>{loc}</loc></url>" for loc in locs)
+    body = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{xml}</urlset>'.encode()
+    server = await _serve({"/map": (body, _BINARY)})
+    origin = str(server.make_url("")).rstrip("/")
+    engine = CrawlEngine(CrawlConfig(destination_guard="off"))
+    try:
+        response = await engine._bounded_fetch_response(f"{origin}/map")
+        assert response is not None and response.body == body
+    finally:
+        await engine.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sniffed_binary_page_does_not_count_as_a_truncated_document():
+    server = await _serve({"/report.pdf": (b"%PDF" + b"x" * 2000, "application/pdf")})
+    engine = CrawlEngine(_local_config("pinned", challenge_escalate_to_browser=False))
+    try:
+        result = await engine.crawl(str(server.make_url("/report.pdf")))
+    finally:
+        await engine.close()
+        await server.close()
+    assert result.status == 200 and result.body_truncated is False and result.skip_reason is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["off", "resolver"])
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_robots_txt_is_capped_after_decoding(guard, compressed, caplog):
+    body = b"User-agent: *\nDisallow: /a\n" + b"#" * 600_000
+    headers = {"Content-Encoding": "gzip"} if compressed else {}
+    server = await _serve({"/robots.txt": (gzip.compress(body) if compressed else body, "text/plain")}, **headers)
+    config = _local_config(guard, max_response_bytes=1_000)
+    engine = CrawlEngine(config)
+    origin = str(server.make_url("")).rstrip("/")
+    try:
+        decision = await engine._robots.check(str(server.make_url("/b")))
+    finally:
+        await engine.close()
+        await server.close()
+    assert decision.allowed is False
+    assert engine._robots.truncated_origins == {origin}
+    assert "is over the" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard", ["off", "resolver"])
+async def test_robots_txt_up_to_500_kib_is_parsed_whatever_the_response_limit(guard):
+    body = b"User-agent: *\n" + b"#" * 500_000 + b"\nDisallow: /a\n"
+    server = await _serve({"/robots.txt": (body, _BINARY)})
+    config = _local_config(guard, max_response_bytes=1_000)
+    engine = CrawlEngine(config)
+    try:
+        blocked = await engine._robots.check(str(server.make_url("/a")))
+        allowed = await engine._robots.check(str(server.make_url("/b")))
+    finally:
+        await engine.close()
+        await server.close()
+    assert blocked.allowed is False and allowed.allowed is True
 
 
 @pytest.mark.asyncio

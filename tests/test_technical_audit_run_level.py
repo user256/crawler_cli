@@ -660,3 +660,21 @@ def test_the_coverage_queries_never_carry_page_bodies_between_rows() -> None:
     assert not re.search(r"\b[a-z]\.\*|SELECT\s+\*", " ".join(queries))
     assert re.findall(r"html_compressed(?! IS NOT NULL)", " ".join(queries)) == []
     assert "WITH " not in coverage
+
+
+@pytest.mark.parametrize("initial", [200, 304])
+def test_a_304_saved_response_is_untested_not_a_finding(initial) -> None:
+    page = {**_GOOD_PAGE, "initial_status_code": initial, "final_status_code": 304}
+    check = _check(_site_audit(pages={_PAGE: page}), "sitemap-integrity")
+    assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]
+
+
+def test_a_304_live_sample_is_untested_not_a_finding() -> None:
+    response = _response(_PAGE, b"", "text/html", status=304)
+    check = _check(_site_audit(responses={_PAGE: response}), "sitemap-integrity")
+    assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]
+
+
+def test_a_redirect_that_ends_in_304_is_still_a_redirect_finding() -> None:
+    page = {**_GOOD_PAGE, "initial_status_code": 301, "final_status_code": 304}
+    assert _check(_site_audit(pages={_PAGE: page}), "sitemap-integrity")["status"] == "finding"
