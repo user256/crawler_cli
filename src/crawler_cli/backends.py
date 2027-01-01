@@ -1950,7 +1950,12 @@ class PlaywrightBackend(FetchBackend):
             # default UA; a per-page extra header swaps the sent User-Agent for
             # this domain without recycling the shared context.
             if self.config.ua_map:
-                page_headers = _user_agent_headers(self.config, url)
+                # Same precedence as the HTTP backends: an explicit header wins.
+                page_headers = {
+                    name: value
+                    for name, value in _request_headers(self.config, url).items()
+                    if name.lower() == "user-agent"
+                }
                 if page_headers:
                     await page.set_extra_http_headers(page_headers)
             timeout_ms = self._timeout_ms(self.config.timeout_seconds)
@@ -2210,7 +2215,7 @@ class ObscuraFetchBackend(FetchBackend):
             proxy = self._proxy_pool.select(url)
             if proxy:
                 argv.extend(["--proxy", proxy])
-        ua = self.config.user_agent_for(url)
+        ua = next((v for k, v in _request_headers(self.config, url).items() if k.lower() == "user-agent"), "")
         if ua:
             argv.extend(["--user-agent", ua])
         # Per-fetch timeout (whole-page) — keep below our own wait_for budget.

@@ -9,7 +9,7 @@ import pytest_asyncio
 from aiohttp import web
 
 from crawler_cli.__main__ import _build_config, _build_parser
-from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, PlaywrightBackend
+from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, ObscuraFetchBackend, PlaywrightBackend
 from crawler_cli.config import CrawlConfig
 from crawler_cli.robots import RobotsPolicyCache
 
@@ -106,3 +106,11 @@ async def test_empty_user_agent_is_omitted_by_aiohttp_paths(server):
 def test_browser_context_keeps_its_own_user_agent_when_none_is_configured():
     assert "user_agent" not in PlaywrightBackend(CrawlConfig(user_agent=""))._context_kwargs()
     assert PlaywrightBackend(CrawlConfig(user_agent="x/1"))._context_kwargs()["user_agent"] == "x/1"
+
+
+def test_explicit_header_wins_over_per_domain_user_agent_in_subprocess_fetch():
+    config = _cli_config(
+        "https://site.test/", "--ua", "site.test=domain-agent/1", "--header", "user-agent: header-agent/1"
+    )
+    argv = ObscuraFetchBackend(config)._build_argv("https://site.test/", raw=False)
+    assert argv[argv.index("--user-agent") + 1] == "header-agent/1"

@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.auth import AuthConfig
 from crawler_cli.backends import PlaywrightBackend
 from crawler_cli.config import CrawlConfig
@@ -301,3 +302,35 @@ async def test_playwright_backend_recovers_after_timeout_and_cleans_up(playwrigh
     assert backend._playwright is None
     assert backend._active_pages == 0
     assert not backend._tracked_browser_pids
+
+
+@pytest.mark.asyncio
+async def test_browser_scopes_redirected_headers_and_prefers_the_header_user_agent():
+    seen: dict[str, tuple[str | None, str | None]] = {}
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        host = request.host.rsplit(":", 1)[0]
+        seen[host] = (request.headers.get("X-API-Key"), request.headers.get("User-Agent"))
+        if request.path == "/go":
+            raise web.HTTPFound(f"http://localhost:{request.url.port}/landed")
+        return web.Response(text="<html><body>ok</body></html>", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    url = f"http://127.0.0.1:{runner.addresses[0][1]}/go"
+    options = ["--js", "--destination-guard", "off", "--ua", "127.0.0.1=domain-agent/1"]
+    options += ["--header", "X-API-Key: secret", "--header", "User-Agent: header-agent/1"]
+    if executable := os.environ.get("CRAWLER_CLI_TEST_CHROMIUM"):
+        options += ["--playwright-executable-path", executable]
+    backend = PlaywrightBackend(_build_config(_build_parser().parse_args(["crawl", url, *options])))
+    try:
+        response = await backend.fetch(url)
+    finally:
+        await backend.close()
+        await runner.cleanup()
+    assert response.status == 200
+    assert seen["127.0.0.1"] == ("secret", "header-agent/1")
+    assert seen["localhost"] == (None, "header-agent/1")
