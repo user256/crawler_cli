@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """URL discovery controls audit.
 
-Joins a crawler_cli crawl artifact (crawl-artifact/8 NDJSON), a robots.txt and
+Joins a crawler_cli crawl artifact (crawl-artifact/9 NDJSON; /8 also read), a robots.txt and
 sitemap snapshot, and Index Monitor URL Inspection records, and inventories
 every mechanism by which the site feeds a URL to crawlers:
 
@@ -21,6 +21,7 @@ Subcommands:
 
 Standard library only. Never prints the Index Monitor token.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,7 +29,6 @@ import collections
 import csv
 import gzip
 import html
-import io
 import json
 import os
 import re
@@ -39,8 +39,11 @@ import urllib.parse
 import urllib.request
 import urllib.robotparser
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 
 UA = "url-discovery-controls/1 (+crawler_cli)"
+KNOWN_SCHEMAS = ("crawler-cli/crawl-artifact/8", "crawler-cli/crawl-artifact/9")
+BOT_PREFIXES = ("googlebot", "googlebot-news", "googlebot-image", "bingbot", "slurp", "duckduckbot", "yandex")
 SM_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
 
@@ -106,12 +109,88 @@ def module_of(xpath: str | None) -> str:
     return x
 
 
-def is_noindex(values) -> bool:
+def directive_tokens(value: object):
+    """Robots directives in a meta content or X-Robots-Tag value, user-agent prefix removed."""
+    for token in str(value or "").lower().split(","):
+        head, sep, rest = token.partition(":")
+        yield rest.strip() if sep and head.strip() in BOT_PREFIXES else token.strip()
+
+
+def has_directive(values, name: str) -> bool:
+    """True if any value carries the directive or "none". "max-image-preview:none" is neither."""
     for v in values or []:
         raw = v.get("raw", v) if isinstance(v, dict) else v
-        if raw and re.search(r"\b(noindex|none)\b", str(raw), re.I):
+        if any(token in (name, "none") for token in directive_tokens(raw)):
             return True
     return False
+
+
+def is_noindex(values) -> bool:
+    return has_directive(values, "noindex")
+
+
+def page_nofollow(extracted: dict) -> bool:
+    """Page-level nofollow that applies to Google: robots/googlebot meta or X-Robots-Tag."""
+    evidence = extracted.get("robots_directive_evidence")
+    if evidence:
+        values = [e.get("raw_value") for e in evidence if e.get("user_agent") in ("*", "googlebot")]
+    else:
+        values = (extracted.get("meta_robots") or []) + (extracted.get("x_robots_tag") or [])
+    return has_directive(values, "nofollow")
+
+
+class _AnchorRel(HTMLParser):
+    """Collect (href, is_nofollow) for every <a href> outside <template>."""
+
+    def __init__(self):
+        super().__init__()
+        self.anchors: list[tuple[str, bool]] = []
+        self.in_template = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "template":
+            self.in_template += 1
+        elif tag == "a" and not self.in_template:
+            a = dict(attrs)
+            if a.get("href") is not None:
+                self.anchors.append((a["href"].strip(), "nofollow" in (a.get("rel") or "").lower().split()))
+
+    def handle_endtag(self, tag):
+        if tag == "template" and self.in_template:
+            self.in_template -= 1
+
+
+def link_follow_states(doc: dict, base: str):
+    """Return target URL -> link mechanism, from page directives and the saved HTML.
+
+    The crawl artifact's discovered_links carry no rel, so it is read back from raw_html.
+    A target is followed if any anchor to it lacks nofollow. Where the saved HTML cannot
+    show that, the state is "link-unknown", never assumed followed.
+    """
+    if page_nofollow(doc.get("extracted") or {}):
+        return lambda target: "link-nofollow"
+    raw = doc.get("raw_html")
+    if not raw:
+        return lambda target: "link-unknown"
+    truncated = bool(doc.get("body_truncated"))
+    if not truncated and "nofollow" not in raw.lower():
+        return lambda target: "link"
+    parser = _AnchorRel()
+    parser.feed(raw)
+    parser.close()
+    followed: dict[str, bool] = {}
+    for href, nofollow in parser.anchors:
+        target = norm(urllib.parse.urljoin(base, href))
+        if target:
+            followed[target] = followed.get(target, False) or not nofollow
+
+    def state(target: str) -> str:
+        if followed.get(target):
+            return "link"
+        # a truncated body may have lost a later, followed anchor
+        return "link-nofollow" if target in followed and not truncated else "link-unknown"
+
+    return state
 
 
 # ---------------------------------------------------------------- snapshot
@@ -128,7 +207,9 @@ def cmd_snapshot(a):
         f.write(robots_txt)
     with open(os.path.join(a.run_dir, "robots-meta.json"), "w") as f:
         json.dump({"url": origin + "/robots.txt", "status": status}, f)
-    sitemaps = [l.split(":", 1)[1].strip() for l in robots_txt.splitlines() if l.lower().startswith("sitemap:")]
+    sitemaps = [
+        line.split(":", 1)[1].strip() for line in robots_txt.splitlines() if line.lower().startswith("sitemap:")
+    ]
     if not sitemaps:
         sitemaps = [origin + "/sitemap.xml"]
     seen, rows, docs = set(), [], []
@@ -175,18 +256,40 @@ def cmd_im_pull(a):
         sys.exit("INDEX_MONITOR_TOKEN is not set (export it in ~/.bashrc)")
     portal = (os.environ.get("INDEX_MONITOR_PORTAL") or "https://index-monitor.johnfegan.org").rstrip("/")
     out_path = os.path.join(a.run_dir, "im-urls.jsonl")
-    keep = ("url", "priority_tier", "coverage_state", "indexing_state", "indexed_verdict",
-            "is_canonical", "last_checked_at", "last_crawl_time", "source_tag", "is_rejected")
-    diag_keep = ("verdict", "coverage_state", "indexing_state", "robots_txt_state", "page_fetch_state",
-                 "user_canonical", "google_canonical", "inspection_time", "last_crawl_time",
-                 "sitemaps", "referring_urls")
+    keep = (
+        "url",
+        "priority_tier",
+        "coverage_state",
+        "indexing_state",
+        "indexed_verdict",
+        "is_canonical",
+        "last_checked_at",
+        "last_crawl_time",
+        "source_tag",
+        "is_rejected",
+    )
+    diag_keep = (
+        "verdict",
+        "coverage_state",
+        "indexing_state",
+        "robots_txt_state",
+        "page_fetch_state",
+        "user_canonical",
+        "google_canonical",
+        "inspection_time",
+        "last_crawl_time",
+        "sitemaps",
+        "referring_urls",
+    )
     page, n = 1, 0
     with open(out_path, "w") as out:
         while True:
-            qs = urllib.parse.urlencode({"property_id": a.property_id, "per_page": 500, "page": page,
-                                         "show_rejected": 1})
-            req = urllib.request.Request(f"{portal}/api/v1/index-monitor/urls?{qs}",
-                                         headers={"Authorization": f"Bearer {token}"})
+            qs = urllib.parse.urlencode(
+                {"property_id": a.property_id, "per_page": 500, "page": page, "show_rejected": 1}
+            )
+            req = urllib.request.Request(
+                f"{portal}/api/v1/index-monitor/urls?{qs}", headers={"Authorization": f"Bearer {token}"}
+            )
             for attempt in range(5):
                 try:
                     with urllib.request.urlopen(req, timeout=90) as r:
@@ -194,7 +297,7 @@ def cmd_im_pull(a):
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 429 and attempt < 4:
-                        time.sleep(2 ** attempt)
+                        time.sleep(2**attempt)
                         continue
                     sys.exit(f"Index Monitor HTTP {e.code} on page {page}")
             if body.get("error"):
@@ -252,7 +355,8 @@ def _leaked_urls(raw_html: str, base: str, site_hosts: set[str]):
             absolute = cand.startswith(("/", "http://", "https://"))
             # bare relative paths only from attributes whose name says they hold a URL
             relative = RELATIVE_PATH.match(cand) and (
-                (attr.startswith("data-") and URLISH_ATTR.search(attr[5:])) or attr in ("action", "formaction"))
+                (attr.startswith("data-") and URLISH_ATTR.search(attr[5:])) or attr in ("action", "formaction")
+            )
             if not (absolute or relative):
                 continue
             u = norm(cand, base)
@@ -294,7 +398,7 @@ PROBE_BYTES = 600_000
 def meta_noindex(body: str) -> bool:
     for tag in META_TAG.findall(body):
         attrs = {m.group(1).lower(): (m.group(3) or m.group(4) or m.group(5) or "") for m in ATTR.finditer(tag)}
-        if attrs.get("name", "").lower() in ("robots", "googlebot") and re.search(r"\b(noindex|none)\b", attrs.get("content", ""), re.I):
+        if attrs.get("name", "").lower() in ("robots", "googlebot") and is_noindex([attrs.get("content", "")]):
             return True
     return False
 
@@ -309,6 +413,7 @@ def retry_after_seconds(value: str | None) -> float:
     try:
         from email.utils import parsedate_to_datetime
         import datetime
+
         return max(0.0, (parsedate_to_datetime(value) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
     except (TypeError, ValueError):
         return 10.0
@@ -334,14 +439,14 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
                 body = r.read(PROBE_BYTES)
                 text = body.decode("utf-8", "replace")
                 xrt = (r.headers.get("X-Robots-Tag") or "").lower()
-                ni = meta_noindex(text) or bool(re.search(r"\b(noindex|none)\b", xrt))
+                ni = meta_noindex(text) or is_noindex([xrt])
                 # a truncated body without </head> cannot prove the absence of a meta noindex
                 uncertain = not ni and len(body) >= PROBE_BYTES and "</head>" not in text.lower()
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if not ctype:
                     cache[u] = {"status": r.status, "noindex": ni, "uncertain": not ni}
                 elif ctype != "text/html":
-                    cache[u] = {"status": r.status, "non_html": ctype, "noindex": bool(re.search(r"\b(noindex|none)\b", xrt))}
+                    cache[u] = {"status": r.status, "non_html": ctype, "noindex": is_noindex([xrt])}
                 else:
                     cache[u] = {"status": r.status, "noindex": ni, "uncertain": uncertain}
         except urllib.error.HTTPError as e:
@@ -406,10 +511,29 @@ def cmd_analyse(a):
 
     robots_disagree = 0
 
+    # ---- IM / Google evidence: only rows for this site, checked before the slow passes
+    im = {}
+    im_foreign = 0
+    im_path = os.path.join(run, "im-urls.jsonl")
+    if os.path.exists(im_path):
+        with open(im_path) as f:
+            for line in f:
+                r = json.loads(line)
+                u = norm(r.get("url"))
+                if u and host_of(u) in site_hosts:
+                    im[u] = r
+                else:
+                    im_foreign += 1
+    if im_foreign and not im:
+        sys.exit(
+            f"{im_path}: none of the {im_foreign} inspection rows is on {', '.join(sorted(site_hosts))}. "
+            "Wrong Index Monitor property, --origin or --site-hosts?"
+        )
+
     # ---- pass 1: page states
-    pages: dict[str, dict] = {}       # keyed by requested URL
+    pages: dict[str, dict] = {}  # keyed by requested URL
     redirect_to: dict[str, str] = {}  # requested -> final
-    leaks = collections.defaultdict(set)   # url -> set of (where, source)
+    leaks = collections.defaultdict(set)  # url -> set of (where, source)
     edges = []  # (source, target, mechanism, extra)
     summary_rec = None
     self_canon_noindex = set()
@@ -422,12 +546,13 @@ def cmd_analyse(a):
         nonlocal n_html
         processed_docs.add(fin)
         n_html += 1
+        follow_state = link_follow_states(d, fin)
         for lk in d.get("discovered_links") or []:
             t = norm(lk.get("href"), fin)
             if not t or host_of(t) not in site_hosts or t == fin:
                 continue
-            edges.append((fin, t, "link" if lk.get("follow", True) else "link-nofollow",
-                          {"module": module_of(lk.get("xpath")), "anchor": (lk.get("anchor_text") or "")[:80]}))
+            extra = {"module": module_of(lk.get("xpath")), "anchor": (lk.get("anchor_text") or "")[:80]}
+            edges.append((fin, t, follow_state(t), extra))
         if st["canonical"] and st["canonical"] != fin and host_of(st["canonical"]) not in site_hosts:
             external_targets["canonical"] += 1
         elif st["canonical"] and st["canonical"] != fin:
@@ -458,18 +583,32 @@ def cmd_analyse(a):
             ctype = (d.get("content_type") or "").split(";")[0].strip().lower()
             chain = d.get("redirect_chain") or []
             crawl_robots = d.get("allowed_by_robots")
-            if have_robots and (crawl_robots is False and robots_ok(req) or crawl_robots is True and not robots_ok(req)):
+            if have_robots and (
+                crawl_robots is False and robots_ok(req) or crawl_robots is True and not robots_ok(req)
+            ):
                 robots_disagree += 1
-            st = {"status": d.get("status"), "final": fin, "ctype": ctype, "chain_len": len(chain),
-                  "noindex": is_noindex(ex.get("meta_robots")) or is_noindex(ex.get("x_robots_tag")),
-                  "canonical": norm(ex.get("canonical") or ex.get("x_canonical"), fin),
-                  "crawl_blocked": crawl_robots is False,
-                  "skip": d.get("skip_reason")}
+            st = {
+                "status": d.get("status"),
+                "final": fin,
+                "ctype": ctype,
+                "chain_len": len(chain),
+                "noindex": is_noindex(ex.get("meta_robots")) or is_noindex(ex.get("x_robots_tag")),
+                "canonical": norm(ex.get("canonical") or ex.get("x_canonical"), fin),
+                "crawl_blocked": crawl_robots is False,
+                "skip": d.get("skip_reason"),
+            }
             if fin and fin != req:
                 redirect_to[req] = fin
-                pages[req] = {"status": (chain[0].get("status") if chain and isinstance(chain[0], dict) else 301),
-                              "final": fin, "ctype": "", "noindex": False, "canonical": None,
-                              "crawl_blocked": crawl_robots is False, "skip": None, "chain_len": len(chain)}
+                pages[req] = {
+                    "status": (chain[0].get("status") if chain and isinstance(chain[0], dict) else 301),
+                    "final": fin,
+                    "ctype": "",
+                    "noindex": False,
+                    "canonical": None,
+                    "crawl_blocked": crawl_robots is False,
+                    "skip": None,
+                    "chain_len": len(chain),
+                }
                 edges.append((req, fin, "redirect", {"hops": len(chain)}))
                 # the final document's own state; robots for it is judged on its own URL
                 if fin not in pages or fin in redirect_to:
@@ -486,6 +625,14 @@ def cmd_analyse(a):
         if fin not in processed_docs:
             process_doc(d, fin, st, ex)
     del deferred_aliases
+
+    schema = (summary_rec or {}).get("schema_version")
+    if schema not in KNOWN_SCHEMAS:
+        print(
+            f"warning: unknown crawl artifact schema {schema!r} (expected one of {', '.join(KNOWN_SCHEMAS)}); "
+            "check the results",
+            file=sys.stderr,
+        )
 
     # sitemap entries
     sm_path = os.path.join(run, "sitemap-urls.tsv")
@@ -515,7 +662,7 @@ def cmd_analyse(a):
         if s >= 300:
             return False, "redirect"
         if st["ctype"] and st["ctype"] != "text/html":
-            return True, "non-html"   # files are not the subject here; not counted as a problem
+            return True, "non-html"  # files are not the subject here; not counted as a problem
         if st["noindex"]:
             return False, "noindex"
         if st["canonical"] and st["canonical"] != u:
@@ -523,16 +670,6 @@ def cmd_analyse(a):
         return True, "indexable"
 
     states = {u: classify(u) for u in pages}
-
-    # ---- IM / Google evidence
-    im = {}
-    im_path = os.path.join(run, "im-urls.jsonl")
-    if os.path.exists(im_path):
-        for line in open(im_path):
-            r = json.loads(line)
-            u = norm(r["url"])
-            if u:
-                im[u] = r
 
     # ---- violations by mechanism
     mech_rows = collections.defaultdict(list)
@@ -545,12 +682,24 @@ def cmd_analyse(a):
 
     # link patterns: group crawlable link edges to non-indexable targets
     PAGINATION = re.compile(r"/page/\d+/?$|[?&](page|p|pg|paged|offset|start)=\d+", re.I)
-    pat = collections.defaultdict(lambda: {"edges": 0, "sources": set(), "targets": set(), "reasons": collections.Counter(),
-                                           "anchors": collections.Counter(), "example": None, "paginated": 0})
-    for src, tgt, reason, extra in mech_rows["link"] + mech_rows["link-nofollow"]:
+    pat = collections.defaultdict(
+        lambda: {
+            "follow": collections.Counter(),
+            "edges": 0,
+            "sources": set(),
+            "targets": set(),
+            "reasons": collections.Counter(),
+            "anchors": collections.Counter(),
+            "example": None,
+            "paginated": 0,
+        }
+    )
+    link_rows = [(m, row) for m in ("link", "link-nofollow", "link-unknown") for row in mech_rows[m]]
+    for mech, (src, tgt, reason, extra) in link_rows:
         key = (section(src), extra.get("module", "?"), target_pattern(tgt))
         g = pat[key]
         g["edges"] += 1
+        g["follow"][{"link": "followed", "link-nofollow": "nofollow", "link-unknown": "unknown"}[mech]] += 1
         g["sources"].add(src)
         g["targets"].add(tgt)
         g["reasons"][reason] += 1
@@ -562,9 +711,11 @@ def cmd_analyse(a):
         reasons = g["reasons"]
         top = reasons.most_common(1)[0][0]
         if top in ("noindex", "canonicalised") and g["paginated"] * 2 > g["edges"]:
-            return ("pagination: either make page 2+ indexable with a self-canonical, or keep noindex and make sure "
-                    "every item it lists is linked from an indexable page or the sitemap; do not mask pagination "
-                    "unless deep items have another path")
+            return (
+                "pagination: either make page 2+ indexable with a self-canonical, or keep noindex and make sure "
+                "every item it lists is linked from an indexable page or the sitemap; do not mask pagination "
+                "unless deep items have another path"
+            )
         if top == "redirect":
             return "replace: point href at the redirect destination"
         if top.startswith("status-4") or top.startswith("status-5"):
@@ -580,24 +731,43 @@ def cmd_analyse(a):
     bad_link_pairs = {(s, t) for s, t, _, _ in mech_rows["link"]}
 
     # indexable pages whose only followed inlinks come from non-indexable pages: masking or removing
-    # those links (pagination especially) would leave them reachable only through the sitemap, or not at all
+    # those links (pagination especially) would leave them reachable only through the sitemap, or not at all.
+    # A link of unknown follow state can neither prove nor rule that out, so it is counted separately.
+    unknown_pairs = {(s, t) for s, t, m, _ in edges if m == "link-unknown"} - link_pairs
     inl = collections.defaultdict(set)
     for s_, t in link_pairs:
         inl[t].add(s_)
+    unknown_inl = collections.defaultdict(set)
+    for s_, t in unknown_pairs:
+        unknown_inl[t].add(s_)
     only_via_nonidx = []
-    for t, srcs in inl.items():
+    undetermined = 0
+    for t in set(inl) | set(unknown_inl):
+        srcs = inl.get(t, set())
         ok_t = (states.get(t) or classify(t))[1] == "indexable"
-        if ok_t and all((states.get(x) or classify(x))[0] is False for x in srcs):
+        if not ok_t or any((states.get(x) or classify(x))[0] is not False for x in srcs):
+            continue
+        if t in unknown_inl:
+            undetermined += 1
+        else:
             only_via_nonidx.append((t, len(srcs), t in sitemap_urls, sorted(srcs)[0]))
+    only_via_nonidx.sort()
 
     # ---- leaks of non-indexable URLs outside href
     leak_rows = []
     for u, hits in leaks.items():
         ok, reason = states.get(u) or classify(u)
-        if ok is False or (u not in exposed["link"] and u not in exposed["link-nofollow"]):
+        if ok is False or not any(u in exposed.get(m, ()) for m in ("link", "link-nofollow", "link-unknown")):
             wheres = collections.Counter(w for w, _ in hits)
-            leak_rows.append((u, reason, len({s for _, s in hits}), ";".join(f"{k}:{v}" for k, v in wheres.most_common()),
-                              next(iter(hits))[1]))
+            leak_rows.append(
+                (
+                    u,
+                    reason,
+                    len({s for _, s in hits}),
+                    ";".join(f"{k}:{v}" for k, v in wheres.most_common()),
+                    next(iter(hits))[1],
+                )
+            )
     leak_rows.sort(key=lambda r: -r[2])
 
     # ---- Google side join
@@ -610,23 +780,41 @@ def cmd_analyse(a):
         diag = r.get("diag") or {}
         refs = diag.get("referring_urls") or []
         mechs = sorted({m for m, s in exposed.items() if u in s})
-        g_rows.append({"url": u, "coverage_state": c, "crawl_state": reason,
-                       "crawl_indexable": "" if ok is None else ok,
-                       "exposed_by": "+".join(mechs) or "not-observed",
-                       "in_sitemap": u in sitemap_urls,
-                       "google_referring_urls": " ".join(refs[:5]),
-                       "google_sitemaps": " ".join(diag.get("sitemaps") or []),
-                       "google_canonical": diag.get("google_canonical") or "",
-                       "last_crawl_time": diag.get("last_crawl_time") or r.get("last_crawl_time") or ""})
-    OK_OR_UNKNOWN = ("Submitted and indexed", "Indexed, not submitted in sitemap", "(not yet inspected)",
-                     "URL is unknown to Google")
+        g_rows.append(
+            {
+                "url": u,
+                "coverage_state": c,
+                "crawl_state": reason,
+                "crawl_indexable": "" if ok is None else ok,
+                "exposed_by": "+".join(mechs) or "not-observed",
+                "in_sitemap": u in sitemap_urls,
+                "google_referring_urls": " ".join(refs[:5]),
+                "google_sitemaps": " ".join(diag.get("sitemaps") or []),
+                "google_canonical": diag.get("google_canonical") or "",
+                "last_crawl_time": diag.get("last_crawl_time") or r.get("last_crawl_time") or "",
+            }
+        )
+    OK_OR_UNKNOWN = (
+        "Submitted and indexed",
+        "Indexed, not submitted in sitemap",
+        "(not yet inspected)",
+        "URL is unknown to Google",
+    )
     google_problem = [g for g in g_rows if g["coverage_state"] not in OK_OR_UNKNOWN]
     # URLs Google knows about that the crawl never fetched: what do they return today?
-    probe_targets = [g["url"] for g in g_rows if g["crawl_state"] == "not-crawled"
-                     and g["coverage_state"] not in ("URL is unknown to Google", "(not yet inspected)")]
-    live = probe_status(run, probe_targets, a.probe_limit, a.probe_rate,
-                        lambda u: u.startswith(origin + "/") and robots_ok(u)) \
-        if a.probe_limit and have_robots and not robots_unreadable else {}
+    probe_targets = [
+        g["url"]
+        for g in g_rows
+        if g["crawl_state"] == "not-crawled"
+        and g["coverage_state"] not in ("URL is unknown to Google", "(not yet inspected)")
+    ]
+    live = (
+        probe_status(
+            run, probe_targets, a.probe_limit, a.probe_rate, lambda u: u.startswith(origin + "/") and robots_ok(u)
+        )
+        if a.probe_limit and have_robots and not robots_unreadable
+        else {}
+    )
     probe_set = set(probe_targets)
     for g in g_rows:
         pr = live.get(g["url"])
@@ -636,9 +824,13 @@ def cmd_analyse(a):
             g["crawl_state"] = f"not-crawled/{status_label(dict(pr, url=g['url']), classify)}"
         elif g["url"] in probe_set:
             g["crawl_state"] = "not-crawled/not-probed"
-    stale_tracking = sum(1 for g in g_rows if g["crawl_state"] == "not-crawled"
-                         and g["exposed_by"] == "not-observed"
-                         and g["coverage_state"] == "URL is unknown to Google")
+    stale_tracking = sum(
+        1
+        for g in g_rows
+        if g["crawl_state"] == "not-crawled"
+        and g["exposed_by"] == "not-observed"
+        and g["coverage_state"] == "URL is unknown to Google"
+    )
 
     # ---- write outputs
     def wcsv(name, header, rows):
@@ -647,20 +839,55 @@ def cmd_analyse(a):
             w.writerow(header)
             w.writerows(rows)
 
-    wcsv("link-patterns.csv",
-         ["source_section", "module_xpath", "target_pattern", "edges", "source_pages", "distinct_targets",
-          "target_reasons", "top_anchors", "candidate_action", "example_source", "example_target"],
-         sorted(([k[0], k[1], k[2], g["edges"], len(g["sources"]), len(g["targets"]),
-                  "; ".join(f"{r}:{n}" for r, n in g["reasons"].most_common()),
-                  " | ".join(a for a, _ in g["anchors"].most_common(3)),
-                  suggest(g, k[2]), g["example"][0], g["example"][1]] for k, g in pat.items()),
-                key=lambda r: -r[3]))
-    for mech in ("link", "link-nofollow", "canonical", "hreflang", "redirect", "sitemap"):
+    wcsv(
+        "link-patterns.csv",
+        [
+            "source_section",
+            "module_xpath",
+            "target_pattern",
+            "edges",
+            "source_pages",
+            "distinct_targets",
+            "target_reasons",
+            "top_anchors",
+            "candidate_action",
+            "example_source",
+            "example_target",
+            "follow_states",
+        ],
+        sorted(
+            (
+                [
+                    k[0],
+                    k[1],
+                    k[2],
+                    g["edges"],
+                    len(g["sources"]),
+                    len(g["targets"]),
+                    "; ".join(f"{r}:{n}" for r, n in g["reasons"].most_common()),
+                    " | ".join(a for a, _ in g["anchors"].most_common(3)),
+                    suggest(g, k[2]),
+                    g["example"][0],
+                    g["example"][1],
+                    "; ".join(f"{r}:{n}" for r, n in g["follow"].most_common()),
+                ]
+                for k, g in pat.items()
+            ),
+            key=lambda r: -r[3],
+        ),
+    )
+    for mech in ("link", "link-nofollow", "link-unknown", "canonical", "hreflang", "redirect", "sitemap"):
         rows = mech_rows.get(mech, [])
-        wcsv(f"{mech}-to-nonindexable.csv", ["source", "target", "target_reason", "detail"],
-             [(s, t, r, json.dumps(e) if e else "") for s, t, r, e in rows])
-    wcsv("indexable-only-via-nonindexable.csv", ["url", "inlinking_pages", "in_sitemap", "example_source"],
-         only_via_nonidx)
+        wcsv(
+            f"{mech}-to-nonindexable.csv",
+            ["source", "target", "target_reason", "detail"],
+            [(s, t, r, json.dumps(e) if e else "") for s, t, r, e in rows],
+        )
+    wcsv(
+        "indexable-only-via-nonindexable.csv",
+        ["url", "inlinking_pages", "in_sitemap", "example_source"],
+        only_via_nonidx,
+    )
     wcsv("urls-outside-href.csv", ["url", "crawl_state", "pages_containing", "where", "example_page"], leak_rows)
     if g_rows:
         wcsv("google-join.csv", list(g_rows[0].keys()), [list(g.values()) for g in g_rows])
@@ -675,7 +902,10 @@ def cmd_analyse(a):
         "crawl_artifact": os.path.abspath(a.crawl),
         "crawl_run_id": (summary_rec or {}).get("run_id"),
         "crawl_status": (summary_rec or {}).get("crawl_run_status"),
-        "pages_fetched": len(pages), "html_pages": n_html,
+        "crawl_artifact_schema": schema,
+        "crawl_artifact_schema_known": schema in KNOWN_SCHEMAS,
+        "pages_fetched": len(pages),
+        "html_pages": n_html,
         "page_states": dict(collections.Counter(s[1] for s in states.values())),
         "discovery_surface_urls": len(surface),
         "discovery_surface_states": dict(surface_states),
@@ -684,21 +914,35 @@ def cmd_analyse(a):
         "nonindexable_urls_by_mechanism": by_mech_nonidx,
         "unique_followed_link_pairs": len(link_pairs),
         "unique_followed_link_pairs_to_nonindexable": len(bad_link_pairs),
+        "unique_unknown_follow_link_pairs": len(unknown_pairs),
         "link_patterns": len(pat),
         "indexable_only_linked_from_nonindexable": len(only_via_nonidx),
         "indexable_only_linked_from_nonindexable_not_in_sitemap": sum(1 for r in only_via_nonidx if not r[2]),
+        "indexable_inlinks_undetermined_by_unknown_follow_state": undetermined,
         "urls_outside_href_nonindexable_or_unlinked": len(leak_rows),
         "sitemap_entries": len(sitemap_urls),
         "noindex_pages_with_self_canonical": len(self_canon_noindex),
         "external_targets_excluded": dict(external_targets),
         "robots_crawl_vs_snapshot_disagreements": robots_disagree,
-        "inputs": {"robots_snapshot": have_robots, "robots_status": robots_status, "sitemap_snapshot": os.path.exists(sm_path),
-                   "index_monitor": bool(im), "leak_scan": not a.no_leak_scan,
-                   "probe_targets": len(probe_targets), "probed": len(live)},
-        "google": {"tracked_urls": len(im), "coverage": dict(cov.most_common()),
-                   "not_indexed_rows": len(google_problem),
-                   "known_to_google_not_crawled_probed": len(live),
-                   "tracked_unknown_to_google_and_not_exposed": stale_tracking} if im else None,
+        "inputs": {
+            "robots_snapshot": have_robots,
+            "robots_status": robots_status,
+            "sitemap_snapshot": os.path.exists(sm_path),
+            "index_monitor": bool(im),
+            "leak_scan": not a.no_leak_scan,
+            "index_monitor_rows_excluded_other_host": im_foreign,
+            "probe_targets": len(probe_targets),
+            "probed": len(live),
+        },
+        "google": {
+            "tracked_urls": len(im),
+            "coverage": dict(cov.most_common()),
+            "not_indexed_rows": len(google_problem),
+            "known_to_google_not_crawled_probed": len(live),
+            "tracked_unknown_to_google_and_not_exposed": stale_tracking,
+        }
+        if im
+        else None,
     }
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -711,61 +955,101 @@ def cmd_analyse(a):
             rs = norm(ref)
             g_ref_mech["internal" if rs and host_of(rs) in site_hosts else "external"] += 1
 
-    write_report(out_dir, summary, pat, suggest, mech_rows, leak_rows, g_matrix, google_problem, g_ref_mech,
-                 sitemap_urls, a.top)
+    write_report(
+        out_dir, summary, pat, suggest, mech_rows, leak_rows, g_matrix, google_problem, g_ref_mech, sitemap_urls, a.top
+    )
     print(json.dumps(summary, indent=1))
     print(f"\nreport: {os.path.join(out_dir, 'report.md')}")
 
 
-def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, google_problem, g_ref_mech, sitemap_urls, top):
+def write_report(
+    out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, google_problem, g_ref_mech, sitemap_urls, top
+):
     L = []
     p = L.append
     p(f"# URL discovery controls: {s['origin']}\n")
-    p(f"Crawl `{s['crawl_run_id']}` ({s['crawl_status']}), {s['pages_fetched']} URLs fetched, "
-      f"{s['html_pages']} HTML pages. Raw HTML only unless the crawl used `--js`.\n")
+    p(
+        f"Crawl `{s['crawl_run_id']}` ({s['crawl_status']}), {s['pages_fetched']} URLs fetched, "
+        f"{s['html_pages']} HTML pages. Raw HTML only unless the crawl used `--js`.\n"
+    )
     i = s["inputs"]
-    p(f"Inputs: robots.txt snapshot {'yes' if i['robots_snapshot'] else 'NO'}, sitemap snapshot "
-      f"{'yes' if i['sitemap_snapshot'] else 'NO'}, Index Monitor {'yes' if i['index_monitor'] else 'NO'}, "
-      f"outside-href scan {'yes' if i['leak_scan'] else 'no'}; status probe {i['probed']} of {i['probe_targets']} "
-      f"Google-known uncrawled URLs. Crawl/robots.txt disagreements: {s['robots_crawl_vs_snapshot_disagreements']}. "
-      f"External canonical/hreflang/sitemap targets excluded: {s['external_targets_excluded'] or 'none'}.\n")
+    p(
+        f"Inputs: robots.txt snapshot {'yes' if i['robots_snapshot'] else 'NO'}, sitemap snapshot "
+        f"{'yes' if i['sitemap_snapshot'] else 'NO'}, Index Monitor {'yes' if i['index_monitor'] else 'NO'}, "
+        f"outside-href scan {'yes' if i['leak_scan'] else 'no'}; status probe {i['probed']} of {i['probe_targets']} "
+        f"Google-known uncrawled URLs. Crawl/robots.txt disagreements: {s['robots_crawl_vs_snapshot_disagreements']}. "
+        f"External canonical/hreflang/sitemap targets excluded: {s['external_targets_excluded'] or 'none'}.\n"
+    )
+    if i["index_monitor"]:
+        p(f"Index Monitor rows excluded as not on this site: {i['index_monitor_rows_excluded_other_host']}.\n")
+    if not s["crawl_artifact_schema_known"]:
+        p(f"**Unknown crawl artifact schema `{s['crawl_artifact_schema']}`: check these results.**\n")
     if s["crawl_status"] != "complete":
         p("**The crawl did not complete cleanly: every absence below is weaker evidence.**\n")
     p("## Discovery surface\n")
-    p(f"Distinct same-site URLs the site exposes to crawlers through any mechanism: **{s['discovery_surface_urls']}**. "
-      f"Non-indexable share: **{(s['nonindexable_share_of_surface'] or 0) * 100:.1f}%**.\n")
+    p(
+        f"Distinct same-site URLs the site exposes to crawlers through any mechanism: **{s['discovery_surface_urls']}**. "
+        f"Non-indexable share: **{(s['nonindexable_share_of_surface'] or 0) * 100:.1f}%**.\n"
+    )
     p("| Mechanism | URLs exposed | of which non-indexable |\n|---|---:|---:|")
     for m, n in sorted(s["exposed_urls_by_mechanism"].items(), key=lambda x: -x[1]):
         p(f"| {m} | {n} | {s['nonindexable_urls_by_mechanism'].get(m, 0)} |")
     p("")
-    p("Surface by state: " + ", ".join(f"{k} {v}" for k, v in sorted(s["discovery_surface_states"].items(), key=lambda x: -x[1])) + "\n")
-    p(f"Followed internal link pairs: {s['unique_followed_link_pairs']}, of which to non-indexable URLs: "
-      f"**{s['unique_followed_link_pairs_to_nonindexable']}**.\n")
+    p(
+        "Surface by state: "
+        + ", ".join(f"{k} {v}" for k, v in sorted(s["discovery_surface_states"].items(), key=lambda x: -x[1]))
+        + "\n"
+    )
+    p(
+        f"Followed internal link pairs: {s['unique_followed_link_pairs']}, of which to non-indexable URLs: "
+        f"**{s['unique_followed_link_pairs_to_nonindexable']}**.\n"
+    )
 
-    p(f"Indexable pages whose only followed inlinks come from non-indexable pages: "
-      f"**{s['indexable_only_linked_from_nonindexable']}** ({s['indexable_only_linked_from_nonindexable_not_in_sitemap']} "
-      "of them not in the sitemap either). These lose every observed followed inlink if links on non-indexable pages are removed or masked "
-      "(the sitemap column shows which keep a sitemap path; a partial crawl can under-count inlinks); "
-      "see `indexable-only-via-nonindexable.csv`.\n")
+    unknown = s["unique_unknown_follow_link_pairs"]
+    if unknown:
+        p(
+            f"**Follow state is unknown for {unknown} link pairs** (no usable saved HTML for the anchor). They are not "
+            "counted as followed; see `link-unknown-to-nonindexable.csv`. "
+            f"{s['indexable_inlinks_undetermined_by_unknown_follow_state']} indexable pages cannot be judged in the "
+            "next paragraph because of them.\n"
+        )
+    else:
+        p("Follow state was determined for every link pair, from the saved HTML and page-level robots directives.\n")
+    p(
+        f"Indexable pages whose only followed inlinks come from non-indexable pages: "
+        f"**{s['indexable_only_linked_from_nonindexable']}** ({s['indexable_only_linked_from_nonindexable_not_in_sitemap']} "
+        "of them not in the sitemap either). These lose every observed followed inlink if links on non-indexable pages are removed or masked "
+        "(the sitemap column shows which keep a sitemap path; a partial crawl can under-count inlinks); "
+        "see `indexable-only-via-nonindexable.csv`.\n"
+    )
     p("## Internal link patterns feeding non-indexable URLs\n")
-    p("Each row is one template module (source section + de-indexed XPath) linking to one target pattern. "
-      "Candidate actions follow the remove / replace / mask order; check click data before removing anything.\n")
+    p(
+        "Each row is one template module (source section + de-indexed XPath) linking to one target pattern. "
+        "Candidate actions follow the remove / replace / mask order; check click data before removing anything.\n"
+    )
     rows = sorted(pat.items(), key=lambda kv: -kv[1]["edges"])[:top]
     if rows:
-        p("| Source section | Module (XPath) | Target pattern | Edges | Targets | Reasons | Candidate action |\n|---|---|---|---:|---:|---|---|")
+        p(
+            "| Source section | Module (XPath) | Target pattern | Edges | Targets | Reasons | Candidate action |\n|---|---|---|---:|---:|---|---|"
+        )
         for (sec, mod, tp), g in rows:
             mod_short = mod if len(mod) < 70 else "…" + mod[-68:]
-            p(f"| `{sec}` | `{mod_short}` | `{tp}` | {g['edges']} | {len(g['targets'])} | "
-              f"{', '.join(f'{r} {n}' for r, n in g['reasons'].most_common(3))} | {suggest(g, tp)} |")
+            p(
+                f"| `{sec}` | `{mod_short}` | `{tp}` | {g['edges']} | {len(g['targets'])} | "
+                f"{', '.join(f'{r} {n}' for r, n in g['reasons'].most_common(3))} | {suggest(g, tp)} |"
+            )
     else:
         p("None found.")
     p("")
 
-    for mech, title in (("sitemap", "XML sitemap entries that are not indexable"),
-                        ("canonical", "Canonical tags pointing at non-indexable URLs"),
-                        ("hreflang", "hreflang annotations pointing at non-indexable URLs"),
-                        ("redirect", "Redirects landing on non-indexable URLs"),
-                        ("link-nofollow", "nofollow links to non-indexable URLs (still a discovery hint)")):
+    for mech, title in (
+        ("sitemap", "XML sitemap entries that are not indexable"),
+        ("canonical", "Canonical tags pointing at non-indexable URLs"),
+        ("hreflang", "hreflang annotations pointing at non-indexable URLs"),
+        ("redirect", "Redirects landing on non-indexable URLs"),
+        ("link-nofollow", "nofollow links to non-indexable URLs (still a discovery hint)"),
+        ("link-unknown", "Links of unknown follow state to non-indexable URLs"),
+    ):
         rows = mech_rows.get(mech, [])
         p(f"## {title}: {len(rows)}\n")
         reasons = collections.Counter(r for _, _, r, _ in rows)
@@ -775,9 +1059,11 @@ def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, googl
                 p(f"- `{t}` ({r}) ← {s_}")
             p("")
     p(f"## URLs left in the HTML outside href: {len(leak_rows)}\n")
-    p("Non-indexable (or otherwise unlinked) same-site URLs found in `data-*` attributes, inline handlers, form "
-      "values or inline scripts. Moving a URL out of `href` does not hide it; Google has been seen discovering such "
-      "URLs. Proper masking removes the URL from raw and rendered HTML.\n")
+    p(
+        "Non-indexable (or otherwise unlinked) same-site URLs found in `data-*` attributes, inline handlers, form "
+        "values or inline scripts. Moving a URL out of `href` does not hide it; Google has been seen discovering such "
+        "URLs. Proper masking removes the URL from raw and rendered HTML.\n"
+    )
     for u, reason, n, where, ex in leak_rows[:15]:
         p(f"- `{u}` ({reason}) on {n} pages via {where}")
     p("")
@@ -794,16 +1080,20 @@ def write_report(out_dir, s, pat, suggest, mech_rows, leak_rows, g_matrix, googl
         for (c, e, st), n in g_matrix.most_common(30):
             p(f"| {c} | {e} | {st} | {n} |")
         p("")
-        p("`not-observed` means no edge to the URL was seen in the inputs supplied (this crawl, the sitemap snapshot). "
-          "If those inputs are complete, Google knows it from history, external links or an old sitemap, and once "
-          "the probe has verified its current status it may want a status decision (301 to an indexable "
-          "equivalent, or 410) rather than link work. It is absence of evidence, not "
-          "proof: check the inputs line at the top before retiring anything. `State today` shows a direct status probe (no redirects followed) "
-          "where one ran; `not-probed`, `200-unverified` and `error:` rows have no verified status and get no disposition until checked.\n")
+        p(
+            "`not-observed` means no edge to the URL was seen in the inputs supplied (this crawl, the sitemap snapshot). "
+            "If those inputs are complete, Google knows it from history, external links or an old sitemap, and once "
+            "the probe has verified its current status it may want a status decision (301 to an indexable "
+            "equivalent, or 410) rather than link work. It is absence of evidence, not "
+            "proof: check the inputs line at the top before retiring anything. `State today` shows a direct status probe (no redirects followed) "
+            "where one ran; `not-probed`, `200-unverified` and `error:` rows have no verified status and get no disposition until checked.\n"
+        )
         if gg.get("tracked_unknown_to_google_and_not_exposed"):
-            p(f"{gg['tracked_unknown_to_google_and_not_exposed']} tracked URLs are unknown to Google and not observed in "
-              "this crawl or sitemap: Google never discovered them, so there is nothing to clean up on Google's side; consider "
-              "suppressing them in Index Monitor.\n")
+            p(
+                f"{gg['tracked_unknown_to_google_and_not_exposed']} tracked URLs are unknown to Google and not observed in "
+                "this crawl or sitemap: Google never discovered them, so there is nothing to clean up on Google's side; consider "
+                "suppressing them in Index Monitor.\n"
+            )
         if g_ref_mech:
             p("Google's referring URLs for those rows: " + ", ".join(f"{k} {v}" for k, v in g_ref_mech.items()) + "\n")
     with open(os.path.join(out_dir, "report.md"), "w") as f:
@@ -830,8 +1120,12 @@ def main():
     p.add_argument("--out", help="output folder (default <run-dir>/discovery-controls)")
     p.add_argument("--top", type=int, default=40, help="link patterns shown in report.md")
     p.add_argument("--no-leak-scan", action="store_true", help="skip the URLs-outside-href scan of raw HTML")
-    p.add_argument("--probe-limit", type=int, default=1000,
-                   help="max Google-known, uncrawled URLs to status-probe (0 disables); cached in the run dir")
+    p.add_argument(
+        "--probe-limit",
+        type=int,
+        default=1000,
+        help="max Google-known, uncrawled URLs to status-probe (0 disables); cached in the run dir",
+    )
     p.add_argument("--probe-rate", type=float, default=2.0, help="probe requests per second")
     p.set_defaults(fn=cmd_analyse)
     a = ap.parse_args()

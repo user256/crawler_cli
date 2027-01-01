@@ -46,10 +46,11 @@ mkdir -p "$R"
 python3 $S snapshot --origin $ORIGIN --run-dir $R
 
 # 3. Index Monitor URL Inspection records, including Google's referring URLs
-#    and sitemaps. Find the property id with the index-monitor-pull skill;
-#    an sc-domain: property aggregates its prefix children.
+#    and sitemaps. Find this site's property id with the index-monitor-pull
+#    skill; an sc-domain: property aggregates its prefix children.
 eval "$(grep -E '^export INDEX_MONITOR' ~/.bashrc)"
-python3 $S im-pull --property-id 482 --run-dir $R
+PROPERTY_ID=...   # this site's Index Monitor property id
+python3 $S im-pull --property-id "$PROPERTY_ID" --run-dir $R
 
 # 4. Join and report
 python3 $S analyse --origin $ORIGIN --run-dir $R --crawl $R/crawl.ndjson
@@ -58,7 +59,16 @@ python3 $S analyse --origin $ORIGIN --run-dir $R --crawl $R/crawl.ndjson
 `analyse` options: `--site-hosts www.example.com,shop.example.com` (other hosts
 that count as the same site), `--probe-limit N` (default 1000; 0 disables),
 `--probe-rate` (default 2/s), `--no-leak-scan`, `--top`. Steps 2 and 3 are
-optional: without them the sitemap and Google sections are empty.
+optional: without them the sitemap and Google sections are empty. `analyse`
+drops inspection rows whose host is not `--origin` or in `--site-hosts`, counts
+them in the report, and stops if none match.
+
+The crawl artifact (`crawl-artifact/9`) does not record `rel`, so `analyse`
+reads it back from the saved HTML, together with page-level `nofollow` in the
+robots meta tag or `X-Robots-Tag`. A link is followed if any anchor to that
+target lacks `nofollow`. Where the saved HTML cannot show this (none saved,
+truncated, or the anchor is not in it) the link is reported as follow state
+unknown, not as followed.
 
 The probe requests each URL that Google knows about but the crawl never
 reached, without following redirects, and caches the result in
@@ -76,7 +86,7 @@ authorised to audit.
 | `report.md` | The narrative: surface, link patterns, other mechanisms, Google join |
 | `summary.json` | All headline numbers |
 | `link-patterns.csv` | Internal links to non-indexable URLs grouped by source section, template module (XPath without indices) and target pattern, with a candidate action |
-| `link-to-nonindexable.csv`, `link-nofollow-…`, `canonical-…`, `hreflang-…`, `redirect-…`, `sitemap-…` | Every offending edge, per mechanism |
+| `link-to-nonindexable.csv`, `link-nofollow-…`, `link-unknown-…`, `canonical-…`, `hreflang-…`, `redirect-…`, `sitemap-…` | Every offending edge, per mechanism |
 | `indexable-only-via-nonindexable.csv` | Indexable pages whose only followed inlinks come from non-indexable pages. Check it before removing or masking links on non-indexable pages (pagination especially): these pages would lose every followed internal link seen in the crawl (the sitemap column shows which keep a sitemap path) |
 | `urls-outside-href.csv` | Non-indexable or unlinked same-site URLs found in `data-*`, inline handlers, form `action`/`value`, or inline scripts |
 | `google-join.csv` | Each Index Monitor URL with coverage state, crawl state, which mechanisms expose it today, Google's referring URLs and sitemaps, and the live probe status |
