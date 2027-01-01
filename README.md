@@ -311,7 +311,9 @@ crawler-cli https://example.com --adaptive-rate --adaptive-calibration-requests 
 crawler-cli https://example.com --proxy socks5://127.0.0.1:1080 --proxy-auth user:pass
 
 # Inject session cookies to crawl behind a login wall. --cookies-file accepts a
-# dev-tools/storageState JSON export or a Netscape cookies.txt.
+# dev-tools/storageState JSON export or a Netscape cookies.txt. A cookie with no
+# domain (--cookie) goes to every crawled URL, but follows a redirect only within
+# the registrable domain first requested, and never from https to http.
 crawler-cli https://example.com --cookie "session=abc; csrf=xyz"
 crawler-cli https://example.com --cookies-file cookies.json
 

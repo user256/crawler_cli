@@ -439,71 +439,111 @@ async def test_indexability_report_decodes_saved_declarations():
     assert rows[0]["directive_evidence"][0]["directives"] == ["noindex"]
 
 
-def _parity_audit(*evidence: object, mismatched: tuple[int, ...] = ()) -> dict[str, object]:
-    """Indexability snapshots plus Link-header/HTML canonical mismatches on some of the same pages."""
+def _parity_audit(*evidence: object, mismatched: tuple[int, ...] = (), stored: int | None = None) -> dict[str, object]:
+    """Eligible pages with saved directives; HTML stored for the first *stored* of them (default all)."""
+    stored = len(evidence) if stored is None else stored
     rows = [
-        {"url": f"https://e.test/{index}", "content_extracted": True, "directive_evidence": item}
+        {
+            "url": f"https://e.test/{index}",
+            "content_extracted": True,
+            "directive_evidence": item,
+            "html_stored": index < stored,
+        }
         for index, item in enumerate(evidence)
     ]
     mismatches = [{"url": f"https://e.test/{index}", "kind": "html-header-canonical-mismatch"} for index in mismatched]
     return build_technical_audit(
         crawl_run_id="run-1",
         reports={"indexability": rows, "stored-html": mismatches},
-        run_context={"completion_state": "complete", "parsed_html_count": len(rows), "stored_html_count": len(rows)},
+        run_context={"completion_state": "complete", "parsed_html_count": len(rows), "stored_html_count": stored},
     )
 
 
-def _parity_ticket(audit):
+def _parity(audit):
     registry = load_question_registry()
     question = next(item for item in registry["questions"] if item["id"] == "Q94")
+    # The whole registry is answered so the run gates (Q26, Q81) are real.
+    answer = next(item for item in answer_questions(audit, registry) if item["id"] == "Q94")
     selected = {**registry, "questions": [question]}
-    answers = answer_questions(audit, selected)
-    [ticket] = question_ticket_rows(audit, selected, answers, load_ticket_language())
-    return answers[0], ticket
+    return answer, question_ticket_rows(audit, selected, [answer], load_ticket_language())
+
+
+def _coverage(readable: int, checked: int, eligible: int) -> str:
+    return (
+        f"robots header/HTML parity: readable on {readable} of {eligible} eligible pages; "
+        f"canonical header/HTML parity: checked on {checked} of {eligible} eligible pages."
+    )
 
 
 CONFLICT = _declared('<meta name="robots" content="index">', "noindex")
 CLEAN = _declared("<html></html>")
 
 
-@pytest.mark.parametrize("evidence", [(CLEAN, None), (None, None)], ids=["some-untested", "all-untested"])
-def test_a_known_canonical_mismatch_survives_unavailable_directives(evidence):
-    answer = _header_html_answer(_parity_audit(*evidence, mismatched=(0,)))
-    assert (answer["answer"], answer["status"], answer["affected_count"]) == ("Yes", "Needs validation", 1)
-    assert any("Coverage is incomplete" in note for note in answer["notes"])
+@pytest.mark.parametrize(
+    ("audit_args", "coverage", "outcome", "gap"),
+    [
+        (((CLEAN,) * 3, {}), (3, 3, 3), ("No", "Healthy", 0), None),
+        (((CONFLICT, CLEAN, None, None), {}), (2, 4, 4), ("Yes", "Needs validation", 1), "robots"),
+        (((CLEAN,) * 100, {"stored": 10}), (100, 10, 100), ("No (partial)", "Needs validation", 0), "canonical"),
+        (((None,) * 3, {}), (0, 3, 3), ("No (partial)", "Needs validation", 0), "robots"),
+        (((None,) * 3, {"mismatched": (0,)}), (0, 3, 3), ("Yes", "Needs validation", 1), "robots"),
+    ],
+    ids=["all-clean", "conflict-beside-unreadable", "html-for-10-of-100", "zero-readable", "zero-readable-mismatch"],
+)
+def test_header_html_parity_states_each_coverage_separately(audit_args, coverage, outcome, gap):
+    evidence, options = audit_args
+    answer, tickets = _parity(_parity_audit(*evidence, **options))
+
+    assert (answer["answer"], answer["status"], answer["affected_count"]) == outcome
+    assert answer["coverage"] == _coverage(*coverage)
+    assert answer["denominator"] is None
+    notes = " ".join(answer["notes"])
+    assert (f"Partial coverage: {gap} header/HTML parity." in notes) is bool(gap)
+    assert ("Partial coverage" in notes) is bool(gap)
+    assert len(tickets) == (1 if outcome[0] == "Yes" else 0)
+    for ticket in tickets:
+        assert _coverage(*coverage) in ticket["Description"]
+        assert "tested" not in ticket["Description"] and "%" not in ticket["Description"]
+
+
+def test_header_html_parity_with_nothing_checked_is_pending():
+    answer, tickets = _parity(_parity_audit(None, None, stored=0))
+    assert (answer["status"], tickets) == ("Pending", [])
+    assert _coverage(0, 0, 2) in answer["notes"]
 
 
 def test_a_page_with_both_kinds_of_evidence_is_counted_once():
-    answer, ticket = _parity_ticket(_parity_audit(CONFLICT, mismatched=(0,)))
+    answer, [ticket] = _parity(_parity_audit(CONFLICT, mismatched=(0,)))
     [row] = answer["rows"]
     assert row["kind"] == "html-header-canonical-mismatch" and row["conflicts"]
     assert answer["affected_count"] == 1
-    assert "1 page, across 1 page tested (100.0%)" in ticket["Description"].replace("100%", "100.0%")
+    assert "Yes: 1 page in run run-1." in ticket["Description"]
 
 
-@pytest.mark.parametrize(
-    ("mismatched", "tested", "untested"),
-    [((), 2, 2), ((0,), 2, 2), ((3,), 3, 1)],
-    ids=["conflict-only", "mismatch-on-tested-page", "mismatch-on-untested-page"],
-)
-def test_ticket_counts_only_the_pages_actually_tested(mismatched, tested, untested):
-    audit = _parity_audit(CONFLICT, CLEAN, None, None, mismatched=mismatched)
-    _answer, ticket = _parity_ticket(audit)
-    assert f"across {tested} pages tested" in ticket["Description"]
-    assert f"of 4 pages; {untested} could not be tested" in ticket["Description"]
-
-    check = _segmentation(audit)
-    assert (check["denominator"], check["tested_count"], check["excluded_count"]) == (2, 2, 2)
+def test_conflict_register_ticket_uses_the_same_coverage_wording():
+    audit = _parity_audit(CONFLICT, CLEAN, None, None)
     [register] = [
         row
         for row in build_ticket_register(audit, load_ticket_language())
         if row["Label"] == "Conflicting indexability directives"
     ]
-    assert "Tested 2 of 4 pages; 2 could not be tested." in register["Description"]
-    assert "of 4 pages" not in register["Description"].split("Tested 2")[0]
+    assert "robots header/HTML parity: readable on 2 of 4 eligible pages." in register["Description"]
 
 
-def test_ticket_with_no_readable_directives_claims_no_tested_population():
-    _answer, ticket = _parity_ticket(_parity_audit(None, None, mismatched=(0,)))
-    assert "tested (" not in ticket["Description"]
-    assert "robots declarations could not be tested on 2 of 2 pages" in ticket["Description"]
+def test_segmentation_counts_come_from_the_content_type_population():
+    """An extensionless HTML page the URL-kind count misses is tested; a redirect hop is not eligible."""
+    rows = [
+        {"url": "https://e.test/a", "content_extracted": True, "directive_evidence": CLEAN},
+        {"url": "https://e.test/b", "content_extracted": True, "directive_evidence": CLEAN},
+        {"url": "https://e.test/unparsed", "content_extracted": False, "directive_evidence": None},
+        {"url": "https://e.test/old", "content_extracted": True, "directive_evidence": CONFLICT},
+    ]
+    rows = [{**row, "needs_extraction": not row["url"].endswith("/old")} for row in rows]
+    audit = build_technical_audit(
+        crawl_run_id="run-1",
+        reports={"indexability": rows, "stored-html": []},
+        run_context={"completion_state": "complete", "parsed_html_count": 1},
+    )
+    check = _segmentation(audit)
+    assert (check["eligible_count"], check["tested_count"], check["excluded_count"]) == (3, 2, 1)
+    assert (check["denominator"], check["row_count"], check["coverage_state"]) == (2, 0, "partial")

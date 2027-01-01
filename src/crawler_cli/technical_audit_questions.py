@@ -33,6 +33,8 @@ from .technical_audit_tickets import (
     _sample_urls,
     crawler_scope_summary,
     ticket_sheet_table,
+    canonical_parity_coverage,
+    robots_parity_coverage,
 )
 from .profile_indexability_audit import analyse_profile_indexability
 from .crawl_depth_audit import analyse_priority_crawl_depth
@@ -263,8 +265,6 @@ def _from_check(
             note=scope_note,
             language_check=identifier,
             denominator_unit=_check_denominator_unit(identifier),
-            total=_int_or_none(check.get("eligible_count")),
-            untested=_int_or_none(check.get("excluded_count")) or 0,
         )
 
     return answer
@@ -480,45 +480,46 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
         not isinstance(coverage.get(name), Mapping) or coverage[name].get("available") is not True for name in required
     ):
         return Evidence(available=False, note="header/HTML parity needs both saved directives and raw HTML")
-    robots = _from_check("indexability-segmentation")(audit, question, profile)
-    canonical = _check_kinds("canonical-declarations", "html-header-canonical-mismatch")(audit, question, profile)
-    # Unreadable robots declarations must not hide a known canonical mismatch.
-    if not canonical.available or not (robots.available or canonical.rows):
-        return Evidence(available=False, note=robots.note or canonical.note)
+    robots = _check(audit, "indexability-segmentation") or {}
+    canonical = _check(audit, "canonical-declarations") or {}
     # This question is header versus HTML; contradictions within one channel
     # stay in the segmentation check.
-    robots_rows = _cross_channel_rows(robots.rows)
-    scopes = crawler_scope_summary(robots_rows)
-    notes = [f"Robots conflicts by crawler scope (pages): {scopes}."] if scopes else []
-    rows = _merge_by_url(robots_rows, canonical.rows)
-    denominator = robots.denominator if robots.available else None
-    total, untested = None, 0
-    check = _check(audit, "indexability-segmentation") or {}
-    if check.get("excluded_count"):
-        total = _int_or_none(check.get("eligible_count")) or 0
-        tested = _int_or_none(check.get("tested_count")) or 0
-        notes.append(
-            f"Robots header/meta parity could not be tested on {_int_or_none(check['excluded_count']):,} of "
-            f"{unit_label(total, 'pages')} (missing or unreadable saved declarations)."
-        )
-        # A page with a known mismatch was tested, whatever its robots evidence.
-        raw_untested = check.get("untested_urls")
-        untested_urls = set(raw_untested) if isinstance(raw_untested, list) else set()
-        tested += sum(_row_url(row) in untested_urls for row in rows)
-        # With no robots evidence at all, a share of the known mismatches alone would mislead.
-        denominator = min(tested, total) if check.get("tested_count") else None
-        untested = total - (denominator or 0)
-    elif not robots.available:
-        notes.append(robots.note)
+    robots_rows = _cross_channel_rows(robots.get("evidence") or [])
+    canonical_rows = _distinct_by_url(
+        [
+            dict(row)
+            for row in canonical.get("evidence") or []
+            if str(row.get("kind", "")) == "html-header-canonical-mismatch"
+        ]
+    )
+    rows = _merge_by_url(robots_rows, canonical_rows)
+    # The two comparisons cover different pages, so there is no combined share.
+    coverage_text = f"{robots_parity_coverage(robots)}; {canonical_parity_coverage(canonical)}."
+    parts = (
+        ("robots header/HTML parity", robots, "tested_count", "eligible_count"),
+        ("canonical header/HTML parity", canonical, "parity_checked_count", "parity_eligible_count"),
+    )
+    gaps = [
+        name
+        for name, check, checked, eligible in parts
+        if not _int_or_none(check.get(eligible))
+        or _int_or_none(check.get(checked)) != _int_or_none(check.get(eligible))
+        or check.get("coverage_state") != "complete"
+    ]
+    if not rows and not any(_int_or_none(check.get(checked)) for _name, check, checked, _eligible in parts):
+        return Evidence(available=False, note=coverage_text)
+    notes = []
+    if scopes := crawler_scope_summary(robots_rows):
+        notes.append(f"Robots conflicts by crawler scope (pages): {scopes}.")
+    if gaps:
+        notes.append(f"Partial coverage: {' and '.join(gaps)}.")
     return Evidence(
         rows=rows,
         note=" ".join(notes),
-        denominator=denominator,
-        coverage_complete=robots.available and robots.coverage_complete and canonical.coverage_complete,
+        coverage=coverage_text,
+        coverage_complete=not gaps,
         language_check="indexability-segmentation",
-        denominator_unit=robots.denominator_unit or canonical.denominator_unit,
-        total=total,
-        untested=untested,
+        denominator_unit="pages",
     )
 
 
@@ -1008,8 +1009,9 @@ def _answer_one(
         language_check=evidence.language_check,
         qualification=evidence.qualification,
     )
-    if evidence.untested:
-        answer.update(total_count=evidence.total, untested_count=evidence.untested)
+    if evidence.coverage:
+        answer["coverage"] = evidence.coverage
+        notes.append(evidence.coverage)
     if not rows and evidence.denominator == 0:
         # An empty tested population is not evidence that the rule passed.
         notes.append("No items in the tested population, so the rule could not be tested.")
@@ -1109,18 +1111,11 @@ def question_ticket_rows(
             same_unit = population_unit == finding_unit or population_unit.endswith(" " + finding_unit)
             share = f" ({values['affected_pct']})" if same_unit and values["affected_pct"] else ""
             tested = f", across {unit_label(int(answer['denominator']), denominator_unit)} tested{share}"
-        untested = int(answer.get("untested_count") or 0)
-        if untested:
-            total = unit_label(int(answer["total_count"]), "pages")
-            tested += (
-                f" of {total}; {untested:,} could not be tested"
-                if answer.get("denominator")
-                else f"; robots declarations could not be tested on {untested:,} of {total}"
-            )
         description = "\n\n".join(
             part
             for part in (
                 f"{entry['question']} Yes: {count}{tested} in run {values['run_id']}.",
+                str(answer.get("coverage") or ""),
                 f"Rule: {entry['issue_if']}",
                 str(entry["why"]),
                 f"Crawlers affected (pages): {values['crawler_scope']}." if values["crawler_scope"] else "",
@@ -1167,9 +1162,7 @@ def _tested_summary(answer: Json) -> str:
     denominator = _int_or_none(answer.get("denominator"))
     if denominator is None:
         return ""
-    untested = _int_or_none(answer.get("untested_count"))
-    scope = f" of {_int_or_none(answer.get('total_count')):,}; {untested:,} untested" if untested else ""
-    return f"Tested: {unit_label(denominator, _denominator_unit(answer))}{scope}."
+    return f"Tested: {unit_label(denominator, _denominator_unit(answer))}."
 
 
 def _ticket_grade(entry: Json) -> tuple[str, str]:

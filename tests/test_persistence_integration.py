@@ -2361,3 +2361,38 @@ async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgSto
     assert await reports.pages_missing_analytics(vendor="ga4") == bare
     assert await reports.pages_missing_expected_id("G-ABC123") == bare
     assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}
+
+
+@pytest.mark.asyncio
+async def test_indexability_report_marks_which_responses_need_parsing(store):
+    """Eligibility follows the response content type, not the URL kind."""
+    run_id = "eligibility-run"
+    html = "<html><body>ok</body></html>"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    for url, headers, status in (
+        ("https://e.test/page", {"content-type": "text/html; charset=utf-8"}, 200),
+        ("https://e.test/unlabelled", {}, 200),
+        ("https://e.test/blank", {}, 404),
+        ("https://e.test/unchanged", {"content-type": "text/html"}, 304),
+    ):
+        await store.persist(
+            CrawlResult(
+                requested_url=url,
+                final_url=url,
+                status=status,
+                headers=headers,
+                content_type=headers.get("content-type"),
+                fetch_backend="test",
+                extracted=extract_page_data(html, url, {}),
+                raw_html=html,
+            )
+        )
+
+    rows = {row["url"]: row for row in await CrawlReports(store, run_id=run_id).indexability_reasons()}
+    assert {url: row["needs_extraction"] for url, row in rows.items()} == {
+        "https://e.test/page": True,
+        "https://e.test/unlabelled": True,
+        "https://e.test/blank": False,
+        "https://e.test/unchanged": False,
+    }
+    assert rows["https://e.test/page"]["html_stored"] is True

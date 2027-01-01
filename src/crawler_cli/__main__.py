@@ -1697,7 +1697,9 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         dest="cookies",
         metavar="NAME=VALUE",
-        help="Session cookie to inject on every request. Repeatable; a single value may also contain ';'-joined pairs.",
+        help="Session cookie to send with every crawled URL. Repeatable; a single value may also contain "
+        "';'-joined pairs. A redirect keeps it only within the registrable domain first requested and "
+        "never from https to http.",
     )
     cookies.add_argument(
         "--cookies-file",
@@ -1709,7 +1711,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         "--no-cookie-scoping",
         action="store_true",
         help="Send all cookies to every host as one flat Cookie header, "
-        "ignoring their domain/path attributes (legacy ticket-028 behaviour).",
+        "ignoring their domain/path attributes (legacy ticket-028 behaviour). Redirects are scoped as "
+        "for --cookie.",
     )
     auth = parser.add_argument_group("HTTP authentication")
     auth.add_argument("--auth-type", choices=["basic", "bearer"], help="Authentication type")

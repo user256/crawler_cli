@@ -280,3 +280,81 @@ async def test_aiohttp_drops_credentials_that_an_older_aiohttp_leaves_on_a_redir
 
     survived = SimpleNamespace(url="http://other.test/", headers=CIMultiDict(credentials))
     assert dict(await scope(survived, send)) == {}
+
+
+def _cli_cookie_config(url: str, backend_name: str) -> CrawlConfig:
+    return _cli_config(url, "--http-backend", backend_name, "--cookie", "session=secret")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+@pytest.mark.parametrize(("target", "cookie"), [("www.site.test", "session=secret"), ("other.test", None)])
+async def test_cli_cookie_follows_only_within_the_registrable_domain(server, local_dns, backend_name, target, cookie):
+    port, seen = server
+    config = _cli_cookie_config(f"http://site.test:{port}/", backend_name)
+    if backend_name == "aiohttp":
+        backend = AiohttpBackend(config)
+    else:
+        backend = CurlCffiBackend(config)
+        resolve = [f"{host}:{port}:127.0.0.1" for host in HOSTS]
+        backend._session = AsyncSession(curl_options={CurlOpt.RESOLVE: resolve})
+    try:
+        await backend.fetch(f"http://site.test:{port}/?to={target}")
+        redirected = seen.raw[target].get("Cookie")
+        # A URL requested directly still gets the cookie, whatever its host.
+        await backend.fetch(f"http://{target}:{port}/")
+    finally:
+        await backend.close()
+    assert redirected == cookie
+    assert seen.raw[target]["Cookie"] == "session=secret"
+
+
+@pytest.mark.parametrize(
+    ("hops", "expected"),
+    [
+        (("https://site.test/", "https://www.site.test/"), "d=1; wide=2"),
+        (("https://site.test/", "https://other.test/"), "own=3"),
+        (("https://site.test/", "http://site.test/"), "wide=2"),
+        (("https://site.test/", "https://other.test/", "https://site.test/"), "wide=2"),
+    ],
+    ids=["same-site", "cross-site", "downgrade", "returned"],
+)
+def test_guarded_path_scopes_domainless_cookies(hops, expected):
+    cookies = [
+        Cookie(name="d", value="1"),
+        Cookie(name="wide", value="2", domain="site.test"),
+        Cookie(name="own", value="3", domain="other.test"),
+    ]
+    chain = _RedirectChain(hops[0])
+    for hop in hops[1:]:
+        chain.visit(hop)
+    config = CrawlConfig(scoped_cookies=cookies)
+    assert _guarded_request_headers(config, hops[-1], minimal=False, chain=chain).get("Cookie") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+async def test_path_scoped_cookie_does_not_follow_a_redirect_out_of_its_path(backend_name):
+    seen: dict[str, str | None] = {}
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen[request.path] = request.headers.get("Cookie")
+        if request.path == "/private":
+            raise web.HTTPFound("/public")
+        return web.Response(text="ok", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    url = f"http://127.0.0.1:{runner.addresses[0][1]}/private"
+    config = _cli_config(url, "--http-backend", backend_name)
+    config.scoped_cookies = [Cookie(name="p", value="1", path="/private")]
+    backend = (AiohttpBackend if backend_name == "aiohttp" else CurlCffiBackend)(config)
+    try:
+        await backend.fetch(url)
+    finally:
+        await backend.close()
+        await runner.cleanup()
+    assert seen == {"/private": "p=1", "/public": None}

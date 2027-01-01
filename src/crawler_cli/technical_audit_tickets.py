@@ -85,12 +85,8 @@ def build_ticket_register(audit: Mapping[str, object], language: Mapping[str, ob
             suffix = _render(shared.get("partial_suffix", ""), values)
             description = _append(description, suffix)
             notes = _append(notes, suffix)
-        untested = _integer(check.get("excluded_count"))
-        if untested:
-            coverage = (
-                f"Tested {_integer(check.get('tested_count')):,} of {_integer(check.get('eligible_count')):,} pages; "
-                f"{untested:,} could not be tested."
-            )
+        if identifier == "indexability-segmentation" and check.get("tested_count") is not None:
+            coverage = f"{robots_parity_coverage(check)}."
             description = _append(description, coverage)
             notes = _append(notes, coverage)
         qualification = str(check.get("qualification") or "").split(":", 1)[0]
@@ -112,6 +108,23 @@ def build_ticket_register(audit: Mapping[str, object], language: Mapping[str, ob
             }
         )
     return rows
+
+
+def robots_parity_coverage(check: Mapping[str, object]) -> str:
+    """The wording both ticket paths use for robots header/HTML coverage."""
+    return (
+        f"robots header/HTML parity: readable on {_integer(check.get('tested_count')):,} of "
+        f"{_integer(check.get('eligible_count')):,} eligible pages"
+    )
+
+
+def canonical_parity_coverage(check: Mapping[str, object]) -> str:
+    if check.get("parity_checked_count") is None:
+        return "canonical header/HTML parity: coverage not recorded"
+    return (
+        f"canonical header/HTML parity: checked on {_integer(check.get('parity_checked_count')):,} of "
+        f"{_integer(check.get('parity_eligible_count')):,} eligible pages"
+    )
 
 
 def ticketed_check_ids(audit: Mapping[str, object], language: Mapping[str, object]) -> set[str]:

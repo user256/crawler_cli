@@ -248,7 +248,9 @@ def test_raw_html_questions_are_answered_from_stored_source() -> None:
                     "count": 2,
                 }
             ],
-            "indexability": [],
+            "indexability": [
+                {"url": f"{SITE}/parity", "content_extracted": True, "directive_evidence": "[]", "html_stored": True}
+            ],
             "nonhtml-search-assets": [{"url": f"{SITE}/guide.pdf", "final_status_code": 200}],
             "hreflang-validation": [
                 {"url": f"{SITE}/en/page", "kind": "locale-path-language-mismatch", "locale_folder": "en"}
@@ -268,7 +270,9 @@ def test_raw_html_questions_distinguish_clean_and_unavailable_evidence() -> None
         reports={
             "stored-html": [],
             "metadata-duplicates": [],
-            "indexability": [],
+            "indexability": [
+                {"url": f"{SITE}/parity", "content_extracted": True, "directive_evidence": "[]", "html_stored": True}
+            ],
             "nonhtml-search-assets": [],
             "hreflang-validation": [],
         },

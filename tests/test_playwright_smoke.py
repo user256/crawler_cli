@@ -560,3 +560,46 @@ async def test_guarded_browser_fails_a_request_it_cannot_continue(guarded_site):
     assert error is not None and "Timeout" not in type(error).__name__
     assert seen == []
     assert paused == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flat", [False, True], ids=["cli-cookie", "flat-map"])
+async def test_browser_domainless_cookie_stays_with_the_site_it_was_requested_from(redirect_site, flat):
+    base, seen = redirect_site
+    options = () if flat else ("--cookie", "session=secret")
+    overrides = {"cookies": {"session": "secret"}} if flat else {}
+
+    # Sent on the direct request and a same-site hop, beside the server's own cookie.
+    await _browser_fetch(f"{base}/old", *options, **overrides)
+    assert seen["127.0.0.1", "/old"]["cookie"] == "session=secret"
+    assert sorted(seen["127.0.0.1", "/dir/new"]["cookie"].split("; ")) == ["hop=1", "session=secret"]
+
+    # Not sent to another host.
+    await _browser_fetch(f"{base}/away", *options, **overrides)
+    assert seen["127.0.0.1", "/away"]["cookie"] == "session=secret"
+    assert "cookie" not in seen["localhost", "/landed"]
+
+
+@pytest.mark.asyncio
+async def test_browser_does_not_restore_a_domainless_cookie_when_a_chain_returns(redirect_site):
+    base, seen = redirect_site
+    await _browser_fetch(
+        f"{base}/away",
+        scoped_cookies=[
+            Cookie(name="session", value="secret"),
+            Cookie(name="return", value="1", domain="localhost", path="/"),
+        ],
+    )
+
+    assert "session=secret" in seen["127.0.0.1", "/away"]["cookie"]
+    assert seen["localhost", "/landed"]["cookie"] == "return=1"
+    assert "cookie" not in seen["127.0.0.1", "/dir/new"]
+
+
+@pytest.mark.asyncio
+async def test_browser_rebuilds_a_path_scoped_cookie_for_each_hop(redirect_site):
+    base, seen = redirect_site
+    await _browser_fetch(f"{base}/old", scoped_cookies=[Cookie(name="p", value="1", path="/old")])
+
+    assert seen["127.0.0.1", "/old"]["cookie"] == "p=1"
+    assert seen["127.0.0.1", "/dir/new"]["cookie"] == "hop=1"
