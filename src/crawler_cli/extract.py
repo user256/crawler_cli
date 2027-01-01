@@ -38,10 +38,7 @@ def _parse_directives(raw_values: Iterable[str]) -> RobotsDirectives:
     for value in raw_values:
         if not value:
             continue
-        for token in value.split(","):
-            normalized = token.strip().lower()
-            if normalized:
-                directives.append(normalized)
+        directives.extend(_directive_tokens(value))
     return RobotsDirectives(
         noindex="noindex" in directives or "none" in directives,
         nofollow="nofollow" in directives or "none" in directives,
@@ -49,17 +46,9 @@ def _parse_directives(raw_values: Iterable[str]) -> RobotsDirectives:
     )
 
 
-_HEADER_ROBOT_NAMES = {
-    "baiduspider",
-    "bingbot",
-    "duckduckbot",
-    "googlebot",
-    "googlebot-image",
-    "googlebot-news",
-    "googlebot-video",
-    "slurp",
-    "yandex",
-}
+# The page-level indexability result follows generic and Googlebot rules only;
+# every other crawler's rules stay, with their scope, in the evidence.
+_INDEXABILITY_AGENTS = frozenset({"*", "googlebot"})
 
 
 # ``name: value`` directives; any other ``name:`` prefix names a crawler.
@@ -67,8 +56,18 @@ _VALUED_DIRECTIVES = frozenset({"max-snippet", "max-image-preview", "max-video-p
 _AGENT_TOKEN = re.compile(r"[a-z0-9_.*-]*[a-z*][a-z0-9_.*-]*")
 
 
+# The comma after the weekday in an RFC 822 or RFC 850 ``unavailable_after`` date.
+_DATE_COMMA = re.compile(r"(unavailable_after\s*:\s*(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*)\s*,", re.IGNORECASE)
+
+
+def _split_directives(value: str) -> list[str]:
+    """Split on commas, keeping an ``unavailable_after`` date whole."""
+    protected = _DATE_COMMA.sub("\\1\0", value)
+    return [part.replace("\0", ",") for part in protected.split(",")]
+
+
 def _directive_tokens(value: str) -> list[str]:
-    return [token.strip().lower() for token in value.split(",") if token.strip()]
+    return [token.strip().lower() for token in _split_directives(value) if token.strip()]
 
 
 def _robots_declaration_evidence(soup: BeautifulSoup, x_robots_lines: list[str]) -> list[RobotsDirectiveEvidence]:
@@ -85,7 +84,7 @@ def _robots_declaration_evidence(soup: BeautifulSoup, x_robots_lines: list[str])
     for line in x_robots_lines:
         # An agent prefix scopes the rest of its own field line only.
         active_agent = "*"
-        for segment in line.split(","):
+        for segment in _split_directives(line):
             prefix, separator, rest = segment.partition(":")
             name = prefix.strip().lower()
             if separator and _AGENT_TOKEN.fullmatch(name) and name not in _VALUED_DIRECTIVES:
@@ -347,16 +346,15 @@ def extract_page_data(
         tag.get("content", "")
         for tag in soup.find_all(
             "meta",
-            attrs={"name": lambda value: value and value.lower() in {"robots", "googlebot", "bingbot"}},
+            attrs={"name": lambda value: value and value.lower() in {"robots", "googlebot"}},
         )
     ]
     meta_robots = _parse_directives(meta_robots_values)
     declaration_evidence = _robots_declaration_evidence(soup, header_lines(headers, "x-robots-tag"))
-    # Rules for an unlisted bot stay in the evidence but do not decide indexability.
     applicable = [
         item
         for item in declaration_evidence
-        if item.channel == "http_header" and (item.user_agent == "*" or item.user_agent in _HEADER_ROBOT_NAMES)
+        if item.channel == "http_header" and item.user_agent in _INDEXABILITY_AGENTS
     ]
     x_robots_tag = _parse_directives([item.raw_value for item in applicable])
     # The user-agent-qualified header form is ``googlebot: noindex``; its

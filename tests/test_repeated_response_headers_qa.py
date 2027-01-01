@@ -1,0 +1,158 @@
+"""QA findings on ticket 433: agent scope, dates, saved artifacts and curl_cffi header case."""
+
+from __future__ import annotations
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+import pytest
+
+from crawler_cli.__main__ import _load_saved_crawl
+from crawler_cli.backends import CurlCffiBackend
+from crawler_cli.config import CrawlConfig
+from crawler_cli.extract import extract_page_data
+from crawler_cli.models import CrawlResult
+from crawler_cli.monitoring import extract_page
+from crawler_cli.serialization import serialize_crawl_result
+
+_URL = "https://example.com/"
+_SCOPED = [("X-Robots-Tag", "bingbot: noindex"), ("X-Robots-Tag", "max-snippet:50")]
+
+
+def _scopes(extracted) -> dict[str, list[str]]:
+    return {item.user_agent: item.directives for item in extracted.robots_directive_evidence}
+
+
+@pytest.mark.parametrize("agent", ["bingbot", "yandex", "googlebot-news"])
+def test_another_bots_header_rules_do_not_decide_indexability(agent: str) -> None:
+    extracted = extract_page_data("<html></html>", _URL, {"X-Robots-Tag": f"{agent}: noindex"})
+    assert (extracted.x_robots_tag.noindex, extracted.x_robots_tag.raw) == (False, [])
+    assert _scopes(extracted) == {agent: ["noindex"]}
+
+
+def test_bingbot_meta_does_not_decide_indexability() -> None:
+    extracted = extract_page_data('<meta name="bingbot" content="noindex">', _URL, {})
+    assert extracted.meta_robots.noindex is False
+    assert _scopes(extracted) == {"bingbot": ["noindex"]}
+
+
+def test_most_restrictive_of_generic_and_googlebot_wins() -> None:
+    html = '<meta name="robots" content="index"><meta name="googlebot" content="noindex">'
+    extracted = extract_page_data(html, _URL, {"X-Robots-Tag": "index, googlebot: nofollow"})
+    assert extracted.meta_robots.noindex is True
+    assert extracted.x_robots_tag.nofollow is True
+
+
+@pytest.mark.parametrize(
+    "date",
+    [
+        "Friday, 25-Jun-10 15:00:00 PST",
+        "Fri, 25 Jun 2010 15:00:00 PST",
+        "25 Jun 2010 15:00:00 PST",
+    ],
+)
+@pytest.mark.parametrize("agent", ["", "googlebot: "])
+def test_unavailable_after_date_stays_whole(date: str, agent: str) -> None:
+    value = f"{agent}unavailable_after: {date}, noindex"
+    extracted = extract_page_data("<html></html>", _URL, {"X-Robots-Tag": value})
+    expected = [f"unavailable_after: {date}".lower(), "noindex"]
+    assert _scopes(extracted) == {agent.rstrip(": ") or "*": expected}
+    assert extracted.x_robots_tag.raw == expected
+    meta = extract_page_data(f'<meta name="robots" content="unavailable_after: {date}, noindex">', _URL, {})
+    assert meta.meta_robots.raw == expected
+
+
+class _Headers:
+    """A multidict, as a library caller might pass."""
+
+    def items(self) -> list[tuple[str, str]]:
+        return [*_SCOPED, ("Link", '<https://example.com/a>; rel="canonical"'), ("Link", "<b>; rel=next")]
+
+
+def test_monitoring_extraction_keeps_field_lines() -> None:
+    extracted = extract_page("<html></html>", _Headers(), _URL)
+    assert _scopes(extracted) == {"bingbot": ["noindex"], "*": ["max-snippet:50"]}
+    assert extracted.canonical_evidence[0]["href"] == "https://example.com/a"
+
+
+def test_reloaded_artifact_reextracts_with_the_saved_scopes(tmp_path) -> None:
+    extracted = extract_page("<html></html>", _Headers(), _URL)
+    result = CrawlResult(
+        requested_url=_URL,
+        final_url=_URL,
+        status=200,
+        headers={"X-Robots-Tag": "bingbot: noindex, max-snippet:50"},
+        content_type="text/html",
+        fetch_backend="aiohttp",
+        extracted=extracted,
+        raw_html="<html></html>",
+    )
+    path = tmp_path / "crawl.json"
+    path.write_text(json.dumps({"results": [serialize_crawl_result(result)]}))
+    (loaded,) = _load_saved_crawl(path).results
+
+    assert loaded.headers == result.headers
+    for again in (
+        extract_page_data(loaded.raw_html, _URL, loaded.headers),
+        extract_page(loaded.raw_html, loaded.headers, _URL),
+    ):
+        assert _scopes(again) == _scopes(extracted)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if self.path == "/hop":
+            self.send_response(301)
+            self.send_header("location", "/page")
+            self.send_header("location", "/elsewhere")
+            self.end_headers()
+            return
+        binary = self.path != "/page"
+        body = b"x" * 200_000 if binary else "<html><title>café</title></html>".encode("iso-8859-1")
+        self.send_response(200)
+        # Lowercase, as HTTP/2 origins send it.
+        self.send_header("content-type", "application/gzip" if binary else "text/html; charset=ISO-8859-1")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def site():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+async def test_content_type_is_found_whatever_its_case(site: str, backend_name: str) -> None:
+    from crawler_cli.backends import AiohttpBackend
+
+    backend_type = CurlCffiBackend if backend_name == "curl_cffi" else AiohttpBackend
+    backend = backend_type(CrawlConfig(destination_guard="off"))
+    try:
+        page = await backend.fetch(f"{site}/hop")
+        binary = await backend.fetch(f"{site}/file.bin")
+    finally:
+        await backend.close()
+
+    assert page.url == f"{site}/page"
+    assert "café" in page.text
+    assert page.headers.get("Content-Type") == "text/html; charset=ISO-8859-1"
+    assert len(binary.body) == 256
+
+
+@pytest.mark.asyncio
+async def test_curl_cffi_still_reads_a_gzipped_sitemap_whole(site: str) -> None:
+    backend = CurlCffiBackend(CrawlConfig(backend="curl_cffi"))
+    try:
+        response = await backend.fetch(f"{site}/sitemap.xml.gz")
+    finally:
+        await backend.close()
+    assert len(response.body) == 200_000

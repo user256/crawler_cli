@@ -87,6 +87,7 @@ from .intent_signature import DEFAULT_THIN_SIGNATURE_WORDS
 from .persistence import AsyncpgStore, MemoryStore, database_name_from_dsn
 from .redaction import CorrelationDigest, SECRETS, project_url, scrub_text
 from .remap import Remap
+from .response_headers import ResponseHeaders
 from .reports import TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports, mark_heading_wrapping_links
 from .technical_audit import TECHNICAL_AUDIT_REPORTS, audit_sheet_tables, build_technical_audit
 from .technical_audit_tickets import (
@@ -3543,15 +3544,30 @@ def _load_saved_crawl(path: Path) -> "CrawlJobResult":
             )
         return candidates
 
+    def _load_headers(item: _SavedResult, extracted: ExtractedContent | None) -> dict[str, str]:
+        """Saved headers, with ``X-Robots-Tag`` lines rebuilt from the scoped evidence.
+
+        The artifact stores the joined value, which cannot say where one
+        crawler's rules end. Artifacts without the evidence load as saved.
+        """
+        headers = dict(item.get("headers", {}) or {})
+        lines = [
+            evidence.raw_value if evidence.user_agent == "*" else f"{evidence.user_agent}: {evidence.raw_value}"
+            for evidence in (extracted.robots_directive_evidence if extracted else [])
+            if evidence.channel == "http_header"
+        ]
+        return ResponseHeaders.with_lines(headers, "x-robots-tag", lines) if lines else headers
+
     def _load_result(item: _SavedResult) -> CrawlResult:
+        extracted = _load_extracted(item.get("extracted"))
         return CrawlResult(
             requested_url=str(item["requested_url"]),
             final_url=str(item["final_url"]),
             status=int(item["status"]),
-            headers=dict(item.get("headers", {}) or {}),
+            headers=_load_headers(item, extracted),
             content_type=item.get("content_type"),
             fetch_backend=str(item.get("fetch_backend", "aiohttp")),
-            extracted=_load_extracted(item.get("extracted")),
+            extracted=extracted,
             raw_html=item.get("raw_html"),
             body_truncated=bool(item.get("body_truncated", False)),
             wire_bytes=int(item.get("wire_bytes", 0) or 0),

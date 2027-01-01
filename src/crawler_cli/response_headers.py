@@ -42,7 +42,7 @@ _LINES_KEPT = frozenset({"set-cookie", "x-robots-tag"})
 
 
 class ResponseHeaders(dict[str, str]):
-    """A header ``dict`` that also remembers selected repeated field lines."""
+    """A header ``dict``, read case-insensitively, that remembers selected repeated field lines."""
 
     def __init__(self, pairs: Iterable[tuple[str, str]] = ()) -> None:
         super().__init__()
@@ -57,6 +57,29 @@ class ResponseHeaders(dict[str, str]):
                 self[name] = value
             elif lowered not in _FIRST_VALUE_ONLY:
                 self[names[lowered]] += f", {value}"
+
+    def _key(self, name: str) -> str:
+        """The stored spelling of *name*; servers and backends differ in case."""
+        if dict.__contains__(self, name):
+            return name
+        lowered = name.lower()
+        return next((key for key in self if key.lower() == lowered), name)
+
+    def __getitem__(self, name: str) -> str:
+        return super().__getitem__(self._key(name))
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and dict.__contains__(self, self._key(name))
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return super().get(self._key(name), default)
+
+    @classmethod
+    def with_lines(cls, headers: Mapping[str, str], name: str, lines: list[str]) -> ResponseHeaders:
+        """*headers* with the separate field lines of *name* restored."""
+        restored = cls(headers.items())
+        restored._lines[name.lower()] = list(lines)
+        return restored
 
 
 def header_lines(headers: Mapping[str, Any], name: str) -> list[str]:

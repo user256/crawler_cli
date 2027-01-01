@@ -1248,7 +1248,7 @@ class CurlCffiBackend(FetchBackend):
             same_origin = _origin(current_url) == _origin(url)
             response, request_proxy = await self._open(session, current_url, credentials=same_origin)
             location = (
-                next((str(v) for k, v in response.headers.items() if str(k).lower() == "location"), None)
+                ResponseHeaders(getattr(response.headers, "multi_items", response.headers.items)()).get("location")
                 if self.config.follow_redirects
                 else None
             )
@@ -1274,7 +1274,8 @@ class CurlCffiBackend(FetchBackend):
             truncated = False
             chunks: list[bytes] = []
             total = 0
-            skippable = _is_skippable_content_type(ct)
+            # A gzipped sitemap is parsed, so it is read whole despite its binary type.
+            skippable = _is_skippable_content_type(ct) and not urlparse(current_url).path.lower().endswith(".gz")
             async for chunk in response.aiter_content():
                 if ttfb is None:
                     ttfb = time.monotonic() - started

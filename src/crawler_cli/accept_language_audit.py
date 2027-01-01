@@ -360,7 +360,7 @@ def _challenge_vendor(result: Any) -> str | None:
         return "cloudflare"
     status = result.status
     if status in _CHALLENGE_STATUSES:
-        return detect_challenge(status, dict(result.headers), getattr(result, "raw_html", None))
+        return detect_challenge(status, result.headers, getattr(result, "raw_html", None))
     return None
 
 
