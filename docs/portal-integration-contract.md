@@ -76,7 +76,7 @@ All paths relative to the repo root.
 | Capability | Implementation | Proving tests |
 |---|---|---|
 | Basic/Bearer auth scope | `src/crawler_cli/auth.py` (`AuthConfig`, `applies_to`, `auth_headers`); per-request wiring in `src/crawler_cli/backends.py` (`_request_headers`, `_basic_auth`) | `tests/test_auth.py`; `tests/contract/test_security_proofs.py::test_domain_scoped_auth_not_sent_to_other_hosts` |
-| Credential handling on redirects | aiohttp/curl_cffi native redirect handling (`backends.py` `fetch`) | `tests/test_auth.py::test_{aiohttp,curl_cffi}_basic_auth_not_forwarded_to_cross_origin_redirect`; `tests/contract/test_security_proofs.py` (bearer cross-origin strip; same-origin retention). **Playwright excluded — ticket 129** |
+| Credential handling on redirects | per-hop scoping in `backends.py`: aiohttp redirect middleware, the curl_cffi redirect loop, and Playwright request interception (ticket 129, PR #140) | `tests/test_auth.py::test_{aiohttp,curl_cffi}_basic_auth_not_forwarded_to_cross_origin_redirect`; `tests/contract/test_security_proofs.py` (bearer cross-origin strip; same-origin retention); `tests/test_playwright_smoke.py` (browser redirect scoping) |
 | Secrets out of argv | `--auth-password-env/-file`, `--auth-token-env/-file` (`__main__._resolve_secret_sources`, `_build_auth`); store DSNs from env (`_resolve_store_dsn`, ticket 127); `CRAWLER_CLI_POSTGRES_*` env for the persistence DSN (`_build_dsn`) | `tests/test_auth.py::test_auth_password_env_keeps_secret_out_of_argv`; `tests/contract/test_security_proofs.py` (token env/file); `tests/test_store_dsn_env.py` |
 | Secrets out of logs/artifacts | engine/backends never log headers or DSNs; artifacts carry response headers only (`serialization.py`) | `tests/contract/test_security_proofs.py::test_authenticated_crawl_logs_and_artifact_never_contain_secret` |
 | Robots handling | `src/crawler_cli/robots.py` (RFC-9309 matcher), `engine.py` (`respect_robots_txt`, `allowed_by_robots`, `skip_reason="robots_txt_disallow"`) | `tests/test_robots_introspection.py`, `tests/test_path_restrictions.py`, `tests/test_engine.py` |
@@ -106,7 +106,7 @@ All paths relative to the repo root.
 
 ## Security guarantees
 
-Proven upstream (aiohttp + curl_cffi backends):
+Proven upstream (aiohttp + curl_cffi backends; redirect scoping for Playwright is covered by its smoke tests):
 
 1. **argv hygiene** — every credential (basic password, bearer token, store
    DSNs, persistence DSN) has an env/file invocation path; nothing forces a

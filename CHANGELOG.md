@@ -13,11 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Read these before upgrading from 0.3.0.
 
-- **Private and local addresses are refused by default.** A crawl of
-  `localhost`, a private network or another non-public address is now denied.
-  In a trusted environment use `--destination-guard off`; otherwise pass a
-  `--scope-manifest` that sets `allow_private_network: true` together with
-  `--allow-private-network` (and preferably `--allow-network-cidr`).
+- **The default `aiohttp` backend now refuses `localhost`, private and other
+  non-public addresses.** In a trusted environment use
+  `--destination-guard off`; otherwise pass a `--scope-manifest` that sets
+  `allow_private_network: true` together with `--allow-private-network` (and
+  preferably `--allow-network-cidr`). `curl_cffi`, the Obscura fetch mode and
+  some browser redirects are not covered (see Security).
 - **The default User-Agent is now `canonicalbot/0.1`** (it was
   `crawler_cli/0.1`). `robots.txt` groups, firewall rules and allowlists that
   name the old value no longer match. Use `--custom-ua` to keep it.
@@ -32,8 +33,9 @@ Read these before upgrading from 0.3.0.
   dependency.
 - Custom headers and configured cookies are now limited in where a redirect can
   carry them (see Security).
-- Header names are case-insensitive: when a header is configured twice in any
-  letter case, the last one wins.
+- Header names are case-insensitive: when `--header` or `--headers-file`
+  repeats a header in any letter case, the last one wins. A lowercase
+  `authorization` header combined with bearer auth still sends both values.
 - A run started with 0.3.0 no longer matches its saved configuration, so
   `--resume` needs `--allow-run-config-mismatch`.
 - Crawls made with older versions can show run integrity as `partial` in
@@ -57,11 +59,13 @@ Read these before upgrading from 0.3.0.
 - `technical-audit` writes an evidence bundle for a stored crawl run,
   including an `audit-run-integrity` check that says whether the run is
   complete enough to trust. `--fetch-current-robots-sitemaps` also checks the
-  site's current `robots.txt` and sitemaps; nothing is fetched without it, and
+  site's current `robots.txt` and sitemaps; without it the site is not
+  contacted, and
   those two checks cannot pass unless run integrity passes.
 - `technical-audit-questions` answers a registry of audit questions (Q1-Q104)
   from that bundle and can publish the results to Google Sheets. Questions
-  without an automatic answer or enough evidence stay pending. Publishing needs
+  without an automatic answer or enough evidence are reported as pending or
+  needing validation. Publishing needs
   the new `google-sheets` extra.
 - `technical-audit-observations` adds evidence a crawl does not hold, including
   AI-crawler governance and `llms.txt`, Accept-Language behaviour and HSTS
@@ -74,25 +78,35 @@ Read these before upgrading from 0.3.0.
   backlink export to a run.
 - `exposure-inventory` inventories non-production hosts and error-template
   exposure for a site you are authorised to test. It requires a scope manifest.
-- `--scope-manifest PATH` declares and enforces what a run is authorised to
-  fetch: exact origins, path prefixes, methods and a time window. It records
-  your own attestation and is not proof of permission. Other options can narrow
-  it but not widen it, and a changed manifest blocks `--resume`.
+- `--scope-manifest PATH` declares what a run is authorised to fetch: exact
+  origins, path prefixes, methods and a time window. It records your own
+  attestation and is not proof of permission. Other options can narrow it but
+  not widen it, and a changed manifest blocks `--resume`. URLs outside it are
+  not queued or requested directly, but only `--destination-guard pinned` (or a
+  Portal policy) checks a redirect before following it. Other HTTP and browser
+  fetches request an out-of-scope redirect target and then discard the result.
+  Page resources loaded by a browser are not checked. The Obscura fetch mode
+  can only check the final URL of an HTML page, and browser fetches made to
+  get past a challenge or to discover rendered links are not rechecked.
 - `--header 'Name: Value'` (repeatable) and `--headers-file PATH` send your own
   request headers, such as Shopify Web Bot Auth signatures, to the first seed
-  host. Their values are registered with the secret scrubber. Of these headers,
-  only a `User-Agent` is also sent to `robots.txt` and matched against its
-  rules; it wins over `--custom-ua` and `--ua`.
+  host. Their values are registered with the secret scrubber. A `User-Agent`
+  given this way is also matched against `robots.txt` rules, and wins over
+  `--custom-ua` and `--ua`.
 - `--rate-limit N` sets the request rate (default 5 per second; `0` turns the
   limit off).
 - `--adaptive-rate` measures the site's response time first, then slows down on
   429, 503, `Retry-After` or slow responses.
 - `--discover-js-urls`, `--discover-css-urls` and `--discover-style-attributes`
-  list URLs found in JavaScript and CSS. `--render-discover` lists links and
-  requests that only appear after rendering. These are recorded, not crawled,
-  unless you pass one of the `--follow-*` options, and at most 50 such URLs per
-  host are queued by default. API, action and asset URLs are never crawled. New
-  reports show the results.
+  list URLs found in JavaScript and CSS, fetching linked scripts and
+  stylesheets to do so (not under `--portal-url-policy`).
+  `--render-discover` renders pages in a browser, which makes the page's own
+  requests, and lists links and requests that only appear then. The URLs found
+  are not added to the crawl unless you ask: `--follow-js-urls` and
+  `--follow-speculative-urls` add page-like JavaScript and CSS candidates (by
+  default at most 50 per host waiting at a time), and `--follow-rendered-links`
+  adds eligible links from the rendered page, never observed network requests.
+  New reports show the results.
 - New reports for images (`image-issues`, `image-issues-summary`, including
   non-integer width or height values), links
   (`internal-link-quality`, `tracking-parameter-links`, `internal-authority`,
@@ -122,12 +136,12 @@ Read these before upgrading from 0.3.0.
 
 ### Changed
 
-- `<a>` links to images, CSS, JavaScript, fonts and media are recorded but no
-  longer fetched as pages. `--follow-asset-links` restores the old behaviour.
+- `<a>` links to images, CSS, JavaScript, fonts and media (recognised by their
+  URL) are recorded but no longer fetched as pages. `--follow-asset-links` restores the old behaviour.
 - `indexability` leaves out responses that are not HTML.
 - `https://host` and `https://host/` are treated as one page.
-- `analytics-inventory`, `missing-analytics`, `missing-expected-id` and `cwv`
-  return a single `not_collected` row when the run did not collect that data.
+- `analytics-inventory`, `missing-analytics`, `missing-expected-id`, `cwv`
+  and `near-duplicates` return a single `not_collected` row when the run did not collect that data.
 - A `--csv-file` list crawl creates its own run, so its results can be
   reported.
 - On `curl_cffi`, the stored `set-cookie` header holds the first cookie only,
@@ -141,8 +155,9 @@ Read these before upgrading from 0.3.0.
 - With `--impersonate` and no `--custom-ua`, a blank User-Agent was sent. The
   impersonated browser's own User-Agent is now used.
 - A response that repeated a header lost all but one line on some backends, so
-  a later `X-Robots-Tag: noindex` could be missed. Every value is now kept and
-  each `X-Robots-Tag` line keeps its bot scope.
+  a later `X-Robots-Tag: noindex` could be missed. Repeated list headers are now
+  kept and each `X-Robots-Tag` line keeps its bot scope. Single-value headers
+  such as `Content-Type` and `Location` keep the first value.
 - `curl_cffi` now records every redirect hop, so a 301 is no longer stored as
   a 200.
 - `curl_cffi` now reads headers regardless of letter case, so it decodes the
@@ -152,7 +167,7 @@ Read these before upgrading from 0.3.0.
   part.
 - `--js` crawls fetch sitemaps as plain HTTP, not as the browser's rendering of
   them.
-- `--cookie` values are now sent on `--js` crawls.
+- `--cookie` values are now sent to the crawled site on `--js` crawls.
 - Authenticated `--js` crawls now report the real final URL after a redirect.
 - Crawling through your own browser over CDP no longer adds the cookies and
   Web Vitals script again each time the browser context would be recycled.
@@ -162,20 +177,29 @@ Read these before upgrading from 0.3.0.
 
 ### Security
 
-- Custom headers follow a redirect only within the registrable domain first
-  requested, and never from HTTPS to HTTP. `Authorization`,
-  `Proxy-Authorization` and `Cookie` headers go only to the exact origin.
+- Your custom headers follow a redirect only within the registrable domain
+  first requested, and never from HTTPS to HTTP. `User-Agent` is the exception:
+  it is kept on redirects. `Authorization`, `Proxy-Authorization` and `Cookie`
+  headers that you set go only to the exact origin.
+- **Known gap:** with the default destination guard, and on browser crawls,
+  `robots.txt` requests carry your `--header` values, cookies and credentials
+  as page requests do (within the same host and redirect limits).
 - Cookies without a domain (`--cookie`) follow a redirect under the same
   domain and HTTPS rule. When several configured cookies share a name, only the
   most specific one is sent.
 - Response headers in saved artifacts and streamed JSONL are redacted,
   including `Set-Cookie`. This covers headers only: URLs in artifacts are
   stored as crawled and may contain tokens.
-- A destination-address guard is on by default (`--destination-guard resolver`;
-  `pinned` is stricter). It covers the aiohttp backend. Browser crawls filter
-  requests by URL but cannot check the address a hostname resolves to, and
-  `curl_cffi` and Obscura are not guarded. With a proxy, only literal IP
-  addresses are checked.
+- A destination-address guard is on by default for the `aiohttp` backend
+  (`--destination-guard resolver`; `pinned` is stricter). With a proxy, it
+  checks only literal IP addresses. Not covered:
+  - `curl_cffi` (including `--impersonate`) and the Obscura fetch mode are not
+    guarded.
+  - Browser crawls filter requests by URL but cannot check the address a
+    hostname resolves to.
+  - Browser redirects are checked only when auth, cookies or a header other
+    than `User-Agent` is configured. Otherwise a redirect can reach a private
+    address.
 - Sitemaps that contain a DTD are rejected.
 
 ## [0.3.0] - 2026-08-10

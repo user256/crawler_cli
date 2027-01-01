@@ -268,14 +268,17 @@ take the same secret sources as passwords — `--auth-token-env VAR` /
 of the three token sources). Credentials apply to the configured site only:
 they are stripped on cross-origin redirects and, with `AuthConfig.domain`
 scoping, never sent to other hosts (proven in
-`tests/contract/test_security_proofs.py`; the Playwright backend is excluded
-until ticket 129).
+`tests/contract/test_security_proofs.py`, and for the browser backend in
+`tests/test_playwright_smoke.py`).
 
 Pre-issued static headers go through the same scoping. `--header 'Name: Value'`
 (repeatable) and `--headers-file PATH` (a JSON object or `Name: Value` lines,
-`#` comments allowed) send them only on requests to the primary seed host and
-never to `robots.txt` (except a `User-Agent`, which is also sent there and
-matched against its rules); the values are registered with the secret scrubber. A
+`#` comments allowed) send them only on requests to the primary seed host; a
+`User-Agent` is also matched against `robots.txt` rules. That host's
+`robots.txt` request carries these headers, cookies and credentials too under
+the default destination guard and on browser crawls; only
+`--destination-guard pinned`, a Portal policy, or `off` without a browser
+leaves them out. The values are registered with the secret scrubber. A
 redirect from such a request keeps them while it stays within the registrable
 domain first requested (apex to `www`, say) and drops them for any other domain
 or a fall from https to http. `Authorization`, `Proxy-Authorization` and
@@ -1003,6 +1006,12 @@ for example `--allow-network-cidr 127.0.0.0/8`; omitting CIDRs permits all
 RFC1918 and IPv6 ULA ranges but still does not permit metadata/link-local
 addresses.
 
+The guard does not cover everything. `curl_cffi` (including `--impersonate`)
+and the Obscura fetch mode are not guarded. With a proxy only literal IP
+addresses are checked. Browser crawls filter requests by URL but cannot check
+what a hostname resolves to, and check redirect hops only when auth, cookies or
+a header other than `User-Agent` is configured.
+
 Ordinary public technical-SEO crawling does not require a manifest.
 For work where the declared scope needs to be recorded and enforced, pass
 `--scope-manifest PATH` with a `crawler-cli/scope-manifest/1` JSON document:
@@ -1028,11 +1037,18 @@ For work where the declared scope needs to be recorded and enforced, pass
   authorise a subdomain, and version 1 has no wildcards.
 - The UTC validity window is mandatory and is checked before any DNS or HTTP
   activity, so an expired or not-yet-valid manifest stops the run at startup.
-- One compiled predicate governs every URL class: seeds, discovered anchors,
-  hreflang targets, sitemap documents, sitemap locs, robots.txt, redirect hops,
-  and generated probes. A refusal is reported as
-  `scope_manifest_denied:<reason>`, never as an HTTP failure, because no request
-  was made.
+- One compiled predicate decides seeds, discovered anchors, hreflang targets,
+  sitemap documents, sitemap locs, robots.txt, redirect hops and generated
+  probes. A refusal is reported as `scope_manifest_denied:<reason>`, never as an
+  HTTP failure. A URL refused directly is not requested.
+- Redirects differ by path. Only `--destination-guard pinned` and a Portal
+  policy check a hop before requesting it. The default `aiohttp` path,
+  `curl_cffi` and the browser request the out-of-scope target and then discard
+  the result. The Obscura fetch mode can only check the final URL of an HTML
+  page. With `--destination-guard off` and no browser, `robots.txt` redirects
+  are not checked at all.
+- Page resources loaded by a browser, and browser fetches made to get past a
+  challenge or to discover rendered links, are not checked after the first URL.
 - `--allowed-hosts`, `--offsite`, `--path-restriction`, and `--path-exclude` may
   narrow the manifest; an option that would widen it fails at startup.
 - `--ignore-robots` needs both `allow_ignore_robots` in the manifest and the
