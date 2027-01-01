@@ -659,6 +659,26 @@ crawler-cli technical-audit --postgres-dsn ... --crawl-run-id crawl-20260716-a \
   --out ./audit-evidence/technical-audit.json
 ```
 
+`audit-run-integrity` is computed from the stored run alone: a run that was
+resumed, reached its page limit, left frontier URLs unfinished, recorded fetch,
+persistence, truncation or challenge errors, ended any URL on a 304, 408, 429, 5xx or no status
+(examples are listed), was refused (401/403) on every response, holds unparsed
+HTML or an unlabelled body, or has an end-of-crawl record that is absent or
+incomplete (including runs crawled before ticket 430) is reported as `partial`,
+never as a pass. 404 and 410 are valid answers (labelled or not), and other file types need no
+parsing. URLs that robots.txt blocked do not stop a pass, in open or list runs;
+their number is always stated. Question
+Q26 is not answered Healthy unless this check passes.
+
+`technical-audit` makes no network requests by default. Add
+`--fetch-current-robots-sitemaps` to collect `robots-controls` and
+`sitemap-integrity` from the current robots.txt, sitemaps and a bounded sample
+of sitemap URLs (`--current-max-sitemaps`, `--current-max-sitemap-urls`,
+`--current-max-live-samples`; a run crawled under a scope manifest also needs
+`--scope-manifest`). Anything that could not be fetched or compared is reported
+as `partial` or `unavailable`. `url-host-and-variants` is not collected here:
+it is answered by `technical-audit-observations` and the question runner.
+
 The bundle answers the audit template's Questions tab through
 `technical-audit-questions`. Evidence a stored crawl cannot hold (rendered
 pages, active probes, supplied Search Console records) reaches the runner as an

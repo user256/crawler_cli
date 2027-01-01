@@ -201,8 +201,8 @@
       "description": "{affected_count} URL variants in run {run_id} resolve inconsistently: http and https, www and non-www, trailing-slash and non-slash, or upper- and lower-case paths return different outcomes, or more than one variant returns 200 for the same content. Each live variant is a duplicate that splits signals and wastes crawl budget.\n\nSee the {evidence_tab} tab for each probed variant and its response.\n\nExamples:\n{sample_urls}",
       "suggested_solution": "Choose one canonical form (https, one host, one slash convention, lower-case paths) and 301 every other variant to it in a single hop at the edge or web server. Make internal links use the canonical form directly.",
       "acceptance_criteria": "- Every non-canonical variant in the {evidence_tab} tab returns a single 301 to the canonical URL.\n- The canonical URL returns 200 with a self-referencing canonical tag.\n- Internal links use the canonical form only.",
-      "how_to_replicate": "Run the audit with `--probe-url-variants` and open the {evidence_tab} tab. Confirm with `curl -sI` against each variant.",
-      "notes": "Variant probes are synthetic requests made on the audit date and are bounded by --variant-max-probes."
+      "how_to_replicate": "Collect URL-variant probe evidence with `crawler-cli technical-audit-observations`, then answer it with `crawler-cli technical-audit-questions --observations`. Confirm with `curl -sI` against each variant.",
+      "notes": "Variant probes are synthetic requests made on the audit date and are bounded."
     },
     "nonproduction-https": {
       "unit": "URLs",

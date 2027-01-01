@@ -17,6 +17,7 @@ from typing import cast
 from .indexability import directive_conflicts
 from .models import RobotsDirectiveEvidence
 from .schema import JSON_LD_PARSER_MODE, _PARSER
+from .technical_audit_run_checks import RunCheck, current_site_checks, run_integrity
 
 
 TECHNICAL_AUDIT_SCHEMA_VERSION = "crawler-cli/technical-audit/3"
@@ -51,6 +52,7 @@ TECHNICAL_AUDIT_REPORTS = (
     "empty-anchor-links",
     "inventory-interactions",
     "supplied-search-evidence",
+    "current-site-files",
 )
 
 # This is the code representation of the table in
@@ -370,6 +372,10 @@ TECHNICAL_AUDIT_CHECK_CONTRACT = (
 )
 
 _IMPLEMENTED_CHECK_REPORTS = {
+    # Computed from run_context rather than a saved report.
+    "audit-run-integrity": (),
+    "robots-controls": ("current-site-files",),
+    "sitemap-integrity": ("current-site-files",),
     "indexability-segmentation": ("indexability", "stored-html"),
     "internal-link-targets": ("internal-link-quality",),
     "orphan-candidates": ("orphans",),
@@ -766,7 +772,14 @@ def build_technical_audit(
         ),
     )
 
-    checks = _complete_contract_checks(detector_checks, source_coverage)
+    site_checks = current_site_checks(rows["current-site-files"] if "current-site-files" in reports else None)
+    run_level = {"audit-run-integrity": run_integrity(crawl_run_id, context), **site_checks}
+    integrity = run_level["audit-run-integrity"].status
+    run_level_checks = tuple(
+        _run_level_check(identifier, result, completion_state, integrity) for identifier, result in run_level.items()
+    )
+
+    checks = _complete_contract_checks((*detector_checks, *run_level_checks), source_coverage)
     if source_coverage["indexability"]["available"]:
         _record_parity_coverage(checks, eligible_rows, indexability_tested)
 
@@ -989,6 +1002,52 @@ def _record_parity_coverage(
         )
 
 
+def _run_level_check(identifier: str, result: RunCheck, completion_state: str, integrity: str) -> dict[str, object]:
+    """Shape a run-level outcome like every other check, keeping its own status."""
+
+    status = result.status
+    coverage_state = result.coverage_state
+    interpretation = result.interpretation
+    if status == "pass" and not result.denominator:
+        # An empty tested population is not evidence that the control passed.
+        status = "unavailable"
+        coverage_state = "unavailable"
+    if identifier != "audit-run-integrity" and status != "unavailable" and integrity != "pass":
+        # Current site files are only consistent with a run that is itself whole.
+        coverage_state = completion_state if completion_state != "complete" else "partial"
+        interpretation += " The crawl run did not pass audit-run-integrity, so this cannot pass."
+        if status == "pass":
+            status = "partial"
+    check = _check(
+        identifier,
+        identifier,
+        identifier,
+        result.evidence,
+        status,
+        interpretation,
+        available=status != "unavailable",
+        denominator=result.denominator,
+        completion_state=coverage_state,
+        qualification=result.qualification,
+        verified_evidence=result.verified_evidence,
+    )
+    check["status"] = status
+    if result.tested is not None and status != "unavailable":
+        check["tested_count"] = result.tested
+    return check
+
+
+# Controls this command does not collect, with the commands that answer them.
+_ANSWERED_ELSEWHERE = {
+    "url-host-and-variants": (
+        "Not collected by technical-audit. URL-variant probe evidence is written by "
+        "`crawler-cli technical-audit-observations` and answered by "
+        "`crawler-cli technical-audit-questions --observations ...`.",
+        "answered_by_question_runner: technical-audit-observations, technical-audit-questions",
+    ),
+}
+
+
 def _complete_contract_checks(
     detector_checks: Sequence[Mapping[str, object]],
     source_coverage: Mapping[str, Mapping[str, object]],
@@ -1027,17 +1086,24 @@ def _complete_contract_checks(
 def _unavailable_contract_check(contract: Mapping[str, str]) -> dict[str, object]:
     """Describe absent collection without replacing it with an empty pass."""
 
+    interpretation, qualification = _ANSWERED_ELSEWHERE.get(
+        contract["id"],
+        (
+            "The deterministic collector for this control did not run.",
+            f"missing_required_evidence: {contract['required_evidence']}",
+        ),
+    )
     return _check(
         contract["id"],
         contract["title"],
         contract["detail_sheet"],
         [],
         "finding",
-        "The deterministic collector for this control did not run.",
+        interpretation,
         available=False,
         denominator=None,
         completion_state="unavailable",
-        qualification=f"missing_required_evidence: {contract['required_evidence']}",
+        qualification=qualification,
     )
 
 
@@ -1045,12 +1111,14 @@ def _input_provenance(
     identifier: str,
     source_coverage: Mapping[str, Mapping[str, object]],
 ) -> list[dict[str, object]]:
+    if identifier == "audit-run-integrity":
+        return [{"kind": "run_context"}]
     report_names = _IMPLEMENTED_CHECK_REPORTS.get(identifier, ())
     if not report_names:
         return []
     return [
         {
-            "kind": "saved_run_report",
+            "kind": "current_site_fetch" if report_name == "current-site-files" else "saved_run_report",
             "report": report_name,
             "available": source_coverage[report_name]["available"],
             "source_digest_sha256": source_coverage[report_name]["source_digest_sha256"],

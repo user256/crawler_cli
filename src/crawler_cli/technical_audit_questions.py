@@ -802,7 +802,19 @@ def _run_gate(audit: Json, question: Json, profile: object) -> Evidence:
         count = _int_or_none(context.get(key))
         if count and html and count / html > limit:
             fail(label, f"{count:,} of {html:,}", f"<= {limit:.0%}")
-    return Evidence(rows=failures, denominator=1, denominator_unit="runs")
+    integrity = _check(audit, "audit-run-integrity")
+    if integrity is not None and integrity.get("status") == "pass":
+        return Evidence(rows=failures, denominator=1, denominator_unit="runs")
+    # The thresholds above tolerate some gaps; a run that did not pass integrity is not Healthy.
+    reasons = [
+        str(row.get("condition")) for row in (integrity or {}).get("evidence", []) or [] if isinstance(row, Mapping)
+    ]
+    note = (
+        "audit-run-integrity did not pass: " + "; ".join(reasons)
+        if reasons
+        else "This audit holds no passing audit-run-integrity result; regenerate it."
+    )
+    return Evidence(rows=failures, denominator=1, denominator_unit="runs", scope_complete=False, note=note)
 
 
 _MIN_DRIFT_SAMPLES = 20

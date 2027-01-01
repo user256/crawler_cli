@@ -15,6 +15,7 @@ import sys
 import time
 import zlib
 from abc import ABC, abstractmethod
+from email.message import Message
 from typing import Any
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -281,9 +282,40 @@ async def _capture_render_image_layout(page) -> tuple[list[dict[str, object]], d
     }
 
 
+# RFC 9309 §2.5: crawlers must parse at least 500 KiB of robots.txt.
+_ROBOTS_MIN_BYTES = 500 * 1024
+
+_FETCH_PURPOSE: ContextVar[str] = ContextVar("crawler_fetch_purpose", default="initial")
+
+
+@contextlib.contextmanager
+def fetch_purpose(purpose: str):
+    """Tell every backend what the fetches inside this block are for.
+
+    robots.txt and sitemaps are parsed, and servers often label them as binary,
+    so they are read up to the full response limit instead of being sniffed.
+    """
+    token = _FETCH_PURPOSE.set(purpose)
+    try:
+        yield
+    finally:
+        _FETCH_PURPOSE.reset(token)
+
+
+def _response_cap(config: CrawlConfig) -> int:
+    if _FETCH_PURPOSE.get() == "robots":
+        return max(config.max_response_bytes, _ROBOTS_MIN_BYTES)
+    return config.max_response_bytes
+
+
+def _sniffs(content_type: str | None, response_cap: int) -> bool:
+    """Whether the binary sniff, not the configured limit, is what bounds this body."""
+    return response_cap > _SNIFF_BYTES and _is_skippable_content_type(content_type)
+
+
 def _is_skippable_content_type(content_type: str | None) -> bool:
     """Return True if the content-type is clearly non-HTML/XML and need not be fully read."""
-    if not content_type:
+    if not content_type or _FETCH_PURPOSE.get() in ("robots", "sitemap"):
         return False
     ct_lower = content_type.lower().split(";", 1)[0].strip()
     return any(ct_lower.startswith(skip) for skip in _SKIP_CONTENT_TYPES)
@@ -519,12 +551,12 @@ def _basic_auth(config: CrawlConfig, url: str):
 
 
 def _decode_body(body: bytes, content_type: str | None) -> str:
-    charset = "utf-8"
-    if content_type and "charset=" in content_type.lower():
-        charset = content_type.split("charset=", 1)[1].split(";", 1)[0].strip()
+    # Parameter names are case-insensitive and values may be quoted.
+    header = Message()
+    header["content-type"] = content_type or ""
     try:
-        return body.decode(charset, errors="replace")
-    except LookupError:
+        return body.decode(header.get_content_charset() or "utf-8", errors="replace")
+    except (LookupError, ValueError):
         return body.decode("utf-8", errors="replace")
 
 
@@ -717,7 +749,7 @@ async def _read_budgeted_body(
     parsing/hashing. A budget hit is a partial terminal response, not an
     uncaught worker exception.
     """
-    cap = min(max_response_bytes, _SNIFF_BYTES) if _is_skippable_content_type(content_type) else max_response_bytes
+    cap = _SNIFF_BYTES if _sniffs(content_type, max_response_bytes) else max_response_bytes
     decoder = _WireBodyDecoder(response.headers.get("Content-Encoding"))
     if not decoder.supported:
         # A composite encoding needs reverse-order decoding and an unknown one
@@ -925,7 +957,8 @@ class FetchBackend(ABC):
         """
         if self.config.portal_connection_policy is not None:
             raise PortalPolicyError("This backend cannot enforce the Portal connection policy")
-        return await self.fetch_resilient(url)
+        with fetch_purpose(purpose):
+            return await self.fetch_resilient(url)
 
     async def close(self) -> None:
         return None
@@ -1086,26 +1119,25 @@ class AiohttpBackend(FetchBackend):
             ttfb = time.monotonic() - started
             header_map = dict(response.headers)
             ct = header_map.get("Content-Type")
-            cap = self.config.max_response_bytes
+            cap = _response_cap(self.config)
+            sniff = _sniffs(ct, cap)
+            if sniff:
+                cap = _SNIFF_BYTES
             truncated = False
-
-            if _is_skippable_content_type(ct):
-                # Non-parseable type: read only a small sniff buffer.
-                body = await response.content.read(_SNIFF_BYTES)
-            else:
-                # Stream in chunks, stopping as soon as we hit the cap.
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.content.iter_chunked(65536):
-                    remaining = cap - total
-                    if len(chunk) >= remaining:
-                        chunks.append(chunk[:remaining])
-                        total += remaining
-                        truncated = True
-                        break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                body = b"".join(chunks)
+            # Stream in chunks, stopping as soon as we hit the cap.
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in response.content.iter_chunked(65536):
+                remaining = cap - total
+                # A sniff that ends exactly at the cap has left nothing behind.
+                if len(chunk) > remaining or (len(chunk) == remaining and not sniff):
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                    truncated = True
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            body = b"".join(chunks)
 
             elapsed = time.monotonic() - started
             # aiohttp keeps each redirect response in ``history`` (ticket 122).
@@ -1120,6 +1152,7 @@ class AiohttpBackend(FetchBackend):
                 ttfb_seconds=ttfb,
                 elapsed_seconds=elapsed,
                 body_truncated=truncated,
+                body_sniffed=sniff and truncated,
                 redirect_chain=redirect_chain,
             )
         except Exception:
@@ -1133,6 +1166,10 @@ class AiohttpBackend(FetchBackend):
 
     async def fetch_for_purpose(self, url: str, purpose: ConnectionPurpose) -> FetchResponse:
         """Fetch through a connection policy, following redirects manually."""
+        with fetch_purpose(purpose):
+            return await self._fetch_through_policy(url, purpose)
+
+    async def _fetch_through_policy(self, url: str, purpose: ConnectionPurpose) -> FetchResponse:
         policy: PortalConnectionPolicy | None = self.config.portal_connection_policy
         if policy is None and self.config.destination_guard == "pinned":
             # The strict tier reuses this loop rather than growing a second
@@ -1220,7 +1257,7 @@ class AiohttpBackend(FetchBackend):
                         response,
                         budget=self._run_budget,
                         reservation=reservation,
-                        max_response_bytes=self.config.max_response_bytes,
+                        max_response_bytes=_response_cap(self.config),
                         content_type=ct,
                     )
                     elapsed = time.monotonic() - started
@@ -1235,6 +1272,8 @@ class AiohttpBackend(FetchBackend):
                             ttfb_seconds=ttfb,
                             elapsed_seconds=elapsed,
                             body_truncated=truncated,
+                            body_sniffed=truncation_reason == "max_response_bytes"
+                            and _sniffs(ct, _response_cap(self.config)),
                             wire_bytes=wire_bytes,
                             decoded_bytes=decoded_bytes,
                             accounted_bytes=max(wire_bytes, decoded_bytes),
@@ -1394,7 +1433,7 @@ class CurlCffiBackend(FetchBackend):
 
     async def fetch(self, url: str) -> FetchResponse:
         session = await self._get_session()
-        cap = self.config.max_response_bytes
+        cap = _response_cap(self.config)
         started = time.monotonic()
         # Stream the response so we can record time-to-first-byte (the moment
         # the first body chunk arrives) without relying on curl's
@@ -1430,25 +1469,23 @@ class CurlCffiBackend(FetchBackend):
             raise TooManyRedirects(f"Too many redirects while fetching {url!r}")
         try:
             header_map = dict(response.headers)
-            ct = header_map.get("Content-Type")
+            # curl_cffi lowercases header names.
+            ct = next((value for name, value in header_map.items() if name.lower() == "content-type"), None)
             ttfb: float | None = None
             truncated = False
             chunks: list[bytes] = []
             total = 0
-            skippable = _is_skippable_content_type(ct)
+            sniff = _sniffs(ct, cap)
+            if sniff:
+                cap = _SNIFF_BYTES
             async for chunk in response.aiter_content():
                 if ttfb is None:
                     ttfb = time.monotonic() - started
                 if not chunk:
                     continue
-                if skippable:
-                    # Non-parseable type: keep only a small sniff buffer, then
-                    # stop pulling the rest of the payload.
-                    chunks.append(chunk[:_SNIFF_BYTES])
-                    truncated = total + len(chunk) > _SNIFF_BYTES
-                    break
                 remaining = cap - total
-                if len(chunk) >= remaining:
+                # A sniff that ends exactly at the cap has left nothing behind.
+                if len(chunk) > remaining or (len(chunk) == remaining and not sniff):
                     chunks.append(chunk[:remaining])
                     total += remaining
                     truncated = True
@@ -1474,6 +1511,7 @@ class CurlCffiBackend(FetchBackend):
             ttfb_seconds=ttfb,
             elapsed_seconds=elapsed,
             body_truncated=truncated,
+            body_sniffed=sniff and truncated,
             redirect_chain=redirect_chain,
         )
 

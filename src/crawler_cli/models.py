@@ -69,7 +69,9 @@ class FetchResponse:
     elapsed_seconds: float | None = None
     """Total fetch duration: request send → full body received (ticket 029)."""
     body_truncated: bool = False
-    """True when the response body was capped at max_response_bytes during streaming."""
+    """True when the body was capped, by max_response_bytes or the binary sniff, during streaming."""
+    body_sniffed: bool = False
+    """The cap was the binary sniff: the rest of a non-parseable type was deliberately left unread."""
     wire_bytes: int = 0
     """Raw HTTP transfer bytes read, before Content-Encoding decoding."""
     decoded_bytes: int = 0

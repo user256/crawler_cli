@@ -72,12 +72,37 @@ def _context(**overrides: object) -> dict[str, object]:
         "unparsed_html_count": 0,
         "challenged_count": 0,
         "rate_limited_count": 0,
+        "error_response_count": 0,
+        "refused_count": 0,
         "ttfb_sample_count": 100,
         "ttfb_early_median_ms": 120.0,
         "ttfb_late_median_ms": 130.0,
         "frontier_pending": 0,
         "seed_hosts": ["example.com"],
         "created_at": "2026-10-01T00:00:00",
+        "updated_at": "2026-10-01T01:00:00",
+        "run_id": "run-1",
+        "mode": "open",
+        "seed_count": 1,
+        "snapshot_count": 100,
+        "extraction_state_unknown_html_count": 0,
+        "frontier_queued": 0,
+        "frontier_done": 100,
+        "unfetched_url_count": 0,
+        "crawl_record": {
+            "max_urls": 0,
+            "resume": False,
+            "crawl_run_status": "complete",
+            "interrupted": False,
+            "budget_stop_reason": None,
+            "blocked_count": 0,
+            "persist_error_count": 0,
+            "frontier_mark_done_error_count": 0,
+            "refresh_skipped_count": 0,
+            "speculative_capped_count": 0,
+            "enqueue_error_count": 0,
+            "truncated_body_count": 0,
+        },
     }
     context.update(overrides)
     return context
@@ -532,3 +557,16 @@ def test_unit_label_uses_singular_for_one() -> None:
     assert unit_label(2, "host-agent policies") == "2 host-agent policies"
     assert unit_label(1, "URLs") == "1 URL" and unit_label(1, "URL families") == "1 URL family"
     assert unit_label(1, "user agents") == "1 user agent" and unit_label(1_200, "pages") == "1,200 pages"
+
+
+def test_run_gate_is_not_healthy_when_run_integrity_did_not_pass() -> None:
+    registry = load_question_registry()
+    assert _by_id(answer_questions(_audit(), registry))["Q26"]["status"] == "Healthy"
+    resumed = _audit(crawl_record={**_context()["crawl_record"], "resume": True})
+    unfetched = _audit(unfetched_url_count=1)
+    old_audit = _audit()
+    old_audit["checks"] = [check for check in old_audit["checks"] if check["id"] != "audit-run-integrity"]
+    for audit in (resumed, unfetched, old_audit):
+        answer = _by_id(answer_questions(audit, registry))["Q26"]
+        assert answer["status"] == "Needs validation" and answer["ticket"] is False
+        assert any("audit-run-integrity" in str(note) for note in answer["notes"])

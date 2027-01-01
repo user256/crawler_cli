@@ -145,6 +145,11 @@ the verification procedure records the required forward confirmation.
 
 ### Robots and sitemaps
 
+`technical-audit` fetches these only with `--fetch-current-robots-sitemaps`;
+without it `robots-controls` and `sitemap-integrity` stay `unavailable`.
+`audit-run-integrity` needs no flag, and `url-host-and-variants` is answered by
+`technical-audit-observations` with `technical-audit-questions`.
+
 Keep robots.txt and each sitemap document as current-site evidence. Check
 declared sitemap URLs, parser results, status, scope, recursion, duplicate URL
 entries, `lastmod` plausibility, and XML hreflang extensions. Do not treat a

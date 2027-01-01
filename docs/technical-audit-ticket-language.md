@@ -398,11 +398,11 @@ Overview only, never a ticket.
 
 **How to Replicate**
 
-> Run the audit with `--probe-url-variants` and open the {evidence_tab} tab. Confirm with `curl -sI` against each variant.
+> Collect URL-variant probe evidence with `crawler-cli technical-audit-observations`, then answer it with `crawler-cli technical-audit-questions --observations`. Confirm with `curl -sI` against each variant.
 
 **Notes / Documentation**
 
-> Variant probes are synthetic requests made on the audit date and are bounded by --variant-max-probes.
+> Variant probes are synthetic requests made on the audit date and are bounded.
 
 ### `nonproduction-https`
 
