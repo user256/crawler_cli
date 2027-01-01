@@ -15,7 +15,6 @@ import pytest_asyncio
 from aiohttp import web
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
-from playwright.async_api._generated import BrowserType
 
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.auth import AuthConfig
@@ -317,14 +316,18 @@ HOSTS = ("site.test", "www.site.test", "other.test")
 async def _engine_for(config: CrawlConfig, port: int, monkeypatch) -> CrawlEngine:
     """An engine whose requests for ``HOSTS`` reach the fixture, on every backend."""
     _local_names(monkeypatch)
-    rules = ", ".join(f"MAP {host} 127.0.0.1" for host in HOSTS)
-    launch = BrowserType.launch
+    if config.backend == "playwright":
+        # Imported here: the unit-test jobs run without the browser extra.
+        from playwright.async_api._generated import BrowserType
 
-    async def mapped_launch(self, *args, **kwargs):
-        kwargs["args"] = [*kwargs.get("args", []), f"--host-resolver-rules={rules}"]
-        return await launch(self, *args, **kwargs)
+        rules = ", ".join(f"MAP {host} 127.0.0.1" for host in HOSTS)
+        launch = BrowserType.launch
 
-    monkeypatch.setattr(BrowserType, "launch", mapped_launch)
+        async def mapped_launch(self, *args, **kwargs):
+            kwargs["args"] = [*kwargs.get("args", []), f"--host-resolver-rules={rules}"]
+            return await launch(self, *args, **kwargs)
+
+        monkeypatch.setattr(BrowserType, "launch", mapped_launch)
     resolve = [f"{host}:{port}:127.0.0.1" for host in HOSTS]
     original = AsyncSession.__init__
 
