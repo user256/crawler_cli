@@ -15,10 +15,18 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .audit_observations import collection
-from .audit_probes import ProbeInputError, _population, _unread, probe_url
+from .audit_probes import (
+    MAX_REDIRECT_HOPS,
+    REFUSED_STATES,
+    ProbeInputError,
+    _population,
+    _REDIRECTS,
+    _unread,
+    probe_url,
+)
 from .hashing import main_content_text
 from .redaction import redact_url_without_digest
 from .technical_audit_observed_answers import _path_family, _template_name
@@ -26,6 +34,8 @@ from .technical_audit_observed_answers import _path_family, _template_name
 MAX_RENDER_PAGES = 50
 MOBILE_VIEWPORT = (390, 844)
 _MAX_LISTED_URLS = 20
+# A popup is a second top-level page that no check or measurement covers.
+_NO_POPUPS_SCRIPT = "window.open = () => null;"
 
 _LCP_SCRIPT = """
 (() => {
@@ -116,11 +126,19 @@ class PageProbe:
 
     ``PlaywrightBackend.page_probe`` calls :meth:`attach` before navigating and
     :meth:`collect` once the page has settled. Pages are rendered one at a time.
+
+    One navigation is allowed to leave the browser per render: the URL the
+    engine admitted. A server, meta-refresh or script redirect is held back and
+    reported in ``next_url``, so the caller checks it before it is requested.
     """
 
     def __init__(self, *, mobile: bool) -> None:
         self.mobile = mobile
-        self.context_options: dict[str, object] = {"is_mobile": True, "has_touch": True} if mobile else {}
+        # A service worker would answer navigations without passing the route handler.
+        self.context_options: dict[str, object] = {"service_workers": "block"}
+        if mobile:
+            self.context_options.update(is_mobile=True, has_touch=True)
+        self._page: Any = None
         self.data: dict[str, Any] | None = None
         self._api_requests = 0
         self._uncacheable: dict[str, None] = {}
@@ -128,17 +146,62 @@ class PageProbe:
 
     def reset(self) -> None:
         self.data = None
+        self.next_url: str | None = None
+        self.refused_navigation: str | None = None
+        self._navigated = False
         self._api_requests = 0
         self._uncacheable = {}
         self._fonts = []
 
     async def attach(self, page: Any) -> None:
         self.reset()
+        self._page = page
+        # Context level, so a popup's first request is seen as well.
+        await page.context.unroute("**/*", self.route)
+        await page.context.route("**/*", self.route)
+        await page.add_init_script(_NO_POPUPS_SCRIPT)
         if self.mobile:
             return
         await page.add_init_script(_LCP_SCRIPT)
         page.on("request", self.on_request)
         page.on("response", self.on_response)
+
+    async def route(self, route: Any, request: Any) -> None:
+        """Hold every top-level navigation except the admitted first one."""
+        if not request.is_navigation_request():
+            await route.fallback()
+            return
+        try:
+            frame = request.frame
+            popup = frame.page != self._page
+        except Exception:
+            frame, popup = None, True
+        if not popup and frame.parent_frame is not None:
+            await route.fallback()
+            return
+        # 204 leaves the current document in place.
+        if popup:
+            await route.fulfill(status=204)
+        elif request.method != "GET":
+            self.refused_navigation = f"{request.method} navigation"
+            await route.fulfill(status=204)
+        elif self._navigated:
+            self.next_url = self.next_url or str(request.url)
+            await route.fulfill(status=204)
+        else:
+            self._navigated = True
+            try:
+                response = await route.fetch(max_redirects=0)
+            except Exception:
+                await route.abort("failed")
+                return
+            location = response.headers.get("location")
+            if response.status in _REDIRECTS and location:
+                # The browser would follow a 3xx without calling this handler again.
+                self.next_url = urljoin(str(request.url), location)
+                await route.fulfill(status=200, content_type="text/html", body="<!doctype html>")
+            else:
+                await route.fulfill(response=response)
 
     def on_request(self, request: Any) -> None:
         if request.resource_type in {"xhr", "fetch"}:
@@ -210,8 +273,20 @@ def select_render_pages(
 
 
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
-    probe.reset()
-    fetch = await probe_url(engine, url, follow=True)
+    """Render *url*, admitting each redirect as a fresh guarded navigation."""
+    current = url
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        probe.reset()
+        fetch = await probe_url(engine, current)
+        if probe.refused_navigation:
+            return "redirect_refused", probe.refused_navigation, None
+        if probe.next_url is None:
+            break
+        current = probe.next_url
+    else:
+        return "capped", "redirect_hop_limit", None
+    if hop and fetch.state in REFUSED_STATES:
+        return "redirect_refused", f"{fetch.state}: {fetch.reason}", None
     if not fetch.answered:
         return fetch.state, fetch.reason, fetch.result
     if not 200 <= fetch.result.status < 300:
@@ -260,9 +335,15 @@ async def collect_render_observations(
             record["reason"] = reason
             continue
         assert probe.data is not None
+        if result.final_url != url:
+            record["final_url"] = redact_url_without_digest(result.final_url)
         if probe.mobile:
             record.update(probe.data)
-            if result.render_raw_html and not result.render_baseline_truncated and result.raw_html:
+            if result.render_raw_html is None or result.raw_html is None:
+                record.update(state="inconclusive", reason="raw_baseline_unavailable")
+            elif result.render_baseline_truncated or result.body_truncated:
+                record.update(state="inconclusive", reason="raw_baseline_truncated")
+            else:
                 record["raw_primary_words"] = len(main_content_text(result.render_raw_html).split())
                 record["rendered_primary_words"] = len(main_content_text(result.raw_html).split())
         else:

@@ -100,20 +100,36 @@ its `protected_content_marker`. A 200 that asks for a password and lacks the
 marker is denied. Any other 200, including a login page with no marker to
 compare against, is `inconclusive`.
 
+Redirects are never left to the backend or browser. Each hop is a new request
+with the same scope, destination, robots, delay and circuit-breaker checks as
+the first one, including the hops of a redirected robots.txt. A hop that may not
+be requested is recorded as `redirect_refused` with the reason; more than 10
+hops is `capped`. In a render this covers HTTP, meta-refresh and script
+navigations of the top-level page; popups are blocked. Iframes and subresources
+get the destination guard only, as in `crawl`.
+
 Every record has a `state`. Only `answered` records carry the fields the
 answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
-`server_error`, `http_error` (renders only), `robots_disallowed`,
+`server_error`, `http_error` (renders only), `redirect_refused`, `robots_disallowed`,
 `robots_unavailable`, `timeout` (including a render that never settled),
 `transport_error`, `destination_denied`, `out_of_scope`, `not_authorised`,
 `not_admitted`, `capped`, `intermittent` (a link that failed once),
-`inconclusive` and `unavailable` (Playwright missing or unable to start; the
+`inconclusive` (including a mobile render whose raw HTML was missing or
+truncated, so the content ratio is unknown) and `unavailable` (Playwright missing or unable to start; the
 record and collection scope carry the reason). Any of these, or a cap that left
 something out, makes the collection partial.
 
 Limits of these sources:
 
 - `host-probe` covers the profile list only; hosts found in links or
-  certificate logs are not discovered.
+  certificate logs are not discovered, so it is always `partial` and Q27 and Q77
+  never read Healthy from it. The same applies to `--exposure-inventory`.
+- The curl_cffi and browser probes resolve a name to check it before
+  requesting it, but connect on their own lookup; only the default aiohttp
+  probes pin the checked address.
+- The browser probes fetch the top-level document with Playwright's network
+  stack, so that redirects can be held back. A site that fingerprints TLS may
+  challenge it; that is recorded as `challenged`.
 - External links come from stored raw HTML, so links added by JavaScript are
   not rechecked.
 - Renders are lab measurements without interaction, so INP is not recorded.

@@ -16,6 +16,7 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.compare_renders import compare_rendered_result
 from crawler_cli.cookies import Cookie
 from crawler_cli.engine import CrawlEngine
+from test_audit_probe_redirects import paths, scope, server
 
 
 pytestmark = pytest.mark.playwright_smoke
@@ -357,3 +358,71 @@ async def test_audit_render_probes_measure_a_real_page(unused_tcp_port: int) -> 
     assert records[True]["overlay_viewport_share"] == 1
     assert records[True]["overlay_kind"] == "cookie-consent"
     assert records[True]["rendered_primary_words"] > records[True]["raw_primary_words"]
+
+
+def _render_engine(predicate=None) -> CrawlEngine:
+    return CrawlEngine(
+        CrawlConfig(
+            backend="playwright",
+            allow_private_network=True,
+            allow_network_cidrs=("127.0.0.1/32",),
+            same_host_only=False,
+            rate_limit_per_second=0.0,
+            capture_render_baseline=True,
+            scope_predicate=predicate,
+            playwright_executable_path=os.environ.get("CRAWLER_CLI_SMOKE_CHROMIUM", ""),
+        )
+    )
+
+
+async def _render_one(engine: CrawlEngine, url: str, *, mobile: bool) -> dict:
+    try:
+        collected = await collect_render_observations(
+            engine, PageProbe(mobile=mobile), [(url, "home")], eligible_count=1, max_pages=1
+        )
+    finally:
+        await engine.close()
+    return collected["records"][0]
+
+
+_MOVES = {
+    "http": lambda url: (302, "", url),
+    "meta": lambda url: (200, f'<meta http-equiv="refresh" content="0;url={url}">', ""),
+    "script": lambda url: (200, f"<script>location.href = '{url}'</script>", ""),
+    "late-script": lambda url: (200, f"<script>setTimeout(() => location.assign('{url}'), 100)</script>", ""),
+    "popup": lambda url: (200, f"<main>stay</main><script>window.open('{url}')</script>", ""),
+    "blank-link": lambda url: (
+        200,
+        f'<main>stay<a id=a target=_blank href="{url}">x</a></main><script>a.click()</script>',
+        "",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", sorted(_MOVES))
+@pytest.mark.parametrize("refusal", ["scope", "address", "robots"])
+async def test_render_never_requests_a_refused_navigation(move: str, refusal: str) -> None:
+    """Ticket 409: proved by the target's own request log."""
+    robots = {"/robots.txt": (200, "User-agent: *\nDisallow: /", "")} if refusal == "robots" else {}
+    host = "127.0.0.2" if refusal == "address" else "127.0.0.1"
+    async with server({**robots, "/t": (200, "<main>target</main>", "")}, host) as (target, target_log):
+        async with server({"/": _MOVES[move](f"{target}/t")}) as (source, _):
+            origins = [source] if refusal == "scope" else [source, target]
+            record = await _render_one(_render_engine(scope(*origins)), f"{source}/", mobile=False)
+    assert "/t" not in paths(target_log)
+    if move not in {"popup", "blank-link"}:
+        assert record["state"] == "redirect_refused", record
+        assert "lcp_ms" not in record and "api_request_count" not in record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", ["http", "meta", "script"])
+async def test_render_follows_an_authorised_navigation(move: str) -> None:
+    async with server({"/t": (200, "<main>target words here</main>", "")}) as (target, target_log):
+        async with server({"/": _MOVES[move](f"{target}/t")}) as (source, _):
+            record = await _render_one(_render_engine(scope(source, target)), f"{source}/", mobile=True)
+    assert paths(target_log).count("/t") == 1
+    assert record["state"] == "answered", record
+    assert record["final_url"] == f"{target}/t"
+    assert record["rendered_primary_words"] == 3

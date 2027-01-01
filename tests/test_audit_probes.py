@@ -18,7 +18,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from crawler_cli import __main__ as cli
-from crawler_cli.audit_observations import attach_observations, load_observation_bundle
+from crawler_cli.audit_observations import (
+    attach_observations,
+    collection_from_exposure_inventory,
+    load_observation_bundle,
+)
 from crawler_cli.audit_probes import ExternalLinks
 from crawler_cli.audit_render_probes import PageProbe, select_render_pages
 from crawler_cli.backends import PlaywrightBackend
@@ -154,7 +158,8 @@ async def test_exposed_host_is_recorded_and_answers_q27_and_q77(tmp_path: Path) 
     url = "https://staging.example.com/"
     bundle = await host_run(tmp_path, {url: page(url)})
     item = only(bundle)
-    assert item["coverage_state"] == "complete"
+    # Only the profile list was looked at: other hosts were never searched for.
+    assert item["coverage_state"] == "partial"
     record = item["records"][0]
     assert (record["status"], record["noindex"], record["robots_blocked"]) == (200, False, False)
     assert record["canonical_to_main_host"] is False and record["auth_required"] is False
@@ -384,7 +389,12 @@ def browser(data: dict | None):
 
 
 async def render_run(tmp_path: Path, routes, *flags: str, started=None):
-    with site(routes), patch.object(PlaywrightBackend, "_ensure_started", started or AsyncMock()):
+    resolved = AsyncMock(return_value=["93.184.216.34"])
+    with (
+        site(routes),
+        patch.object(PlaywrightBackend, "_ensure_started", started or AsyncMock()),
+        patch("crawler_cli.audit_probes.resolve_destination", resolved),
+    ):
         code, bundle, stderr = await observe(tmp_path, *flags, rows=ROWS)
     assert code == 0, stderr
     return bundle
@@ -472,3 +482,37 @@ async def test_page_probe_counts_requests_and_builds_critical_origins() -> None:
     assert probe.data["uncacheable_api_urls"] == ["https://example.com/api"]
     assert probe.data["critical_origins"] == ["https://cdn.test", "https://fonts.test", "https://img.test"]
     assert probe.data["preconnect_origins"] == ["https://cdn.test"]
+
+
+@pytest.mark.asyncio
+async def test_clean_profile_hosts_alone_never_read_healthy(tmp_path: Path) -> None:
+    url = "https://staging.example.com/"
+    bundle = await host_run(tmp_path, {url: page(url, 401, "")})
+    assert only(bundle)["records"][0]["state"] == "answered"
+    assert {answers(bundle)[qid]["status"] for qid in ("Q27", "Q77")}.isdisjoint({"Healthy"})
+
+
+def test_a_fully_requested_exposure_inventory_is_not_complete_host_coverage() -> None:
+    artifact = {
+        "schema_version": "crawler-cli/exposure-inventory/1",
+        "candidates": [{"hostname": "staging.example.com", "state": "reachable", "http": {"status": 401}}],
+    }
+    assert collection_from_exposure_inventory(artifact)["coverage_state"] == "partial"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [{"raw_text": None}, {"raw_text": "<main>a", "raw_text_truncated": True}])
+async def test_mobile_render_without_a_full_raw_baseline_is_incomplete(tmp_path: Path, gap: dict) -> None:
+    def respond(engine, url):
+        engine.backend.page_probe.data = {"overlay_viewport_share": 0.0, "overlay_kind": None}
+        return page(url, render_settled=True, **gap)
+
+    bundle = await render_run(
+        tmp_path, {row["url"]: respond for row in ROWS}, "--mobile-render", "--render-per-template", "4"
+    )
+    item = only(bundle)
+    assert item["coverage_state"] == "partial"
+    assert {row["state"] for row in item["records"]} == {"inconclusive"}
+    assert item["records"][0]["overlay_viewport_share"] == 0.0
+    assert "rendered_primary_words" not in item["records"][0]
+    assert answers(bundle)["Q95"]["status"] == "Pending"

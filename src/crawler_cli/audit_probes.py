@@ -17,12 +17,21 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from ipaddress import ip_network
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from .accept_language_audit import _challenge_vendor
 from .audit_observations import collection
+from .destination_policy import (
+    DestinationPolicy,
+    DestinationRejection,
+    normalize_destination_url,
+    resolve_destination,
+    select_permitted_address,
+)
 from .extract import extract_links
 from .redaction import redact_url_without_digest
 from .technical_audit_evidence import _profile_value
@@ -33,10 +42,15 @@ MAX_EXTERNAL_TARGETS = 25
 MAX_EXTERNAL_INSTANCES = 10_000
 MAX_SOURCES_PER_TARGET = 25
 MAX_SAME_HOST_HOPS = 5
+MAX_REDIRECT_HOPS = 10
 PATH_CLASSES = ("protected", "public-utility")
 
 _SOURCE = "crawler-cli technical-audit-observations"
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+# A redirect hop in one of these states was never requested.
+REFUSED_STATES = frozenset(
+    {"out_of_scope", "destination_denied", "robots_disallowed", "robots_unavailable", "not_admitted"}
+)
 _LOGIN_PATH = re.compile(r"(?:^|[/_.-])(?:log-?in|sign-?in|sso|auth|wp-login)(?:$|[/_.?-])", re.I)
 _PASSWORD_INPUT = re.compile(r"<input[^>]+type\s*=\s*[\"']?password", re.I)
 
@@ -99,10 +113,57 @@ async def classify(engine: Any, url: str, result: Any) -> tuple[str, str | None]
     return "answered", None
 
 
-async def probe_url(engine: Any, url: str, *, follow: bool = False) -> Fetch:
-    """One guarded request. Redirects are returned, not followed, unless *follow*."""
+async def _check_destination(engine: Any, url: str) -> None:
+    """Apply the ``resolver`` destination guard before a request leaves.
+
+    Only aiohttp guards its own connections; curl_cffi and Playwright do not,
+    so the probes resolve the name and refuse a denied address themselves. The
+    ``pinned`` guard is left to the backend that enforces it.
+    """
+    config = engine.config
+    if config.destination_guard != "resolver":
+        return
+    _url, hostname, port = normalize_destination_url(url)
+    policy = DestinationPolicy(
+        allow_private_network=config.allow_private_network,
+        allow_networks=tuple(ip_network(cidr, strict=False) for cidr in config.allow_network_cidrs),
+    )
+    select_permitted_address(await resolve_destination(hostname, port), policy)
+
+
+async def _fetch_robots(engine: Any, url: str, purpose: str) -> Any:
+    """Fetch robots.txt, checking each redirect hop before it is requested."""
     previous = engine.config.follow_redirects
-    engine.config.follow_redirects = follow
+    engine.config.follow_redirects = False
+    try:
+        for _ in range(MAX_REDIRECT_HOPS + 1):
+            # Scope first: a host outside the manifest is not even resolved.
+            engine._assert_in_scope(url, "robots")
+            await _check_destination(engine, url)
+            await engine._rate_limiter.wait()
+            response = await engine._fetch_for_purpose(url, purpose)
+            location = _header(response.headers, "location") if response.status in _REDIRECTS else None
+            if not location:
+                return response
+            url = urljoin(url, location)
+        raise RuntimeError("robots.txt redirect limit")
+    finally:
+        engine.config.follow_redirects = previous
+
+
+async def probe_url(engine: Any, url: str) -> Fetch:
+    """One guarded request. Redirects are returned, never followed by the backend."""
+    # A refusal raised while reading robots.txt leaves the host unreachable, so it is disallowed.
+    engine._robots._fetch_response = partial(_fetch_robots, engine)
+    if engine.config.url_admission_reason(url, purpose="probe") is None:
+        try:
+            await _check_destination(engine, url)
+        except DestinationRejection as exc:
+            return Fetch("destination_denied", url, reason=f"destination_denied:{exc.reason}")
+        except OSError as exc:
+            return Fetch("transport_error", url, reason=f"fetch_error:{type(exc).__name__}")
+    previous = engine.config.follow_redirects
+    engine.config.follow_redirects = False
     try:
         result = await engine.crawl(url, purpose="probe")
     finally:
@@ -110,6 +171,23 @@ async def probe_url(engine: Any, url: str, *, follow: bool = False) -> Fetch:
     state, reason = await classify(engine, url, result)
     location = _header(result.headers, "location") if result.status in _REDIRECTS else None
     return Fetch(state, url, result, urljoin(url, location) if location else None, reason)
+
+
+async def probe_redirects(engine: Any, url: str) -> Fetch:
+    """Follow redirects one guarded request at a time.
+
+    A hop the run may not request ends the chain as ``redirect_refused``.
+    """
+    fetch = await probe_url(engine, url)
+    for _ in range(MAX_REDIRECT_HOPS):
+        if not (fetch.answered and fetch.location):
+            return fetch
+        fetch = await probe_url(engine, fetch.location)
+        if fetch.state in REFUSED_STATES:
+            return Fetch("redirect_refused", url, reason=f"{fetch.state}: {fetch.reason}")
+    if fetch.answered and fetch.location:
+        return Fetch("capped", url, reason="redirect_hop_limit")
+    return fetch
 
 
 def _is_login(url: str) -> bool:
@@ -236,13 +314,14 @@ async def collect_host_probes(
         )
         if fetch.location:
             record["redirect_target"] = redact_url_without_digest(fetch.location)
-    complete = len(records) == len(hosts) and all(record["state"] == "answered" for record in records)
     return collection(
         "host-probe",
         records,
         source=f"{_SOURCE} --probe-hosts: guarded unauthenticated request to /",
-        scope=f"{len(records)} of {len(hosts)} profile hosts (cap {max_hosts}){_unread(records, 'host')}",
-        coverage_state="complete" if complete else "partial",
+        scope=f"{len(records)} of {len(hosts)} profile hosts (cap {max_hosts}){_unread(records, 'host')}; "
+        "hosts outside the profile list were not searched for",
+        # No host discovery is done, so the list is never known to be the whole population.
+        coverage_state="partial",
         population=_population("profile hosts", len(hosts), len(records), max_hosts),
     )
 
@@ -418,10 +497,10 @@ async def collect_external_link_rechecks(
     selected = allowed[:max_targets]
     outcomes: dict[str, tuple[str, int | None, str | None]] = {}
     for target in selected:
-        fetch = await probe_url(engine, target, follow=True)
+        fetch = await probe_redirects(engine, target)
         state, status, reason = fetch.state, fetch.status, fetch.reason
         if state in {"timeout", "transport_error"} or (status is not None and status >= 400 and status != 401):
-            second = await probe_url(engine, target, follow=True)
+            second = await probe_redirects(engine, target)
             if status is not None:
                 if second.status is None or second.status < 400:
                     state, status = "intermittent", None
