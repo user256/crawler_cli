@@ -705,3 +705,161 @@ async def test_a_challenged_robots_txt_read_is_not_retried_in_a_browser(site, mo
 
     assert response is None and reasons[0].startswith("challenge:")
     assert not escalate.await_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright", "pinned", "off"))
+@pytest.mark.parametrize("option", ["auth", "header"])
+async def test_credentials_dropped_on_a_hop_are_not_restored(site, monkeypatch, backend, option):
+    options, guard = BACKENDS[backend]
+    # The same server on a port no seed names.
+    other = Site()
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", other.handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    other.port = runner.addresses[0][1]
+    seed = site.url("/")
+    credentials = AUTH["bearer"] if option == "auth" else ("--header", "Authorization: Bearer fake-bearer")
+    config = _config(seed, *options, *credentials, guard=guard)
+    config.respect_robots_txt = False
+    site.routes["/start"] = (302, {"Location": other.url("/away")}, "")
+    other.routes["/away"] = (302, {"Location": site.url("/back")}, "")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        with seed_scope([seed]):
+            await engine.crawl(site.url("/start"))
+    finally:
+        await engine.close()
+        await runner.cleanup()
+
+    assert site.received("/start")[0]["Authorization"] == "Bearer fake-bearer"
+    assert "Authorization" not in other.received("/away")[0]
+    assert "Authorization" not in site.received("/back")[0]
+
+
+def test_auth_dropped_on_an_http_hop_is_not_restored_on_the_upgrade():
+    config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"))
+    with seed_scope(["https://site.test/"]):
+        chain = _RedirectChain("http://site.test/")
+        sent = []
+        for hop in ("http://site.test/", "https://site.test/"):
+            chain.visit(hop)
+            sent.append("Authorization" in _request_headers(config, hop, chain))
+
+    assert sent == [False, False]
+
+
+def test_header_values_dropped_on_a_hop_are_not_restored():
+    auth = AuthConfig(custom_headers={"X-API-Key": "fake-api-key"}, headers_domain="site.test")
+    config = CrawlConfig(auth=auth)
+    first = "http://www.site.test/"
+    chain = _RedirectChain(first)
+    sent = []
+    for hop in (first, "http://site.test/", first, "http://site.test/"):
+        chain.visit(hop)
+        sent.append("X-API-Key" in _request_headers(config, hop, chain))
+
+    assert sent == [False, True, False, False]
+
+
+def _set_session(site, host: str) -> None:
+    site.routes[f"{host}/login"] = (200, {"Set-Cookie": "session=fake-jar; Path=/"}, "ok")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright"))
+async def test_a_run_keeps_its_login_while_another_run_starts(site, monkeypatch, backend):
+    _set_session(site, "site.test")
+    engine = await _engine_for(_run_config(site, backend), site.port, monkeypatch)
+    logged_in, other_done = asyncio.Event(), asyncio.Event()
+
+    async def first() -> None:
+        with seed_scope([site.url("/", "site.test")]):
+            await engine.crawl(site.url("/login", "site.test"))
+            logged_in.set()
+            # No page of this run is open while the other one works.
+            await other_done.wait()
+            await engine.crawl(site.url("/next", "site.test"))
+
+    async def second() -> None:
+        await logged_in.wait()
+        await engine.crawl(site.url("/", "other.test"))
+        other_done.set()
+
+    try:
+        await asyncio.wait_for(asyncio.gather(first(), second()), timeout=60)
+    finally:
+        await engine.close()
+
+    assert "session=fake-jar" in site.received("/next", "site.test")[0].get("Cookie", "")
+    assert "fake-jar" not in site.received("/", "other.test")[0].get("Cookie", "")
+
+
+async def _live(engine: CrawlEngine) -> int:
+    """How many clients or browser contexts the backend holds."""
+    backend = engine.backend
+    if engine.config.backend == "playwright":
+        # Contexts are closed in the background.
+        await asyncio.gather(*backend._slots._closing)
+        return len(backend._browser.contexts)
+    return len(backend._scoped.items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright"))
+async def test_only_the_last_idle_client_is_kept(site, monkeypatch, backend):
+    _set_session(site, "site.test")
+    engine = await _engine_for(_run_config(site, backend), site.port, monkeypatch)
+    held = []
+    try:
+        for host, path in (
+            ("site.test", "/login"),
+            ("site.test", "/again"),
+            ("other.test", "/"),
+            ("www.site.test", "/"),
+            ("site.test", "/later"),
+        ):
+            await engine.crawl(site.url(path, host))
+            held.append(await _live(engine))
+    finally:
+        await engine.close()
+
+    assert held == [1, 1, 1, 1, 1]
+    # Repeated calls for one site reuse it; coming back to it later starts clean.
+    assert "session=fake-jar" in site.received("/again", "site.test")[0].get("Cookie", "")
+    assert "fake-jar" not in site.received("/later", "site.test")[0].get("Cookie", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright"))
+@pytest.mark.parametrize("ending", ["error", "cancel"])
+async def test_a_run_that_fails_or_is_cancelled_releases_its_client(site, monkeypatch, backend, ending):
+    engine = await _engine_for(_run_config(site, backend), site.port, monkeypatch)
+    fetched = asyncio.Event()
+
+    async def run(host: str) -> None:
+        with seed_scope([site.url("/", host)]):
+            # As a probe's own wrap does inside a run.
+            with seed_scope([site.url("/", "www.site.test")]):
+                await engine.crawl(site.url("/", host))
+            fetched.set()
+            if ending == "error":
+                raise RuntimeError("stop")
+            await asyncio.Event().wait()
+
+    try:
+        for host in ("site.test", "other.test"):
+            fetched.clear()
+            task = asyncio.create_task(run(host))
+            await asyncio.wait_for(fetched.wait(), timeout=60)
+            if ending == "cancel":
+                task.cancel()
+            with pytest.raises(RuntimeError if ending == "error" else asyncio.CancelledError):
+                await task
+        await engine.crawl(site.url("/", "www.site.test"))
+
+        assert await _live(engine) == 1
+    finally:
+        await engine.close()

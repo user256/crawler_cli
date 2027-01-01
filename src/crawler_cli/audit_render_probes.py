@@ -24,9 +24,9 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 from .audit_observations import collection
 from .backends import (
     _CREDENTIAL_HEADERS,
-    _SEED_SCOPE,
-    SeedScope,
-    _holding_scope,
+    _RUN,
+    _Run,
+    _holding_run,
     _merge_cookie_header,
     _override_headers,
     _RedirectChain,
@@ -331,7 +331,7 @@ class PageProbe:
         self.launch_args = _LAUNCH_ARGS
         self.first_url: str | None = None
         self.chain: _RedirectChain | None = None
-        self._scope: SeedScope | None = None
+        self._run: _Run | None = None
         self._config: Any = None
         self._proxy: DestinationProxy | None = None
         self._page: Any = None
@@ -430,7 +430,7 @@ class PageProbe:
         self.reset()
         self._page = page
         # Route handlers do not run in the fetch's context.
-        self._scope = _SEED_SCOPE.get()
+        self._run = _RUN.get()
         # Context level, so a popup's first request is seen as well.
         await page.context.unroute("**/*", self.route)
         if self._proxy is not None:
@@ -499,7 +499,7 @@ class PageProbe:
         not see it; the same header rules are applied here.
         """
         config, url = self._config, str(request.url)
-        with _holding_scope(self._scope):
+        with _holding_run(self._run):
             scoped = _request_headers(config, url, self.chain)
         auth = config.auth
         # Drop whatever the interception already wrote for this hop.
