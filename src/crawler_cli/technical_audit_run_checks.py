@@ -240,6 +240,15 @@ def _check_crawl_record(
             problem(label, value, 0)
 
 
+def _untested_status(status: int | None) -> bool:
+    """A response that says nothing about the page: none, 304, 408, 429 or 5xx.
+
+    Every current site-file check uses this one definition; run integrity counts
+    the same set in SQL.
+    """
+    return status is None or status < 200 or status in {304, 408, 429} or status >= 500
+
+
 def current_site_checks(rows: Sequence[Mapping[str, object]] | None) -> dict[str, RunCheck]:
     """``robots-controls`` and ``sitemap-integrity`` from one current site-file collection."""
 
@@ -283,7 +292,12 @@ def _robots_controls(inventory: Mapping[str, object]) -> RunCheck:
             add(url, "could not be fetched (server error, timeout, block or truncated response)", certain=False)
             continue
         if status != 200:
-            add(url, f"returns HTTP {status}", certain=400 <= status < 500 and status not in {401, 403, 429})
+            refused = status in {401, 403}
+            add(
+                url,
+                f"returns HTTP {status}",
+                certain=400 <= status < 500 and not refused and not _untested_status(status),
+            )
             continue
         readable += 1
         if document.get("looks_like_html"):
@@ -371,7 +385,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
                 add(url, "sitemap file does not parse")
         elif state == "http_error":
             status = _int(document.get("http_status"))
-            if status is not None and 400 <= status < 500 and status not in {401, 403, 429}:
+            if status is not None and 400 <= status < 500 and status not in {401, 403} and not _untested_status(status):
                 # A guessed path answering 4xx is not a sitemap the site claims.
                 if declared:
                     add(url, f"sitemap file returns HTTP {status}")
@@ -385,15 +399,19 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     for row in rejected:
         unknown(f"sitemap not fetched ({row.get('reason')})")
 
-    seen: set[str] = set()
+    seen: dict[str, object] = {}
     uncompared = 0
     for entry in entries:
         url = entry.get("url")
         digest = str(entry.get("url_digest_sha256") or url)
         if digest in seen:
-            add(url, "listed more than once")
+            same = seen[digest] == entry.get("source_sitemap")
+            add(
+                url,
+                "listed more than once in the same sitemap file" if same else "listed in two different sitemap files",
+            )
             continue
-        seen.add(digest)
+        seen[digest] = entry.get("source_sitemap")
         if entry.get("lastmod_state") != "credible_or_absent":
             add(url, f"lastmod is {entry.get('lastmod_state') or 'unknown'}")
         if entry.get("admission_state") != "in_scope":
@@ -412,9 +430,9 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         if initial is None:
             unknown("sitemap URL first response status unknown")
         # A 304 delivered nothing to judge: it is neither a redirect nor a broken page.
-        if initial is not None and 300 <= initial < 400 and initial != 304:
+        if initial is not None and 300 <= initial < 400 and not _untested_status(initial):
             add(url, f"redirects (HTTP {initial})")
-        elif final is None or final in {0, 304}:
+        elif _untested_status(final):
             unknown("sitemap URL has no saved response")
         elif final != 200:
             add(url, f"returned HTTP {final} in the crawl")
@@ -432,7 +450,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         unknown("no live sample taken, so current responses are untested")
     for sample in samples:
         status = _int(sample.get("http_status"))
-        if sample.get("state") != "fetched" or status in {304, 401, 403, 429} or (status or 0) >= 500:
+        if sample.get("state") != "fetched" or status in {401, 403} or _untested_status(status):
             unknown("live sample could not be checked")
         elif status != 200:
             add(sample.get("url"), f"returns HTTP {status} live")

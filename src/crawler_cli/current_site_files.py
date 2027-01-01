@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Mapping, Sequence
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import urldefrag, parse_qsl, urlsplit, urlunsplit
 
 from .extract import extract_page_data
 from .authorisation import ScopeDecision, ScopeManifestDenied
@@ -140,31 +140,32 @@ async def collect_current_site_files(
                 )
             )
 
-    # Bound work before the first request too: a robots file can declare an
-    # arbitrarily large number of sitemap roots, and one index can fan out to
-    # an arbitrarily large number of children.
-    if len(sitemap_urls) > max_sitemaps:
-        rejected_sitemaps.extend(
-            {"url": _safe_url(url), "reason": "max_sitemaps_budget"}
-            for url, _source, _depth in sitemap_urls[max_sitemaps:]
-        )
-        sitemap_urls = sitemap_urls[:max_sitemaps]
-
     fetched: set[str] = set()
     documents: list[dict[str, object]] = []
     sitemap_entries: list[dict[str, object]] = []
     queue = sitemap_urls
-    complete = not rejected_sitemaps
+    complete = True
+    # A document is identified by where its redirects end, and read once.
+    by_final_url: dict[str, dict[str, object]] = {}
+    by_content: dict[str, dict[str, object]] = {}
+    aliases = 0
     # An unreadable robots.txt hides whatever sitemaps it declares.
     for seed in seed_origins:
         rules = await get_rules(seed)
         if rules is None or getattr(rules, "http_status", None) == 0:
             complete = False
     while queue:
-        url, discovery_source, depth = queue.pop(0)
+        # What the site declares is read before paths that are only guessed.
+        url, discovery_source, depth = queue.pop(
+            min(range(len(queue)), key=lambda index: (_SOURCE_PRIORITY[queue[index][1]], index))
+        )
         if url in fetched:
             continue
-        if len(fetched) >= max_sitemaps:
+        if url in by_final_url:
+            _add_alias(by_final_url[url], url, discovery_source)
+            continue
+        # Copies are refunded, but requests stay bounded at twice the cap.
+        if len(fetched) - min(aliases, max_sitemaps) >= max_sitemaps:
             complete = False
             rejected_sitemaps.append({"url": _safe_url(url), "reason": "max_sitemaps_budget"})
             continue
@@ -202,6 +203,11 @@ async def collect_current_site_files(
             documents.append({"url": _safe_url(url), "state": state, "discovery_source": discovery_source})
             complete = False
             continue
+        final_url = urldefrag(response.url or url).url
+        if final_url in by_final_url:
+            _add_alias(by_final_url[final_url], url, discovery_source)
+            aliases += 1
+            continue
         document = {
             "url": _safe_url(url),
             "final_url": _safe_url(response.url),
@@ -219,6 +225,7 @@ async def collect_current_site_files(
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "discovery_source": discovery_source,
         }
+        by_final_url[final_url] = document
         if response.status != 200:
             document["state"] = (
                 "not_found" if response.status == 404 and discovery_source == "well_known_path" else "http_error"
@@ -228,13 +235,22 @@ async def collect_current_site_files(
                 complete = False
             continue
         try:
-            parsed = parser.parse(url, response.body, _header(response.headers, "content-type"))
+            parsed = parser.parse(final_url, response.body, _header(response.headers, "content-type"))
         except Exception as exc:
             document["state"] = "parse_error"
             document["parse_error_type"] = type(exc).__name__
             documents.append(document)
             complete = False
             continue
+        # The same content again at a guessed path is a copy, not a second sitemap.
+        fingerprint = hashlib.sha256(repr((parsed.kind, parsed.urls, parsed.children)).encode()).hexdigest()
+        first = by_content.get(fingerprint)
+        if first is not None and "well_known_path" in {discovery_source, first["discovery_source"]}:
+            _add_alias(first, url, discovery_source)
+            by_final_url[final_url] = first
+            aliases += 1
+            continue
+        by_content.setdefault(fingerprint, document)
         document["state"] = "parsed"
         document["kind"] = parsed.kind
         document["url_count"] = len(parsed.urls)
@@ -248,15 +264,8 @@ async def collect_current_site_files(
                     {"url": _safe_url(child), "reason": "max_sitemap_depth"} for child in parsed.children
                 )
             else:
-                available = max(0, max_sitemaps - len(fetched) - len(queue))
-                accepted_children = parsed.children[:available]
-                queue.extend((child, "sitemap_index_child", depth + 1) for child in accepted_children)
-                if len(accepted_children) < len(parsed.children):
-                    complete = False
-                    rejected_sitemaps.extend(
-                        {"url": _safe_url(child), "reason": "max_sitemaps_budget"}
-                        for child in parsed.children[len(accepted_children) :]
-                    )
+                # The budget is enforced as each child is taken, after copies are known.
+                queue.extend((child, "sitemap_index_child", depth + 1) for child in parsed.children)
             continue
         for item in parsed.urls:
             if len(sitemap_entries) >= max_urls:
@@ -268,7 +277,7 @@ async def collect_current_site_files(
                     "url": _safe_url(item.loc),
                     "_raw_url": item.loc,
                     "url_digest_sha256": hashlib.sha256(item.loc.encode()).hexdigest(),
-                    "source_sitemap": _safe_url(url),
+                    "source_sitemap": _safe_url(final_url),
                     "lastmod": item.lastmod,
                     "lastmod_state": _lastmod_state(item.lastmod),
                     "hreflang": [
@@ -583,6 +592,20 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
                 )
         samples.append(sample)
     return samples
+
+
+_SOURCE_PRIORITY = {"robots_declared": 0, "malformed_bare_line": 1, "sitemap_index_child": 1, "well_known_path": 2}
+
+
+def _add_alias(document: dict[str, object], url: str, discovery_source: str) -> None:
+    """Record another route to a document already read."""
+    aliases = document.setdefault("aliases", [])
+    alias = {"url": _safe_url(url), "discovery_source": discovery_source}
+    if isinstance(aliases, list) and alias["url"] != document.get("url") and alias not in aliases:
+        aliases.append(alias)
+    # A document the site declares by any route is a declared one.
+    if _SOURCE_PRIORITY[discovery_source] < _SOURCE_PRIORITY[str(document["discovery_source"])]:
+        document["discovery_source"] = discovery_source
 
 
 def _header(headers, name: str) -> str | None:

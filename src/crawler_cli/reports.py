@@ -490,6 +490,9 @@ class CrawlReports:
                                CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
                            ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
                        ) AS declared_empty
+                -- OFFSET 0 stops PostgreSQL inlining these subqueries, which would
+                -- re-parse each page's headers for every FILTER below.
+                OFFSET 0
             ) served
             -- Only a served HTML document needs parsing. Redirect hops are judged on
             -- the response they led to; an unlabelled body may be HTML unless its
@@ -515,6 +518,7 @@ class CrawlReports:
                         )
                     )
                 ) AS needs_extraction
+                OFFSET 0
             ) parse
             WHERE s.run_id = $1
             """,

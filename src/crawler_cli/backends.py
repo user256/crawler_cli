@@ -14,6 +14,7 @@ import time
 import zlib
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
+from email.message import Message
 from typing import Any
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -305,6 +306,11 @@ def _response_cap(config: CrawlConfig) -> int:
     return config.max_response_bytes
 
 
+def _sniffs(content_type: str | None, response_cap: int) -> bool:
+    """Whether the binary sniff, not the configured limit, is what bounds this body."""
+    return response_cap > _SNIFF_BYTES and _is_skippable_content_type(content_type)
+
+
 def _is_skippable_content_type(content_type: str | None) -> bool:
     """Return True if the content-type is clearly non-HTML/XML and need not be fully read."""
     if not content_type or _FETCH_PURPOSE.get() in ("robots", "sitemap"):
@@ -396,12 +402,12 @@ def _basic_auth(config: CrawlConfig, url: str):
 
 
 def _decode_body(body: bytes, content_type: str | None) -> str:
-    charset = "utf-8"
-    if content_type and "charset=" in content_type.lower():
-        charset = content_type.split("charset=", 1)[1].split(";", 1)[0].strip()
+    # Parameter names are case-insensitive and values may be quoted.
+    header = Message()
+    header["content-type"] = content_type or ""
     try:
-        return body.decode(charset, errors="replace")
-    except LookupError:
+        return body.decode(header.get_content_charset() or "utf-8", errors="replace")
+    except (LookupError, ValueError):
         return body.decode("utf-8", errors="replace")
 
 
@@ -594,8 +600,7 @@ async def _read_budgeted_body(
     parsing/hashing. A budget hit is a partial terminal response, not an
     uncaught worker exception.
     """
-    sniff = _is_skippable_content_type(content_type)
-    cap = min(max_response_bytes, _SNIFF_BYTES) if sniff else max_response_bytes
+    cap = _SNIFF_BYTES if _sniffs(content_type, max_response_bytes) else max_response_bytes
     decoder = _WireBodyDecoder(response.headers.get("Content-Encoding"))
     if not decoder.supported:
         # A composite encoding needs reverse-order decoding and an unknown one
@@ -924,10 +929,10 @@ class AiohttpBackend(FetchBackend):
             ttfb = time.monotonic() - started
             header_map = dict(response.headers)
             ct = header_map.get("Content-Type")
-            sniff = _is_skippable_content_type(ct)
             cap = _response_cap(self.config)
+            sniff = _sniffs(ct, cap)
             if sniff:
-                cap = min(cap, _SNIFF_BYTES)
+                cap = _SNIFF_BYTES
             truncated = False
             # Stream in chunks, stopping as soon as we hit the cap.
             chunks: list[bytes] = []
@@ -1067,7 +1072,8 @@ class AiohttpBackend(FetchBackend):
                             ttfb_seconds=ttfb,
                             elapsed_seconds=elapsed,
                             body_truncated=truncated,
-                            body_sniffed=truncation_reason == "max_response_bytes" and _is_skippable_content_type(ct),
+                            body_sniffed=truncation_reason == "max_response_bytes"
+                            and _sniffs(ct, _response_cap(self.config)),
                             wire_bytes=wire_bytes,
                             decoded_bytes=decoded_bytes,
                             accounted_bytes=max(wire_bytes, decoded_bytes),
@@ -1263,9 +1269,9 @@ class CurlCffiBackend(FetchBackend):
             truncated = False
             chunks: list[bytes] = []
             total = 0
-            sniff = _is_skippable_content_type(ct)
+            sniff = _sniffs(ct, cap)
             if sniff:
-                cap = min(cap, _SNIFF_BYTES)
+                cap = _SNIFF_BYTES
             async for chunk in response.aiter_content():
                 if ttfb is None:
                     ttfb = time.monotonic() - started

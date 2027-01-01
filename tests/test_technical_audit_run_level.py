@@ -660,6 +660,8 @@ def test_the_coverage_queries_never_carry_page_bodies_between_rows() -> None:
     assert not re.search(r"\b[a-z]\.\*|SELECT\s+\*", " ".join(queries))
     assert re.findall(r"html_compressed(?! IS NOT NULL)", " ".join(queries)) == []
     assert "WITH " not in coverage
+    # Without OFFSET 0 PostgreSQL inlines the lateral subqueries and re-parses headers per FILTER.
+    assert re.search(r"OFFSET 0\s*\)\s*served", coverage) and re.search(r"OFFSET 0\s*\)\s*parse", coverage)
 
 
 @pytest.mark.parametrize("initial", [200, 304])

@@ -51,7 +51,12 @@ these controls as never collected.
   robots/sitemap points, also fixed: robots.txt is capped after decoding on
   every path (at least 500 KiB), a 304 is untested, and a sniffed binary is
   marked truncated. Sitemap and robots fetches declare their purpose and are
-  read up to the full response limit whatever their name or label. Fresh open and list crawls of a local fixture site (redirect,
+  read up to the full response limit whatever their name or label. A live run and round five then found: a sitemap
+  reached by several redirecting paths was counted once per path (now read once,
+  keyed by final URL, with the other routes listed as aliases); truncation was
+  judged before challenge escalation; a configured size cut was labelled a
+  sniff; `Charset=` crashed decoding; and 408 could become a finding. All fixed,
+  awaiting re-review. Fresh open and list crawls of a local fixture site (redirect,
   HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and

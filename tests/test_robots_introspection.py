@@ -423,7 +423,6 @@ async def test_fetch_robots_uses_effective_ua_and_proxy(monkeypatch):
     class _Resp:
         status = 200
         headers = {}
-        charset = None
         content = _Content()
 
         async def __aenter__(self):

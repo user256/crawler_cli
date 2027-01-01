@@ -15,6 +15,7 @@ import aiohttp
 
 from .backends import (
     _GUARDED_ACCEPT_ENCODING,
+    _decode_body,
     _proxy_url,
     _read_budgeted_body,
     _response_cap,
@@ -510,7 +511,7 @@ class RobotsPolicyCache:
                     if truncated:
                         self._record_truncated(robots_url)
                         return None, {}, 0
-                    return body.decode(http_response.charset or "utf-8", errors="ignore"), headers, status
+                    return _decode_body(body, http_response.headers.get("Content-Type")), headers, status
         except Exception as exc:
             _log_robots_fetch_failure(robots_url, exc)
             return None, {}, 0

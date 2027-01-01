@@ -498,20 +498,22 @@ _LOCS = (f"{BASE}/a", f"{BASE}/b", f"{BASE}/c")
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [True, False])
-async def test_guessed_paths_redirecting_to_a_sitemap_read_it_once(declared):
+async def test_paths_redirecting_to_a_sitemap_read_it_once(declared):
     body = _urlset_of(*_LOCS)
-    aliases = [f"{BASE}/sitemap_index.xml", f"{BASE}/wp-sitemap.xml"]
+    index, wordpress = f"{BASE}/sitemap_index.xml", f"{BASE}/wp-sitemap.xml"
     responses = {_MAIN: _response(_MAIN, body, "application/xml")}
-    responses.update({url: _redirected(url, _MAIN, body) for url in aliases})
+    responses.update({url: _redirected(url, _MAIN, body) for url in (index, wordpress)})
     # The caps allow exactly one copy.
-    result = await _collect(responses, [_MAIN] if declared else [], max_urls=4)
+    result = await _collect(responses, [wordpress] if declared else [], max_urls=4)
 
     assert result["sitemap_entry_count"] == 3 and result["duplicate_sitemap_url_count"] == 0
     assert result["complete"] is True
     [document] = [row for row in result["documents"] if row["state"] == "parsed"]
+    assert document["final_url"] == _MAIN
+    # The declared route is read first, ahead of the guessed paths.
+    assert document["url"] == (wordpress if declared else _MAIN)
     assert document["discovery_source"] == ("robots_declared" if declared else "well_known_path")
-    assert document["url"] == _MAIN
-    assert {row["url"] for row in document["aliases"]} == set(aliases)
+    assert {row["url"] for row in document["aliases"]} == ({_MAIN, index} if declared else {index})
 
 
 @pytest.mark.asyncio

@@ -986,6 +986,11 @@ class CrawlEngine:
                 # Unresolved challenges hard-stop before extraction/persistence
                 # of interstitial HTML as page content (ticket 089).
                 challenge_kind = None
+                if self.config.detect_challenges and not (
+                    response.body_truncated and not response.body_sniffed and response.body_truncation_reason
+                ):
+                    response, challenge_kind = await self._handle_challenge(url, response)
+                # Judged after any challenge escalation has replaced the response.
                 # ``body_truncation_reason`` is set only by the budget-aware
                 # guarded path.  Legacy backends keep their prior behaviour for
                 # a plain max_response_bytes prefix; this feature must not
@@ -993,8 +998,6 @@ class CrawlEngine:
                 # Leaving the rest of a sniffed binary unread is not a cut-off document.
                 cut_off = response.body_truncated and not response.body_sniffed
                 body_opaque = cut_off and response.body_truncation_reason is not None
-                if self.config.detect_challenges and not body_opaque:
-                    response, challenge_kind = await self._handle_challenge(url, response)
                 if self._adaptive is not None and challenge_kind is None:
                     # A bot challenge is not origin load (ticket 181 keeps the
                     # two apart), so only unchallenged responses feed pressure.
