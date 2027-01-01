@@ -77,6 +77,10 @@ cannot supply a different entry, the crawler logs that and proceeds. It is never
 a loop that keeps trying identities until something returns 200, and the
 existence of the escalation path is not a licence to add one.
 
+With `--impersonate` and no `--custom-ua`, the profile's own User-Agent is sent
+and robots.txt is matched against the `*` group only. Pass `--custom-ua` to set
+the token that robots rules are matched against (it also sets the sent header).
+
 ### Language discipline
 
 Documentation, reports, and commit messages in this repository use "observe",
@@ -270,7 +274,14 @@ until ticket 129).
 Pre-issued static headers go through the same scoping. `--header 'Name: Value'`
 (repeatable) and `--headers-file PATH` (a JSON object or `Name: Value` lines,
 `#` comments allowed) send them only on requests to the primary seed host and
-never to `robots.txt`; the values are registered with the secret scrubber. This
+never to `robots.txt` (except a `User-Agent`, which is also sent there and
+matched against its rules); the values are registered with the secret scrubber. A
+redirect from such a request keeps them while it stays within the registrable
+domain first requested (apex to `www`, say) and drops them for any other domain
+or a fall from https to http. `Authorization`, `Proxy-Authorization` and
+`Cookie` stay as tightly scoped as other credentials; `User-Agent` is always
+kept and wins over `--custom-ua` and `--ua`. The archive.org lookup gets none of
+these headers. This
 is how Shopify "Crawler access" Web Bot Auth works: the store owner issues a
 `Signature`, `Signature-Input` and `Signature-Agent` set from Shopify admin,
 valid for one domain and at most three months.
@@ -301,7 +312,9 @@ crawler-cli https://example.com --adaptive-rate --adaptive-calibration-requests 
 crawler-cli https://example.com --proxy socks5://127.0.0.1:1080 --proxy-auth user:pass
 
 # Inject session cookies to crawl behind a login wall. --cookies-file accepts a
-# dev-tools/storageState JSON export or a Netscape cookies.txt.
+# dev-tools/storageState JSON export or a Netscape cookies.txt. A cookie with no
+# domain (--cookie) goes to every crawled URL, but follows a redirect only within
+# the registrable domain first requested, and never from https to http.
 crawler-cli https://example.com --cookie "session=abc; csrf=xyz"
 crawler-cli https://example.com --cookies-file cookies.json
 

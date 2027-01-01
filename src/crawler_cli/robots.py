@@ -360,7 +360,7 @@ class RobotsPolicyCache:
         self._proxy_pool: ProxyPool | None = build_proxy_pool(config)
 
     def _user_agent_for(self, url: str) -> str:
-        return self.config.user_agent_for(url)
+        return self.config.effective_user_agent(url)
 
     def _select_proxy(self, robots_url: str) -> str | None:
         if self._proxy_pool is not None:
@@ -445,9 +445,10 @@ class RobotsPolicyCache:
         are fetched over http, not https.
 
         Requests go through the configured proxy pool / proxy+auth. Headers
-        carry only the effective per-URL User-Agent — crawl-target cookies,
-        Authorization, and ``request_headers`` are intentionally omitted so
-        site credentials do not leak across hosts on this dedicated session.
+        carry only the effective per-URL User-Agent, whatever option supplied
+        it — crawl-target cookies, Authorization and every other configured
+        header are intentionally omitted so site credentials do not leak across
+        hosts on this dedicated session.
         """
         parsed = urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
@@ -465,7 +466,8 @@ class RobotsPolicyCache:
                 extra={"event": "scope_manifest_denied", "url": robots_url, "reason": scope_reason},
             )
             return None, {}, 0
-        req_headers = {"User-Agent": self._user_agent_for(robots_url)}
+        user_agent = self._user_agent_for(robots_url)
+        req_headers = {"User-Agent": user_agent} if user_agent else {}
         if self._fetch_response is not None:
             try:
                 guarded_response = await self._fetch_response(robots_url, "robots")
@@ -487,7 +489,9 @@ class RobotsPolicyCache:
             timeout = aiohttp.ClientTimeout(total=min(self.config.timeout_seconds, 10.0))
             # Decompression is done by the bounded reader, so the cap applies to decoded bytes.
             req_headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
-            async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout, auto_decompress=False, skip_auto_headers=("User-Agent",)
+            ) as session:
                 async with session.get(
                     robots_url,
                     headers=req_headers,

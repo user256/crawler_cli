@@ -27,7 +27,15 @@ from .technical_audit_evidence import (
     _profile_value,
     unit_label,
 )
-from .technical_audit_tickets import _placeholders, _render, _sample_urls, ticket_sheet_table
+from .technical_audit_tickets import (
+    _placeholders,
+    _render,
+    _sample_urls,
+    crawler_scope_summary,
+    ticket_sheet_table,
+    canonical_parity_coverage,
+    robots_parity_coverage,
+)
 from .profile_indexability_audit import analyse_profile_indexability
 from .crawl_depth_audit import analyse_priority_crawl_depth
 from .performance_distribution import analyse_performance_distribution
@@ -446,6 +454,22 @@ def _missing_indexable_canonical(audit: Json, question: Json, profile: Json | No
     return _within_indexable_pages(audit, evidence)
 
 
+def _cross_channel_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Keep only contradictions between the HTTP header and the HTML meta tag."""
+    kept: list[dict[str, object]] = []
+    for row in rows:
+        found = row.get("conflicts")
+        conflicts = [
+            conflict
+            for conflict in (found if isinstance(found, list) else [])
+            if {"html_meta", "http_header"} <= set(conflict["channels"])
+        ]
+        if conflicts:
+            scopes = sorted({str(conflict["crawler_scope"]) for conflict in conflicts})
+            kept.append({**row, "crawler_scope": ", ".join(scopes), "conflicts": conflicts})
+    return kept
+
+
 def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Evidence:
     """Robots header/meta conflicts plus Link-header/HTML canonical conflicts."""
     coverage = audit.get("source_coverage")
@@ -456,17 +480,51 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
         not isinstance(coverage.get(name), Mapping) or coverage[name].get("available") is not True for name in required
     ):
         return Evidence(available=False, note="header/HTML parity needs both saved directives and raw HTML")
-    robots = _from_check("indexability-segmentation")(audit, question, profile)
-    canonical = _check_kinds("canonical-declarations", "html-header-canonical-mismatch")(audit, question, profile)
-    if not robots.available or not canonical.available:
-        return Evidence(available=False, note=robots.note or canonical.note)
-    return Evidence(
-        rows=[*robots.rows, *canonical.rows],
-        denominator=robots.denominator,
-        coverage_complete=robots.coverage_complete and canonical.coverage_complete,
-        language_check="indexability-segmentation",
-        denominator_unit=robots.denominator_unit,
+    robots = _check(audit, "indexability-segmentation") or {}
+    canonical = _check(audit, "canonical-declarations") or {}
+    # This question is header versus HTML; contradictions within one channel
+    # stay in the segmentation check.
+    robots_rows = _cross_channel_rows(robots.get("evidence") or [])
+    canonical_rows = _distinct_by_url([dict(row) for row in canonical.get("parity_evidence") or []])
+    rows = _merge_by_url(robots_rows, canonical_rows)
+    # The two comparisons cover different pages, so there is no combined share.
+    coverage_text = f"{robots_parity_coverage(robots)}; {canonical_parity_coverage(canonical)}."
+    parts = (
+        ("robots header/HTML parity", robots, "tested_count", "eligible_count"),
+        ("canonical header/HTML parity", canonical, "parity_checked_count", "parity_eligible_count"),
     )
+    gaps = [
+        name
+        for name, check, checked, eligible in parts
+        if not _int_or_none(check.get(eligible))
+        or _int_or_none(check.get(checked)) != _int_or_none(check.get(eligible))
+        or check.get("coverage_state") != "complete"
+    ]
+    if not rows and not any(_int_or_none(check.get(checked)) for _name, check, checked, _eligible in parts):
+        return Evidence(available=False, note=coverage_text)
+    notes = []
+    if scopes := crawler_scope_summary(robots_rows):
+        notes.append(f"Robots conflicts by crawler scope (pages): {scopes}.")
+    if gaps:
+        notes.append(f"Partial coverage: {' and '.join(gaps)}.")
+    return Evidence(
+        rows=rows,
+        note=" ".join(notes),
+        coverage=coverage_text,
+        coverage_complete=not gaps,
+        language_check="indexability-segmentation",
+        denominator_unit="pages",
+    )
+
+
+def _merge_by_url(*groups: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """One row per page, keeping every group's evidence fields."""
+    merged: dict[object, dict[str, object]] = {}
+    for group in groups:
+        for row in group:
+            key: object = _row_url(row) or id(row)
+            merged[key] = {**row, **merged.get(key, {})}
+    return list(merged.values())
 
 
 def _semantic_rows(audit: Json) -> tuple[list[dict[str, object]], bool]:
@@ -957,6 +1015,9 @@ def _answer_one(
         language_check=evidence.language_check,
         qualification=evidence.qualification,
     )
+    if evidence.coverage:
+        answer["coverage"] = evidence.coverage
+        notes.append(evidence.coverage)
     if not rows and evidence.denominator == 0:
         # An empty tested population is not evidence that the rule passed.
         notes.append("No items in the tested population, so the rule could not be tested.")
@@ -1060,8 +1121,10 @@ def question_ticket_rows(
             part
             for part in (
                 f"{entry['question']} Yes: {count}{tested} in run {values['run_id']}.",
+                str(answer.get("coverage") or ""),
                 f"Rule: {entry['issue_if']}",
                 str(entry["why"]),
+                f"Crawlers affected (pages): {values['crawler_scope']}." if values["crawler_scope"] else "",
                 f"See the {tab} tab for every row."
                 + (f"\n\nExamples:\n{values['sample_urls']}" if values["sample_urls"] else ""),
             )

@@ -117,6 +117,25 @@ def test_same_navigation_comparison_reports_multiple_indexing_findings():
     assert comparison.only_in_raw == {"https://example.com/old"}
 
 
+@pytest.mark.parametrize(
+    ("meta", "header", "code"),
+    [
+        ('<meta name="robots" content="index, none">', None, "meta_robots_conflict"),
+        ("", "index, noindex", "header_robots_conflict"),
+        ('<meta name="robots" content="index">', "noindex", "header_dom_conflict"),
+    ],
+)
+def test_directive_conflicts_are_classified_by_declaration_channel(meta, header, code):
+    html = f"<html><head>{meta}</head><body>a</body></html>"
+    result = _same_navigation_result(html, html)
+    headers = {"X-Robots-Tag": header} if header else {}
+    result.extracted = extract_page_data(html, "https://example.com/", headers)
+
+    findings = compare_rendered_result(result).findings
+
+    assert [item.code for item in findings if item.code.endswith("_conflict")] == [code]
+
+
 def test_same_navigation_missing_baseline_is_inconclusive_not_ok():
     result = _same_navigation_result("<html></html>", "<html><body>Rendered</body></html>")
     result.render_raw_html = None

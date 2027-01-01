@@ -91,7 +91,7 @@ async def collect_current_site_files(
                 }
             else:
                 raw = str(getattr(rules, "raw_content", ""))
-                controls = _robots_controls(rules, origin, engine.config.user_agent_for(origin))
+                controls = _robots_controls(rules, origin, engine.config.effective_user_agent(origin))
                 directives = list(rules.sitemaps())
                 malformed = [_safe_url(line.strip()) for line in raw.splitlines() if _looks_like_bare_sitemap(line)]
                 robots_records[origin] = {
