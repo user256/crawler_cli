@@ -286,9 +286,29 @@ def _is_skippable_content_type(content_type: str | None) -> bool:
     return any(ct_lower.startswith(skip) for skip in _SKIP_CONTENT_TYPES)
 
 
-def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
+def _user_agent_headers(config: CrawlConfig, url: str) -> dict[str, str]:
+    """The User-Agent header for *url*, or no header when none is configured.
+
+    An empty User-Agent means "keep the client's own" (``--impersonate``
+    without ``--custom-ua``). curl_cffi sends an empty header value as given,
+    which would blank the impersonated profile's User-Agent.
+    """
     # Per-domain User-Agent override (ticket 080); falls back to config.user_agent.
-    headers = {"User-Agent": config.user_agent_for(url), **config.request_headers}
+    user_agent = config.user_agent_for(url)
+    return {"User-Agent": user_agent} if user_agent else {}
+
+
+def _override_headers(headers: dict[str, str], overrides: dict[str, str]) -> None:
+    """Apply *overrides*, replacing same-named headers whatever their letter case."""
+    names = {name.lower() for name in overrides}
+    for name in [name for name in headers if name.lower() in names]:
+        del headers[name]
+    headers.update(overrides)
+
+
+def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
+    headers = _user_agent_headers(config, url)
+    _override_headers(headers, config.request_headers)
     # Scoped cookies (ticket 048) take precedence and are filtered to the
     # target URL's domain/path; otherwise fall back to the flat all-hosts map
     # (ticket 028).
@@ -301,7 +321,7 @@ def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
         existing = headers.get("Cookie")
         headers["Cookie"] = f"{existing}; {cookie_value}" if existing else cookie_value
     if config.auth and config.auth.applies_to(url):
-        headers.update(config.auth.auth_headers())
+        _override_headers(headers, config.auth.auth_headers())
     return headers
 
 
@@ -323,7 +343,7 @@ def _guarded_request_headers(config: CrawlConfig, url: str, *, minimal: bool) ->
     Authorization, and ``request_headers`` are intentionally omitted so site
     credentials are never sent while resolving a robots policy.
     """
-    headers = {"User-Agent": config.user_agent_for(url)} if minimal else _request_headers(config, url)
+    headers = _user_agent_headers(config, url) if minimal else _request_headers(config, url)
     headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
     return headers
 
@@ -866,6 +886,8 @@ class AiohttpBackend(FetchBackend):
                 timeout=timeout,
                 connector=connector,
                 trace_configs=[trace],
+                # With no configured User-Agent, send none rather than aiohttp's own.
+                skip_auto_headers=("User-Agent",),
             )
         return self._session
 
@@ -1004,7 +1026,12 @@ class AiohttpBackend(FetchBackend):
             # Disable transparent decompression only on this guarded path so
             # the run ledger sees the actual transfer bytes and we can report
             # decoded bytes separately.
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector, auto_decompress=False) as session:
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                connector=connector,
+                auto_decompress=False,
+                skip_auto_headers=("User-Agent",),
+            ) as session:
                 async with session.get(
                     url,
                     headers=_guarded_request_headers(self.config, url, minimal=minimal_headers),
@@ -1400,7 +1427,6 @@ class PlaywrightBackend(FetchBackend):
             cookie_value = build_cookie_header(self.config.cookies)
             extra_headers["Cookie"] = f"{existing}; {cookie_value}" if existing else cookie_value
         context_kwargs: dict[str, object] = {
-            "user_agent": self.config.user_agent,
             "ignore_https_errors": not self.config.verify_ssl,
             "extra_http_headers": extra_headers,
             "viewport": {
@@ -1408,6 +1434,9 @@ class PlaywrightBackend(FetchBackend):
                 "height": self.config.playwright_viewport_height,
             },
         }
+        # Without a configured User-Agent the browser keeps its own.
+        if self.config.user_agent:
+            context_kwargs["user_agent"] = self.config.user_agent
         # Obscura handles its own proxy via the obscura binary's --proxy flag;
         # only apply the generic proxy to plain Playwright contexts (ticket 027).
         if not self.config.obscura_enabled:
@@ -1816,7 +1845,9 @@ class PlaywrightBackend(FetchBackend):
             # default UA; a per-page extra header swaps the sent User-Agent for
             # this domain without recycling the shared context.
             if self.config.ua_map:
-                await page.set_extra_http_headers({"User-Agent": self.config.user_agent_for(url)})
+                page_headers = _user_agent_headers(self.config, url)
+                if page_headers:
+                    await page.set_extra_http_headers(page_headers)
             timeout_ms = self._timeout_ms(self.config.timeout_seconds)
             page.set_default_timeout(timeout_ms)
             page.set_default_navigation_timeout(timeout_ms)

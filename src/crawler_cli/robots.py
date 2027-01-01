@@ -455,7 +455,8 @@ class RobotsPolicyCache:
                 extra={"event": "scope_manifest_denied", "url": robots_url, "reason": scope_reason},
             )
             return None, {}, 0
-        req_headers = {"User-Agent": self._user_agent_for(robots_url)}
+        user_agent = self._user_agent_for(robots_url)
+        req_headers = {"User-Agent": user_agent} if user_agent else {}
         if self._fetch_response is not None:
             try:
                 guarded_response = await self._fetch_response(robots_url, "robots")
@@ -474,7 +475,7 @@ class RobotsPolicyCache:
         proxy = self._select_proxy(robots_url)
         try:
             timeout = aiohttp.ClientTimeout(total=min(self.config.timeout_seconds, 10.0))
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(timeout=timeout, skip_auto_headers=("User-Agent",)) as session:
                 async with session.get(
                     robots_url,
                     headers=req_headers,
