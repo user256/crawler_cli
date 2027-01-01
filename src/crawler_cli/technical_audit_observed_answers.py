@@ -494,7 +494,10 @@ def _interstitial(record: Json, _q: Json, _p: Json | None) -> object:
     ratio = rendered / raw if raw and rendered is not None else None
     parts = []
     if share is not None and share > 0.5:
-        parts.append(f"{record.get('overlay_kind') or 'overlay'} covers {share:.0%} of the viewport")
+        kind = str(record.get("overlay_kind") or "overlay")
+        # The probe words several layers as "overlays (mainly ...)".
+        verb = "cover" if kind.startswith("overlays ") else "covers"
+        parts.append(f"{kind} {verb} {share:.0%} of the viewport")
     if ratio is not None and ratio < 0.5:
         parts.append(f"rendered primary content is {ratio:.0%} of the raw HTML")
     # One clean half is not a clean page: both measurements are needed.
