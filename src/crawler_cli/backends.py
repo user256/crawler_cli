@@ -1348,6 +1348,8 @@ class PlaywrightBackend(FetchBackend):
         self._tracked_browser_pids: set[int] = set()
         self._managed_obscura_proc: asyncio.subprocess.Process | None = None
         self._obscura_stderr: list[str] = []
+        # Optional per-navigation measurement hook (audit_render_probes.PageProbe).
+        self.page_probe: Any = None
 
     @staticmethod
     def _timeout_ms(seconds: float) -> int:
@@ -1419,6 +1421,8 @@ class PlaywrightBackend(FetchBackend):
             proxy_setting = self._playwright_proxy_setting()
             if proxy_setting is not None:
                 context_kwargs["proxy"] = proxy_setting
+        if self.page_probe is not None:
+            context_kwargs.update(self.page_probe.context_options)
         # Auth is applied per-page in fetch() via page.route so it can be safely
         # origin-scoped (ticket 129).
         return context_kwargs
@@ -1734,6 +1738,8 @@ class PlaywrightBackend(FetchBackend):
         page = None
         try:
             page = await context.new_page()
+            if self.page_probe is not None:
+                await self.page_probe.attach(page)
             observed: dict[tuple[str, str, str], BrowserRequestObservation] = {}
             request_keys: dict[int, tuple[str, str, str]] = {}
             if self.config.discover_render_urls:
@@ -1856,6 +1862,8 @@ class PlaywrightBackend(FetchBackend):
                     )
                 except Exception:
                     render_settled = False
+            if self.page_probe is not None:
+                await self.page_probe.collect(page)
             html = await asyncio.wait_for(page.content(), timeout=self.config.timeout_seconds + 1.0)
             raw_text = None
             raw_text_truncated = False

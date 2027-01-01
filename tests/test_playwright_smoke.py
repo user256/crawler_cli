@@ -9,6 +9,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from crawler_cli.audit_render_probes import PageProbe, collect_render_observations
 from crawler_cli.auth import AuthConfig
 from crawler_cli.backends import PlaywrightBackend
 from crawler_cli.config import CrawlConfig
@@ -301,3 +302,58 @@ async def test_playwright_backend_recovers_after_timeout_and_cleans_up(playwrigh
     assert backend._playwright is None
     assert backend._active_pages == 0
     assert not backend._tracked_browser_pids
+
+
+@pytest.mark.asyncio
+async def test_audit_render_probes_measure_a_real_page(unused_tcp_port: int) -> None:
+    """Ticket 409: the render-trace and mobile-render page scripts run in Chromium."""
+
+    async def root(_request: web.Request) -> web.Response:
+        return web.Response(
+            content_type="text/html",
+            text="""<!doctype html><html><head><link rel="preconnect" href="https://hint.invalid"></head>
+<body><main><h1>Three plain words</h1><p id="out"></p></main>
+<div style="position:fixed;inset:0;background:#000c">We use cookies</div>
+<script>fetch('/api').then((r) => r.text()).then(() => { out.textContent = 'and two'; });</script></body></html>""",
+        )
+
+    async def api(_request: web.Request) -> web.Response:
+        return web.json_response({}, headers={"Cache-Control": "no-store"})
+
+    app = web.Application()
+    app.router.add_get("/", root)
+    app.router.add_get("/api", api)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+    url = f"http://127.0.0.1:{unused_tcp_port}/"
+    records = {}
+    try:
+        for mobile in (False, True):
+            engine = CrawlEngine(
+                CrawlConfig(
+                    backend="playwright",
+                    allow_private_network=True,
+                    allow_network_cidrs=("127.0.0.0/8",),
+                    capture_render_baseline=True,
+                    collect_web_vitals=True,
+                    playwright_executable_path=os.environ.get("CRAWLER_CLI_SMOKE_CHROMIUM", ""),
+                )
+            )
+            try:
+                collected = await collect_render_observations(
+                    engine, PageProbe(mobile=mobile), [(url, "home")], eligible_count=1, max_pages=1
+                )
+            finally:
+                await engine.close()
+            assert collected["coverage_state"] == "complete", collected["scope"]
+            records[mobile] = collected["records"][0]
+    finally:
+        await runner.cleanup()
+    assert records[False]["api_request_count"] == 1
+    assert records[False]["uncacheable_api_urls"] == [f"{url}api"]
+    assert records[False]["preconnect_origins"] == ["https://hint.invalid"]
+    assert records[False]["lcp_element"]["type"] == "text"
+    assert records[True]["overlay_viewport_share"] == 1
+    assert records[True]["overlay_kind"] == "cookie-consent"
+    assert records[True]["rendered_primary_words"] > records[True]["raw_primary_words"]

@@ -50,9 +50,75 @@ crawler-cli technical-audit-questions --audit audit.json --site-profile profile.
   queried and OCSP stapling is not observed, so `preload_status` and
   `ocsp_stapled` stay null and Q63 cannot reach Healthy from this source.
 
-Other kinds, such as render traces, mobile renders, locale probes and supplied
-Google records, are written directly in the format below by the tool or analyst
-that collected them.
+Other kinds, such as listing controls, image resources and supplied Google
+records, are written directly in the format below by the tool or analyst that
+collected them.
+
+### Live probes: hosts, paths, links and renders (ticket 409)
+
+```sh
+crawler-cli technical-audit-observations --crawl-run-id RUN --out observed.json \
+  --site-profile profile.json --scope-manifest manifest.json \
+  --probe-hosts \
+  --probe-utility-paths paths.json \
+  --recheck-external-links \
+  --render-trace --mobile-render
+```
+
+Each probe is opt-in. All of them fetch through the guarded engine, so robots
+rules, scope, the destination guard, the circuit breaker, `--probe-delay` and
+challenge detection apply, and no cookies or credentials are sent. The HTTP
+probes take the transport options above; the browser probes use only
+`--custom-ua`, `--probe-delay` and `--no-challenge-detection`, and guard
+destinations by URL interception rather than address pinning (as `crawl` does
+with Playwright).
+
+`--scope-manifest` (`crawler-cli/scope-manifest/1`) is required by
+`--probe-hosts` and `--recheck-external-links`, and by every live probe when the
+crawl run itself used an authorisation scope. Without a manifest, path and
+render probes stay on the run's seed and declared hosts.
+
+| Flag | Kind | What is requested | Cap (default, maximum) |
+|---|---|---|---|
+| `--probe-hosts` | `host-probe` | `https://HOST/` for each `nonproduction_hosts` entry of `--site-profile` that the manifest authorises; others are not even resolved | `--probe-hosts-max` 10, 25 |
+| `--probe-utility-paths FILE` | `utility-path-probe` | each approved path on each seed origin | `--utility-paths-max` 20, 100 |
+| `--recheck-external-links` | `external-link-recheck` | external `<a href>` targets found in stored HTML whose origin the manifest lists | `--external-links-max` 25, 25; 10,000 link instances, 25 source pages per target |
+| `--render-trace`, `--mobile-render` | `render-trace`, `mobile-render` | saved 200 HTML pages, round-robin by template; mobile is a 390x844 touch viewport | `--render-per-template` 3; `--render-max-pages` 10, 50 |
+
+The utility path policy is the operator's approved list:
+
+```json
+{
+  "protected": ["/admin/", {"path": "/drafts/", "protected_content_marker": "Unpublished draft"}],
+  "public-utility": ["/preview/example"]
+}
+```
+
+A protected URL is counted as denied on a 401, 404, 410 or a redirect to a
+login URL (which is not followed), and as exposed only when a 200 body contains
+its `protected_content_marker`. A 200 that asks for a password and lacks the
+marker is denied. Any other 200, including a login page with no marker to
+compare against, is `inconclusive`.
+
+Every record has a `state`. Only `answered` records carry the fields the
+answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
+`server_error`, `http_error` (renders only), `robots_disallowed`,
+`robots_unavailable`, `timeout` (including a render that never settled),
+`transport_error`, `destination_denied`, `out_of_scope`, `not_authorised`,
+`not_admitted`, `capped`, `intermittent` (a link that failed once),
+`inconclusive` and `unavailable` (Playwright missing or unable to start; the
+record and collection scope carry the reason). Any of these, or a cap that left
+something out, makes the collection partial.
+
+Limits of these sources:
+
+- `host-probe` covers the profile list only; hosts found in links or
+  certificate logs are not discovered.
+- External links come from stored raw HTML, so links added by JavaScript are
+  not rechecked.
+- Renders are lab measurements without interaction, so INP is not recorded.
+  `overlay_viewport_share` samples a 20x20 grid for fixed or sticky layers that
+  do not wrap the main content.
 
 ## Format
 
