@@ -231,6 +231,7 @@ async def test_technical_audit_counts_responses_by_what_was_served(store: Asyncp
                 content_type=None,
                 fetch_backend="test",
                 extracted=None,
+                raw_html=None,
             )
         )
     await store.update_crawl_run_status(run_id, "complete")
