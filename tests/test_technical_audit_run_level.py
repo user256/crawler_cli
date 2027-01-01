@@ -703,3 +703,22 @@ def test_untested_statuses_are_never_findings(status) -> None:
         assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]
     robots = _check(_site_audit(robots="", robots_status=status), "robots-controls")
     assert robots["status"] == "partial"
+
+
+def test_cross_file_and_same_file_repeats_are_both_reported_once_per_url() -> None:
+    other = f"{BASE}/other.xml"
+    audit = _site_audit(
+        robots=f"User-agent: *\nSitemap: {_SITEMAP}\nSitemap: {other}\n",
+        responses={other: _response(other, _urlset(_PAGE, _PAGE), "application/xml")},
+    )
+    check = _check(audit, "sitemap-integrity")
+    assert "two different sitemap files" in str(check["evidence"])
+    assert "more than once in the same sitemap file" in str(check["evidence"])
+    assert check["affected_count"] == 1
+
+
+@pytest.mark.parametrize("initial", [0, 304, 408, 429, 503])
+def test_an_untested_first_response_is_not_judged_by_what_followed(initial) -> None:
+    page = {**_GOOD_PAGE, "initial_status_code": initial, "final_status_code": 404}
+    check = _check(_site_audit(pages={_PAGE: page}), "sitemap-integrity")
+    assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]

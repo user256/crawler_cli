@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import time
 from types import SimpleNamespace
 
 import aiohttp
@@ -14,6 +15,7 @@ from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _decode_body, 
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.current_site_files import build_site_file_scope, collect_current_site_files, project_current_site_files
+from crawler_cli.technical_audit_run_checks import current_site_checks
 from crawler_cli.models import FetchResponse
 from crawler_cli.robots import RobotsPolicyCache, _RobotsRules
 from crawler_cli.sitemap import discover_sitemap_paths
@@ -603,3 +605,135 @@ async def test_the_policy_path_does_not_call_a_configured_cut_a_sniff():
 )
 def test_the_charset_parameter_is_read_in_any_case_and_quoting(content_type, expected):
     assert _decode_body(b"caf\xe9", content_type) == expected
+
+
+def _index_of(*children: str) -> bytes:
+    body = "".join(f"<sitemap><loc>{child}</loc></sitemap>" for child in children)
+    return f'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{body}</sitemapindex>'.encode()
+
+
+_OTHER = f"{BASE}/main.xml"
+_INDEXED = f"{BASE}/index.xml"
+_HTML = b"<!doctype html><html><head><title>Home</title></head><body>Welcome</body></html>"
+
+
+def _findings(result: dict[str, object]) -> dict[str, str]:
+    records, _ = project_current_site_files(result)
+    check = current_site_checks(records)["sitemap-integrity"]
+    return {str(row["url"]): str(row["problem"]) for row in check.evidence}
+
+
+# Every way a sitemap can be found, against every answer it can give. Each row is
+# (locations read, substring of the finding or None, collection complete).
+_BOTH = ["/m", "/t"]
+_MAIN_ONLY = ["/m"]
+_MATRIX = {
+    ("declared", "own"): (_BOTH, None, True),
+    ("listed", "own"): (_BOTH, None, True),
+    ("guessed", "own"): (_BOTH, None, True),
+    ("declared", "redirect"): (_MAIN_ONLY, None, True),
+    ("listed", "redirect"): (_MAIN_ONLY, None, True),
+    ("guessed", "redirect"): (_MAIN_ONLY, None, True),
+    ("declared", "copy"): (["/m", "/m"], "two different sitemap files", True),
+    ("listed", "copy"): (["/m", "/m"], "two different sitemap files", True),
+    ("guessed", "copy"): (_MAIN_ONLY, None, True),
+    ("declared", "html"): (_MAIN_ONLY, "HTML page", False),
+    ("listed", "html"): (_MAIN_ONLY, "HTML page", False),
+    ("guessed", "html"): (_MAIN_ONLY, None, True),
+    ("declared", "404"): (_MAIN_ONLY, "HTTP 404", False),
+    ("listed", "404"): (_MAIN_ONLY, "HTTP 404", False),
+    ("guessed", "404"): (_MAIN_ONLY, None, True),
+    ("declared", "untested"): (_MAIN_ONLY, None, False),
+    ("listed", "untested"): (_MAIN_ONLY, None, False),
+    ("guessed", "untested"): (_MAIN_ONLY, None, False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("found_by", "answer"), list(_MATRIX))
+async def test_every_way_of_finding_a_sitemap_against_every_answer(found_by, answer):
+    locations, finding, complete = _MATRIX[found_by, answer]
+    target = f"{BASE}/sitemap_index.xml" if found_by == "guessed" else f"{BASE}/target.xml"
+    main = _urlset_of(f"{BASE}/m")
+    replies = {
+        "own": _response(target, _urlset_of(f"{BASE}/t"), "application/xml"),
+        "redirect": _redirected(target, _OTHER, main),
+        "copy": _response(target, main, "application/xml"),
+        "html": _response(target, _HTML, "text/html"),
+        "404": _response(target, b"gone", "text/plain", status=404),
+        "untested": _response(target, b"busy", "text/plain", status=503),
+    }
+    responses = {_OTHER: _response(_OTHER, main, "application/xml"), target: replies[answer]}
+    declared = [_OTHER]
+    if found_by == "declared":
+        declared.append(target)
+    elif found_by == "listed":
+        declared.append(_INDEXED)
+        responses[_INDEXED] = _response(_INDEXED, _index_of(target), "application/xml")
+
+    result = await _collect(responses, declared)
+
+    assert [row["url"].removeprefix(BASE) for row in result["entries"]] == locations
+    assert result["complete"] is complete
+    findings = _findings(result)
+    if finding is None:
+        assert findings == {}
+    else:
+        [problem] = findings.values()
+        assert finding in problem
+    copies = [copy["url"] for row in result["documents"] for copy in row.get("identical_copies", [])]
+    assert copies == ([target] if (found_by, answer) == ("guessed", "copy") else [])
+
+
+@pytest.mark.asyncio
+async def test_identical_copies_are_shown_in_the_check_output():
+    body = _urlset_of(*_LOCS)
+    copy = f"{BASE}/sitemap_index.xml"
+    result = await _collect({url: _response(url, body, "application/xml") for url in (_MAIN, copy)})
+    records, _ = project_current_site_files(result)
+    check = current_site_checks(records)["sitemap-integrity"]
+    assert "Identical copies at undeclared paths, counted once (1)" in check.interpretation
+    assert copy in check.interpretation
+    assert {"identical_copies_at_undeclared_paths": 1, "urls": [copy]} in check.verified_evidence
+
+
+@pytest.mark.asyncio
+async def test_a_guessed_copy_read_first_gives_way_to_the_listed_file():
+    """The listed file is only discovered after the guessed one has been read."""
+    child, index = f"{BASE}/child.xml", f"{BASE}/sitemap_index.xml"
+    body = _urlset_of(f"{BASE}/a")
+    responses = {
+        _MAIN: _response(_MAIN, body, "application/xml"),
+        index: _response(index, _index_of(child), "application/xml"),
+        child: _response(child, body, "application/xml"),
+    }
+    result = await _collect(responses)
+    [entry] = result["entries"]
+    assert entry["source_sitemap"] == child
+
+
+@pytest.mark.asyncio
+async def test_a_guessed_path_that_turns_out_to_be_listed_is_judged_as_listed():
+    index = f"{BASE}/sitemap_index.xml"
+    result = await _collect({index: _response(index, _index_of(_MAIN), "application/xml")})
+    assert "HTTP 404" in _findings(result)[_MAIN] and result["complete"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"Not found", b"<broken"])
+async def test_a_guessed_path_that_is_neither_html_nor_a_sitemap_stays_incomplete(body):
+    text = f"{BASE}/sitemap.txt"
+    result = await _collect({text: _response(text, body, "text/plain")})
+    assert result["complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_huge_index_is_bounded_and_quick():
+    body = _index_of(*(f"{BASE}/child-{number}.xml" for number in range(50_000)))
+    started = time.monotonic()
+    result = await _collect({_MAIN: _response(_MAIN, body, "application/xml")}, [_MAIN], max_sitemaps=20)
+    assert time.monotonic() - started < 10
+    assert result["complete"] is False
+    assert len(result["rejected_sitemaps"]) <= 5 and len(result["documents"]) <= 40
+    omitted = sum(row.get("omitted_count", 1) for row in result["rejected_sitemaps"])
+    assert omitted >= 49_900
