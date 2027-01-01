@@ -27,7 +27,13 @@ from .technical_audit_evidence import (
     _profile_value,
     unit_label,
 )
-from .technical_audit_tickets import _placeholders, _render, _sample_urls, ticket_sheet_table
+from .technical_audit_tickets import (
+    _placeholders,
+    _render,
+    _sample_urls,
+    crawler_scope_summary,
+    ticket_sheet_table,
+)
 from .profile_indexability_audit import analyse_profile_indexability
 from .crawl_depth_audit import analyse_priority_crawl_depth
 from .performance_distribution import analyse_performance_distribution
@@ -460,8 +466,10 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
     canonical = _check_kinds("canonical-declarations", "html-header-canonical-mismatch")(audit, question, profile)
     if not robots.available or not canonical.available:
         return Evidence(available=False, note=robots.note or canonical.note)
+    scopes = crawler_scope_summary(robots.rows)
     return Evidence(
         rows=[*robots.rows, *canonical.rows],
+        note=f"Robots conflicts by crawler scope (pages): {scopes}." if scopes else "",
         denominator=robots.denominator,
         coverage_complete=robots.coverage_complete and canonical.coverage_complete,
         language_check="indexability-segmentation",
@@ -1050,6 +1058,7 @@ def question_ticket_rows(
                 f"{entry['question']} Yes: {count}{tested} in run {values['run_id']}.",
                 f"Rule: {entry['issue_if']}",
                 str(entry["why"]),
+                f"Crawlers affected (pages): {values['crawler_scope']}." if values["crawler_scope"] else "",
                 f"See the {tab} tab for every row."
                 + (f"\n\nExamples:\n{values['sample_urls']}" if values["sample_urls"] else ""),
             )

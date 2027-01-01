@@ -20,7 +20,7 @@ from .schema import JSON_LD_PARSER_MODE, _PARSER
 
 
 TECHNICAL_AUDIT_SCHEMA_VERSION = "crawler-cli/technical-audit/3"
-TECHNICAL_AUDIT_RULESET_VERSION = "technical-audit-rules/2"
+TECHNICAL_AUDIT_RULESET_VERSION = "technical-audit-rules/3"
 
 # The report names are run-scoped and have no dependency on a changing live
 # endpoint.  Keep this list explicit so additions are intentional and appear
@@ -455,6 +455,8 @@ def build_technical_audit(
 
     indexability_rows = [row for row in rows["indexability"] if row.get("content_extracted") is True]
     indexability_conflicts, indexability_unknown = _indexability_conflicts(indexability_rows)
+    # Snapshots predating content_extracted were never assessed either.
+    indexability_unknown += sum(row.get("content_extracted") is None for row in rows["indexability"])
     schema_defects = [row for row in rows["schema-compatibility"] if row.get("is_valid") is False]
     link_failures = _link_target_failures(rows["internal-link-quality"])
     locale_signature_count = _optional_int(context.get("locale_signature_count"))
@@ -1062,7 +1064,8 @@ def _indexability_conflicts(
         conflicts = directive_conflicts(declarations)
         if conflicts:
             finding = {key: value for key, value in row.items() if key != "directive_evidence"}
-            findings.append({**finding, "conflicts": conflicts})
+            scopes = sorted({str(conflict["crawler_scope"]) for conflict in conflicts})
+            findings.append({**finding, "crawler_scope": ", ".join(scopes), "conflicts": conflicts})
     return findings, unknown
 
 
@@ -1104,9 +1107,11 @@ def _declaration_summary(row: Mapping[str, object]) -> str:
 def _indexability_actions(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
     return [
         _action(
-            problem="Conflicting indexability directives",
+            problem=f"Conflicting indexability directives ({row.get('crawler_scope')})",
             url=row.get("url", ""),
-            explanation=f"Explicit directives contradict each other. {_declaration_summary(row)}.",
+            explanation=(
+                f"Explicit directives contradict each other for {row.get('crawler_scope')}. {_declaration_summary(row)}."
+            ),
             fix="Choose one intended indexability state and make every declaration for that crawler agree.",
             impact="Conflicting signals can lead to unintended indexation handling.",
             evidence="indexability-segmentation",

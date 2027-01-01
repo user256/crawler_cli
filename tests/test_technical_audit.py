@@ -14,6 +14,11 @@ from crawler_cli.technical_audit import (
     audit_sheet_tables,
     build_technical_audit,
 )
+from crawler_cli.technical_audit_questions import (
+    answer_questions,
+    load_question_registry,
+    question_ticket_rows,
+)
 from crawler_cli.technical_audit_tickets import (
     TICKET_COLUMNS,
     build_ticket_register,
@@ -330,6 +335,42 @@ def test_booleans_without_usable_declarations_are_unknown(evidence):
     for audit in (_indexability_audit(evidence), _indexability_audit(_declared(NOINDEX), evidence)):
         assert (_segmentation(audit)["status"], _segmentation(audit)["evidence"]) == ("unavailable", [])
         assert audit["audit_log"] == []
+
+
+@pytest.mark.parametrize("extracted", [None, "missing"])
+def test_boolean_only_rows_without_an_extraction_flag_are_unavailable(extracted):
+    row = {"url": "https://e.test/old", "html_meta_allows": False, "http_header_allows": True}
+    if extracted is None:
+        row |= {"content_extracted": None, "directive_evidence": None}
+    audit = build_technical_audit(
+        crawl_run_id="run-1",
+        reports={"indexability": [row]},
+        run_context={"completion_state": "complete", "parsed_html_count": 1},
+    )
+    assert _segmentation(audit)["status"] == "unavailable"
+
+
+def test_agent_specific_contradiction_is_scoped_in_the_check_ticket_and_answer():
+    evidence = _declared('<meta name="googlebot" content="index, noindex">')
+    audit = _indexability_audit(evidence)
+    audit["source_coverage"]["stored-html"]["available"] = True
+    assert _segmentation(audit)["evidence"][0]["crawler_scope"] == "googlebot only"
+    [action] = audit["audit_log"]
+    assert action["Problem"] == "Conflicting indexability directives (googlebot only)"
+    assert "for googlebot only" in action["Explanation"]
+
+    language = load_ticket_language()
+    [ticket] = [
+        row for row in build_ticket_register(audit, language) if row["Label"] == "Conflicting indexability directives"
+    ]
+    assert "Crawlers affected (pages): googlebot only: 1." in ticket["Description"]
+
+    registry = load_question_registry()
+    question = next(item for item in registry["questions"] if item["id"] == "Q94")
+    answers = answer_questions(audit, {**registry, "questions": [question]})
+    assert "googlebot only: 1" in " ".join(answers[0]["notes"])
+    [row] = question_ticket_rows(audit, registry, answers, language)
+    assert "Crawlers affected (pages): googlebot only: 1." in row["Description"]
 
 
 def test_a_conflict_beside_unknown_pages_is_reported_as_partial_coverage():

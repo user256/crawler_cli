@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping
 from typing import SupportsIndex, SupportsInt
 from pathlib import Path
@@ -158,10 +159,18 @@ def _placeholders(audit: Mapping[str, object], check: Mapping[str, object], evid
         "affected_pct": _share(affected, population),
         "unit": _unit_for(check),
         "sample_urls": "\n".join(_sample_urls(evidence)),
+        "crawler_scope": crawler_scope_summary(evidence),
         "evidence_tab": str(check.get("detail_sheet", "Evidence")),
         "missing_evidence": str(check.get("required_evidence", "")),
         "qualification": str(check.get("qualification") or ""),
     }
+
+
+def crawler_scope_summary(evidence: object) -> str:
+    """Count rows by the crawlers their contradiction applies to; blank for unscoped evidence."""
+    rows = evidence if isinstance(evidence, list) else []
+    counts = Counter(str(row["crawler_scope"]) for row in rows if isinstance(row, Mapping) and "crawler_scope" in row)
+    return "; ".join(f"{scope}: {count:,}" for scope, count in sorted(counts.items()))
 
 
 def _inline_evidence(identifier: str, check: Mapping[str, object], evidence: object) -> str:

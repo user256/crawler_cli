@@ -36,7 +36,10 @@ def directive_conflicts(evidence: Iterable[RobotsDirectiveEvidence]) -> list[dic
 
 def _conflict(left: RobotsDirectiveEvidence, right: RobotsDirectiveEvidence) -> dict[str, object]:
     declarations = [left] if left is right else [left, right]
+    # A named declaration narrows the contradiction to that crawler.
+    agent = right.user_agent if left.user_agent == "*" else left.user_agent
     return {
+        "crawler_scope": "all crawlers" if agent == "*" else f"{agent} only",
         "channels": [item.channel for item in declarations],
         "user_agents": [item.user_agent for item in declarations],
         "declarations": [
