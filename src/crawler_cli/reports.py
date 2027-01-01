@@ -496,7 +496,9 @@ class CrawlReports:
             -- status is an answer in itself.
             CROSS JOIN LATERAL (
                 SELECT (
-                    COALESCE(s.final_status_code, 0) NOT IN (204, 205, 304)
+                    -- No status at all is counted as untested below, not as unparsed.
+                    COALESCE(s.final_status_code, 0) >= 200
+                    AND s.final_status_code NOT IN (204, 205, 304)
                     AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
                     AND NOT (
                         COALESCE(s.final_url_id, s.url_id) <> s.url_id
