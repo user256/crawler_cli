@@ -6,6 +6,7 @@ from .backends import build_backend
 from .config import BackendName, CrawlConfig
 from .extract import extract_page_data
 from .models import ExtractedContent, FetchResponse
+from .response_headers import ResponseHeaders
 
 
 async def fetch_page(
@@ -44,4 +45,7 @@ def extract_page(
     url: str,
 ) -> ExtractedContent:
     """Extract SEO-relevant fields from a fetched HTML document."""
-    return extract_page_data(html, url, dict(headers or {}))
+    # Copying into a plain dict would lose the repeated field lines.
+    if not isinstance(headers, ResponseHeaders):
+        headers = ResponseHeaders((headers or {}).items())
+    return extract_page_data(html, url, headers)

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..models import FetchResponse
+from ..response_headers import header_lines
 
 
 @dataclass(slots=True)
@@ -269,9 +270,10 @@ class AnalyticsDetector:
         hits.extend(self._web_pixel_hits(text))
 
         # 5. Response headers / cookies
-        set_cookie = headers.get("set-cookie", "")
+        # One field line at a time: a match must not run into another cookie.
+        cookie_lines = header_lines(headers, "set-cookie")
         for vendor, category, evidence_type, pattern, id_pattern, confidence in self._cookie_patterns:
-            for match in pattern.finditer(set_cookie):
+            for match in (found for line in cookie_lines for found in pattern.finditer(line)):
                 snippet = match.group(0)[:200]
                 identifier = self._extract_identifier(match, id_pattern)
                 hits.append(AnalyticsHit(vendor, category, identifier, evidence_type, snippet, confidence))
