@@ -20,6 +20,7 @@ from crawler_cli.audit_observations import (
     validate_observation_bundle,
 )
 from crawler_cli.technical_audit import build_technical_audit
+from crawler_cli.technical_audit_observed_answers import _interstitial
 from crawler_cli.technical_audit_questions import (
     answer_questions,
     default_site_profile_example_path,
@@ -804,3 +805,17 @@ def test_questions_tab_notes_state_the_tested_population_unit() -> None:
     tables = questions_sheet_tables(audit, REGISTRY, answers, question_ticket_rows(audit, REGISTRY, answers))
     row = next(row for row in tables["Questions"][1:] if row[1] == "Q63")
     assert row[7] == 1 and row[10].startswith("Tested: 1 host.")
+
+
+@pytest.mark.parametrize(
+    ("share", "kind", "finding"),
+    [
+        (0.5, "cookie-consent", None),
+        (10340 / 20678, "cookie-consent", "cookie-consent covers 50% of the viewport"),
+        (0.63, "overlays (mainly cookie-consent)", "overlays (mainly cookie-consent) cover 63% of the viewport"),
+    ],
+)
+def test_overlay_finding_is_strictly_over_half_and_worded_for_its_layers(share, kind, finding):
+    record = {"overlay_viewport_share": share, "overlay_kind": kind, "raw_primary_words": 9}
+    record["rendered_primary_words"] = 9
+    assert _interstitial(record, {}, None) == finding

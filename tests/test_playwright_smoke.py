@@ -12,7 +12,7 @@ import pytest_asyncio
 from aiohttp import web
 
 from crawler_cli import destination_proxy
-from crawler_cli.audit_render_probes import PageProbe, collect_render_observations
+from crawler_cli.audit_render_probes import MOBILE_VIEWPORT, PageProbe, collect_render_observations
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.auth import AuthConfig
 from crawler_cli.backends import PlaywrightBackend
@@ -1308,3 +1308,171 @@ async def test_render_follows_the_first_of_repeated_location_lines() -> None:
         await runner.cleanup()
     assert record["state"] == "answered", record
     assert "/first" in seen and "/second" not in seen and "/first, /second" not in seen
+
+
+_HEADER = '<header style="position:sticky;top:0;height:66px;background:#fff">Shop</header>'
+_CARD = "position:fixed;left:16px;top:398px;width:358px;height:430px;background:#fff;border-radius:16px"
+_DIM = "position:fixed;inset:0;background:rgba(0,0,0,.6)"
+_CONSENT = f'<div style="{_CARD}">We use cookies <button>Accept</button></div>'
+_CARD_SHARE = 358 * 430 / (390 * 844)
+
+
+_MIXED = "overlays (mainly {})"
+_FULL_CLEAR = "position:fixed;inset:0"
+_OVERLAY_CASES: list[tuple[str, float, str | None]] = [
+    (_HEADER + _CONSENT, _CARD_SHARE, "cookie-consent"),
+    (f'<div style="{_DIM};background:#000;color:#fff">Are you over 18?</div>', 1.0, "age-gate"),
+    (
+        _HEADER + '<div style="position:fixed;left:0;right:0;bottom:0;height:211px;background:#eee">'
+        "Cookie consent</div>",
+        0.25,
+        "cookie-consent",
+    ),
+    (_HEADER, 0.0, None),
+    ('<div style="position:fixed;top:0;left:0;right:0;height:66px;background:#fff">Menu</div>', 0.0, None),
+    (f'<div style="{_DIM}"></div>{_CONSENT}', 1.0, _MIXED.format("fixed overlay")),
+    (f'<div style="{_DIM}">{_CONSENT}</div>', 1.0, "cookie-consent"),
+    ("", 0.0, None),
+    # A modal dialog holds the whole page behind it.
+    (
+        "<dialog id=d>We use cookies</dialog><script>document.getElementById('d').showModal()</script>",
+        1.0,
+        "cookie-consent",
+    ),
+    # A page may forbid inline styles; click-through overlays are still measured.
+    (
+        "<meta http-equiv=Content-Security-Policy content=\"style-src 'none'\">"
+        "<div id=c>Join us</div><script>const s = new CSSStyleSheet(); s.replaceSync("
+        "'#c{position:fixed;inset:0;background:#000;pointer-events:none}'); document.adoptedStyleSheets=[s]</script>",
+        1.0,
+        "fixed overlay",
+    ),
+    # A transparent wrapper is not what it wraps.
+    (f'<div style="position:fixed;inset:0;pointer-events:none">{_CONSENT}</div>', _CARD_SHARE, "cookie-consent"),
+    (
+        '<div style="position:fixed;inset:0;pointer-events:none;background:rgba(0,0,0,.7)">Join us</div>',
+        1.0,
+        "fixed overlay",
+    ),
+    # Decoration behind the page covers nothing.
+    ('<div style="position:fixed;inset:0;z-index:-1;background:#ddd"></div>', 0.0, None),
+    ('<div style="position:fixed;inset:0;opacity:0;background:#000"></div>', 0.0, None),
+    # Unrelated layers add up.
+    (
+        '<div style="position:fixed;left:0;top:100px;width:390px;height:300px;background:#eee">Offer</div>'
+        '<div style="position:fixed;left:0;top:500px;width:390px;height:200px;background:#eee">Cookies</div>',
+        500 / 844,
+        _MIXED.format("fixed overlay"),
+    ),
+    (
+        f"<div id=host></div><script>document.getElementById('host').attachShadow({{mode:'open'}})"
+        f".innerHTML = '<div style=\"{_CARD}\">We use cookies</div>'</script>",
+        _CARD_SHARE,
+        "cookie-consent",
+    ),
+    # A clear wrapper whose child dims the page, and a separate dialog.
+    (
+        f'<div style="{_FULL_CLEAR}"><div style="height:100%;background:rgba(0,0,0,.6)"></div></div>{_CONSENT}',
+        1.0,
+        _MIXED.format("fixed overlay"),
+    ),
+    # A sheet over a backdrop leaves only its top strip showing; that is no header.
+    (
+        f'<div style="{_DIM}"></div><div style="position:fixed;left:0;right:0;top:100px;bottom:0;background:#fff">'
+        "Cookies</div>",
+        1.0,
+        _MIXED.format("cookie-consent"),
+    ),
+    (
+        '<div style="position:fixed;left:0;top:100px;width:390px;height:300px;background:#eee">Offer</div>'
+        '<div style="position:fixed;left:0;right:0;bottom:0;height:160px;background:#eee">Cookie consent</div>',
+        460 / 844,
+        _MIXED.format("fixed overlay"),
+    ),
+    (f'<div style="{_DIM}"><article><h2>Subscribe</h2></article></div>', 1.0, "fixed overlay"),
+    (f'<div role="dialog" style="{_DIM}"><main>Subscribe</main></div>', 1.0, "fixed overlay"),
+    # A fixed application shell around the content is not an overlay.
+    (f'<div style="{_FULL_CLEAR};background:#fff"><main>App</main></div>', 0.0, None),
+    # A card's own header is part of the card.
+    (f'<div style="{_CARD}"><header style="height:80px">We use cookies</header></div>', _CARD_SHARE, "cookie-consent"),
+    # A painted dialog that dims the page with its own pseudo-element.
+    (
+        "<style>#d::before{content:'';position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:-1}</style>"
+        '<div id=d style="position:fixed;left:16px;top:398px;width:358px;height:430px;background:#fff">Cookies</div>',
+        1.0,
+        "cookie-consent",
+    ),
+    # A small pseudo-element is decoration: a clear wrapper with a badge covers only its button.
+    (
+        "<style>#w::after{content:'';position:absolute;right:20px;top:20px;width:12px;height:12px;background:red}"
+        '</style><div id=w style="position:fixed;inset:0;pointer-events:none"><button style="position:absolute;'
+        'right:16px;bottom:16px;width:100px;height:100px;border:0;background:#06c">Chat</button></div>',
+        100 * 100 / (390 * 844),
+        "fixed overlay",
+    ),
+    (
+        "<style>#d::before{content:'';position:absolute;right:8px;top:-60px;width:40px;height:40px;background:red}"
+        f'</style><div id=d style="{_CARD}">Cookies</div>',
+        _CARD_SHARE,
+        "cookie-consent",
+    ),
+    # A dimmer that has not faded in yet is not seen.
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;opacity:0}</style>"
+        '<div id=w style="position:fixed;inset:0;pointer-events:none"></div>',
+        0.0,
+        None,
+    ),
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;visibility:hidden}</style>"
+        '<div id=w style="position:fixed;inset:0;pointer-events:none"></div>',
+        0.0,
+        None,
+    ),
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;opacity:.15}</style>"
+        '<div id=w style="position:fixed;inset:0;opacity:.5"></div>',
+        0.0,
+        None,
+    ),
+    # 10340 of 20678 points: just above half, where rounding would lose the finding.
+    (
+        '<div style="position:fixed;left:0;right:0;bottom:0;height:420px;background:#eee">Offer</div>'
+        '<div style="position:fixed;left:0;top:420px;width:200px;height:4px;background:#eee"></div>',
+        10340 / 20678,
+        _MIXED.format("fixed overlay"),
+    ),
+]
+
+
+@pytest.mark.asyncio
+async def test_mobile_overlay_share_and_kind() -> None:
+    """One browser renders every case: launching one for each made the CI job slow."""
+    viewport = "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    routes = {}
+    for index, (overlay, _, _) in enumerate(_OVERLAY_CASES):
+        # A sticky header only sticks at the top when it comes before the content.
+        header, rest = (_HEADER, overlay.removeprefix(_HEADER)) if overlay.startswith(_HEADER) else ("", overlay)
+        body = f"{header}<main>{'<p>Product text here.</p>' * 40}</main>{rest}"
+        routes[f"/{index}"] = (200, f"{viewport}<body style='margin:0'>{body}</body>", "")
+    engine = _render_engine()
+    # The command's phone viewport.
+    engine.config.playwright_viewport_width, engine.config.playwright_viewport_height = MOBILE_VIEWPORT
+    async with server(routes) as (source, _):
+        pages = [(f"{source}{path}", "home") for path in routes]
+        try:
+            collected = await collect_render_observations(
+                engine, PageProbe(mobile=True), pages, eligible_count=len(pages), max_pages=len(pages)
+            )
+        finally:
+            await engine.close()
+    wrong = [
+        (index, overlay, record)
+        for index, ((overlay, share, kind), record) in enumerate(zip(_OVERLAY_CASES, collected["records"], strict=True))
+        if record["state"] != "answered"
+        or record["overlay_viewport_share"] != pytest.approx(share, abs=0.01)
+        or record["overlay_kind"] != kind
+    ]
+    assert not wrong, wrong
+    just_above = collected["records"][-1]["overlay_viewport_share"]
+    assert just_above == 10340 / 20678 and round(just_above, 4) == 0.5
