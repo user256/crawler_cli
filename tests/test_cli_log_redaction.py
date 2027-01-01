@@ -174,7 +174,7 @@ def test_proxy_credentials_are_not_logged(site: _Site, tmp_path: Path, source: s
 def test_a_failed_crawl_does_not_log_the_secrets(tmp_path: Path) -> None:
     result = _crawl(
         tmp_path,
-        f"http://u:{SECRET}@127.0.0.1:1/",
+        "http://127.0.0.1:1/",
         "--cookie",
         f"sid={SECRET}",
         "--proxy",

@@ -100,6 +100,7 @@ from .remap import Remap
 from .response_headers import ResponseHeaders
 from .reports import TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports, mark_heading_wrapping_links
 from .technical_audit import TECHNICAL_AUDIT_REPORTS, audit_sheet_tables, build_technical_audit
+from .url_credentials import ADVICE, CredentialsInURLError, has_userinfo, host_and_port, refuse_userinfo
 from .technical_audit_tickets import (
     TicketLanguageError,
     build_ticket_register,
@@ -305,7 +306,7 @@ def _primary_seed_host(args: argparse.Namespace) -> str:
     if csv_file:
         hosts = {
             urlsplit(url).netloc.lower()
-            for url in load_urls_from_csv(csv_file, column=getattr(args, "csv_column", None))
+            for url in load_urls_from_csv(csv_file, column=getattr(args, "csv_column", None), refuse_credentials=True)
             if urlsplit(url).netloc
         }
     if len(hosts) == 1:
@@ -628,7 +629,7 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
     )
     csv_urls: list[str] = []
     if getattr(args, "csv_file", None):
-        csv_urls = load_urls_from_csv(args.csv_file, column=args.csv_column)
+        csv_urls = load_urls_from_csv(args.csv_file, column=args.csv_column, refuse_credentials=True)
 
     obscura_enabled = getattr(args, "obscura", False)
     obscura_stealth = _resolve_obscura_stealth(args)
@@ -1774,7 +1775,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
         _err("Error: provide a seed URL, one or more --seed-url values, or --csv-file")
         return EXIT_VALIDATION
     if args.csv_file and not seeds and not args.csv_seed:
-        csv_urls = load_urls_from_csv(args.csv_file, column=args.csv_column)
+        csv_urls = load_urls_from_csv(args.csv_file, column=args.csv_column, refuse_credentials=True)
         if not csv_urls:
             _err("Error: CSV contains no crawl URLs")
             return EXIT_VALIDATION
@@ -1963,12 +1964,12 @@ async def _run_crawl(args: argparse.Namespace) -> int:
         if args.archive_org_check and seeds:
             seen_domains: set[str] = set()
             for seed in seeds:
-                domain = seed.split("://", 1)[-1].split("/")[0].lower()
+                domain = host_and_port(seed)
                 if not domain or domain in seen_domains:
                     continue
                 seen_domains.add(domain)
                 audit = await audit_archive_urls(domain, store, config, output_dir=args.output_dir)
-                print(f"Archive audit [{scrub_text(domain)}]: {audit.archive_url_count} historical URLs")
+                print(f"Archive audit [{domain}]: {audit.archive_url_count} historical URLs")
                 logger.info("  Missing: %d", len(audit.missing_urls))
                 logger.info("  Legacy issues: %d", len(audit.legacy_issues))
                 if args.output_dir:
@@ -4433,6 +4434,7 @@ def _render_template_labels(args: argparse.Namespace) -> dict[str, str]:
         csv_file,
         column=args.csv_column,
         label_column=getattr(args, "csv_template_column", "template"),
+        refuse_credentials=True,
     )
     return {url: label for url, label in labelled if label}
 
@@ -4670,6 +4672,14 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
                 await store.close()
                 store = None
                 _err(f"Error: crawl run not found: {source_run_id}")
+                return EXIT_VALIDATION
+            if any(has_userinfo(str(seed)) for seed in source_run.get("seed_urls") or []):
+                await store.close()
+                store = None
+                _err(
+                    f"Error: crawl run {source_run_id} cannot be reused: it was started with a user name or password "
+                    f"in a seed URL. Start a new crawl and {ADVICE}"
+                )
                 return EXIT_VALIDATION
             candidates = await store.fetch_render_comparison_candidates(run_id=source_run_id)
         except (OSError, ValueError, asyncpg.PostgresError) as exc:
@@ -5993,6 +6003,43 @@ async def _dispatch(args: argparse.Namespace) -> int:
     return 2
 
 
+def _refuse_credential_urls(args: argparse.Namespace) -> None:
+    """Refuse site URLs with userinfo before anything is logged, stored or requested.
+
+    URL lists read from files are checked by their loaders, which name the row.
+    """
+
+    def values(name: str) -> list[str]:
+        value = getattr(args, name, None)
+        items = value if isinstance(value, list) else [value]
+        return [item for item in items if isinstance(item, str)]
+
+    try:
+        for name, label in (
+            ("url", "the URL argument"),
+            ("seed_urls", "--seed-url"),
+            ("urls", "--urls"),
+            ("base_url", "--base-url"),
+            ("site_host", "--site-host"),
+        ):
+            refuse_userinfo(values(name), label)
+        refuse_userinfo(",".join(values("allowed_hosts")).split(","), "--allowed-hosts")
+        profile = Path(getattr(args, "site_profile", None) or "")
+        if profile.is_file():
+            try:
+                loaded = json.loads(profile.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = None  # the command reports an unreadable profile
+            if isinstance(loaded, dict):
+                hosts = loaded.get("nonproduction_hosts")
+                named = [loaded.get("canonical_host"), *(hosts if isinstance(hosts, list) else [])]
+                refuse_userinfo([str(item) for item in named], "--site-profile host")
+    except CredentialsInURLError as exc:
+        if getattr(args, "resume", None):
+            raise ValueError(f"{exc}. A run started with such a URL cannot be resumed; start a new run") from None
+        raise
+
+
 def main() -> None:
     argv = _normalize_argv(sys.argv[1:])
     parser = _build_parser()
@@ -6016,6 +6063,7 @@ def main() -> None:
     )
     register_run_secrets(args, os.environ)
     try:
+        _refuse_credential_urls(args)
         sys.exit(asyncio.run(_dispatch(args)))
     except ValueError as exc:
         _err(f"Error: {exc}")

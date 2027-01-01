@@ -79,6 +79,7 @@ from .serialization import (
     serialize_job_summary_metadata,
 )
 from .sitemap import SitemapParser, discover_sitemap_paths
+from .url_credentials import ADVICE, has_userinfo, host_and_port, refuse_userinfo
 
 logger = logging.getLogger(__name__)
 
@@ -115,9 +116,7 @@ def _linux_memory_usage_percent() -> float | None:
 
 def _archive_seed_target(seed: str) -> str | None:
     """Normalise a seed URL to the host used for archive.org expansion."""
-    parsed = urlparse(seed)
-    target = (parsed.netloc or seed).lower().strip()
-    return target or None
+    return host_and_port(seed) or None
 
 
 def _new_crawl_run_id() -> str:
@@ -1301,6 +1300,7 @@ class CrawlEngine:
         The worker limit shrinks under memory pressure via _current_worker_limit().
         """
         url_list = list(urls)
+        refuse_userinfo(url_list, "URL")
         if not url_list:
             return []
         await self._calibrate_adaptive_rate(url_list)
@@ -1412,6 +1412,8 @@ class CrawlEngine:
     async def crawl_list(
         self, urls: Iterable[str], *, save_to: str | None = None, run_id: str | None = None
     ) -> CrawlJobResult:
+        urls = list(urls)
+        refuse_userinfo(urls, "URL")
         seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
         self._log_browser_runtime()
         list_run_id = await self._register_list_run(seed_urls, run_id)
@@ -1935,6 +1937,12 @@ class CrawlEngine:
         if resume:
             if existing_run is None and get_run is not None:
                 raise CrawlRunSelectionError(f"crawl run not found: {selected_run_id}")
+            stored = existing_run.get("seed_urls") if isinstance(existing_run, dict) else None
+            if any(has_userinfo(str(seed)) for seed in stored or []):
+                raise CrawlRunSelectionError(
+                    f"crawl run {selected_run_id} cannot be resumed: it was started with a user name or password "
+                    f"in a seed URL. Start a new run and {ADVICE}"
+                )
             # An authorisation-scope change is checked first and is deliberately
             # not waivable by --allow-run-config-mismatch (ticket 148). That
             # flag exists to let an operator resume with different seeds or
@@ -2027,6 +2035,9 @@ class CrawlEngine:
     ) -> CrawlJobResult:
         if self.store is None:
             raise RuntimeError("crawl_open requires a frontier store")
+        seed_urls = list(seed_urls)
+        refuse_userinfo(seed_urls, "seed URL")
+        refuse_userinfo(self.config.csv_urls, "CSV URL")
         if self.config.csv_urls and not self.config.csv_seed_mode:
             return await self.crawl_list(self.config.csv_urls, save_to=save_to, run_id=run_id)
         limit = max_urls if max_urls is not None else self.config.default_open_crawl_limit

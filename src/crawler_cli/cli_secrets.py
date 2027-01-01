@@ -66,7 +66,7 @@ def register_header(name: str, value: str) -> None:
 
 
 def register_url_secrets(url: str, *, label: str) -> None:
-    """Register the password in a DSN, proxy or other URL."""
+    """Register the password in a DSN or proxy URL."""
     candidate = url.strip()
     if "://" not in candidate:
         candidate = f"//{candidate}"
@@ -135,14 +135,6 @@ def register_run_secrets(args: argparse.Namespace, environ: Mapping[str, str]) -
         register_header(name, value) if separator else SECRETS.register(line, label="request-header")
     for value in parse_cookie_pairs(getattr(args, "cookies", None) or []).values():
         SECRETS.register(value, label="cookie")
-    seeds = [getattr(args, "seed_urls", None) or []]
-    for name in ("url", "urls"):
-        value = getattr(args, name, None)
-        seeds.append(value if isinstance(value, list) else [value])
-    for seed in (seed for group in seeds for seed in group):
-        if isinstance(seed, str):
-            register_url_secrets(seed, label="url-password")
-
     for key, value in environ.items():
         upper = key.upper()
         if upper.endswith("POSTGRES_DSN"):

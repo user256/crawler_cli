@@ -2756,3 +2756,19 @@ async def test_indexability_eligibility_by_final_document(store):
     for name, (_sources, expected) in cases.items():
         eligible = [row for row in rows if f"/{name}/" in row["url"] and row["needs_extraction"]]
         assert (len(eligible), eligible[0]["testable"] if eligible else None) == expected, name
+
+
+@pytest.mark.asyncio
+async def test_compare_renders_refuses_a_run_seeded_with_userinfo(store, capsys):
+    from crawler_cli.__main__ import _build_parser, _run_compare_renders
+
+    await store.create_crawl_run(
+        "userinfo-run", seed_urls=["https://u:FAKEsecret7Qx9@example.test/"], config_hash="h", config={}
+    )
+    dsn = os.environ["CRAWLER_CLI_TEST_DSN"]
+    args = _build_parser().parse_args(["compare-renders", "--crawl-run-id", "userinfo-run", "--postgres-dsn", dsn])
+
+    assert await _run_compare_renders(args) == 2
+
+    error = capsys.readouterr().err
+    assert "cannot be reused" in error and "FAKEsecret7Qx9" not in error
