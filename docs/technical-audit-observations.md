@@ -185,25 +185,29 @@ Limits of these sources:
 ### The mobile overlay share
 
 `overlay_viewport_share` is the share of the 390x844 viewport visibly covered, on
-load, by the one largest overlay, and `overlay_kind` (`cookie-consent`,
-`age-gate` or `fixed overlay`, from its text) describes that same overlay. It is
-0 with a null kind when there is none.
+load, by all overlays together, each point counted once and unrounded.
+`overlay_kind` (`cookie-consent`, `age-gate` or `fixed overlay`, from its text)
+describes the overlay covering most of it, written as `overlays (mainly ...)`
+when there are several. It is 0 with a null kind when there is none.
 
 - An overlay is an outermost `fixed` or `sticky` element, with everything inside
-  it, that does not wrap the main content. Open shadow roots are included.
+  it. One containing `main` or `role="main"` is a page wrapper, not an overlay,
+  unless it is itself a dialog. Open shadow roots are included.
 - The viewport is hit-tested on a 4px grid, so clipping, stacking order and
   rounded corners are the browser's. A point belongs to the topmost element that
   paints there (a background of at least 5% alpha, an image or other replaced
   content, or a positioned pseudo-element). Clear wrappers cover nothing;
   click-through (`pointer-events: none`) overlays still count. Layers behind the
   page or under 10% opacity do not.
-- Overlays are not added together. The exception is a painted layer covering at
-  least 90% of the viewport (a backdrop): it and the overlays shown with it are
-  one dialog. A modal `<dialog>` holds the whole viewport.
+- A backdrop, the dialog over it and any other bar all add to the share. A modal
+  `<dialog>` holds the whole viewport.
 - Site furniture is not an overlay: a `header` or `nav` element, or a banner,
   navigation or toolbar role, up to 30% of the viewport high; and a bar along the
   top up to 20% high with no cookie, consent or age wording. A bottom bar without
-  that markup is measured as an overlay.
+  that markup is measured as an overlay. A header or navigation inside a painted
+  box is part of that box.
+- Limit: click-through layers are found by overriding `pointer-events` for the
+  measurement, so one set to `none` inline with `!important` is not seen.
 
 ## Format
 

@@ -113,14 +113,15 @@ _TRACE_SCRIPT = """
 }
 """
 
-# Visible share of the largest overlay. The viewport is hit-tested on a 4px grid,
-# so clipping, stacking order and rounded corners are the browser's own. Each point
-# goes to the topmost element that paints there; the outermost fixed or sticky
-# ancestor of that element is its layer.
+# Share of the viewport covered by all visible overlays together. It is hit-tested
+# on a 4px grid, so clipping, stacking order and rounded corners are the browser's
+# own. Each point goes to the topmost element that paints there; the outermost
+# fixed or sticky ancestor of that element is its layer.
 _OVERLAY_SCRIPT = r"""
 () => {
   const FURNITURE = 'header, nav, [role="banner"], [role="navigation"], [role="toolbar"]';
   const REPLACED = /^(img|video|canvas|svg|iframe|object|embed|input|button|select|textarea)$/i;
+  const DIALOG = 'dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
   const COOKIE = /cookie|consent/;
   const AGE = /\b(18|21)\s*\+|over (18|21)|your age|age verif|age-?gate/;
   const parentOf = (node) => node.assignedSlot || node.parentElement || node.getRootNode().host || null;
@@ -148,27 +149,28 @@ _OVERLAY_SCRIPT = r"""
     });
   });
   const opacity = memo((node) => {
-    const parent = parentOf(node);
-    return Number(getComputedStyle(node).opacity) * (parent ? opacity(parent) : 1);
+    let value = 1;
+    for (; node && value >= 0.1; node = parentOf(node)) value *= Number(getComputedStyle(node).opacity);
+    return value;
   });
   const layerOf = memo((node) => {
     let layer = null;
     for (; node && node !== document.body && node !== document.documentElement; node = parentOf(node)) {
       const style = getComputedStyle(node);
       if ((style.position === 'fixed' || style.position === 'sticky') && !(Number(style.zIndex) < 0)
-          && !node.querySelector('main, [role="main"], article')) layer = node;
+          && (node.matches(DIALOG) || !node.querySelector('main, [role="main"]'))) layer = node;
     }
     return layer;
   });
+  // A header or navigation inside a painted box is part of that box, not furniture.
   const furnitureOf = (node, layer) => {
-    for (; node; node = parentOf(node)) {
-      if (node.matches(FURNITURE)) {
-        const own = node === layer || !paints(layer);
-        return own && node.getBoundingClientRect().height <= innerHeight * 0.3;
-      }
-      if (node === layer) break;
+    for (; node && !node.matches(FURNITURE); node = parentOf(node)) if (node === layer) return false;
+    if (!node || node.getBoundingClientRect().height > innerHeight * 0.3) return false;
+    for (let outer = node; outer !== layer;) {
+      outer = parentOf(outer);
+      if (!outer || paints(outer)) return false;
     }
-    return false;
+    return true;
   };
   const textOf = (node) => {
     let text = node.id + ' ' + (node.getAttribute('class') || '') + ' ' + node.textContent;
@@ -195,7 +197,6 @@ _OVERLAY_SCRIPT = r"""
   for (const root of roots) {
     for (const node of root.querySelectorAll('*')) if (node.shadowRoot) roots.push(node.shadowRoot);
   }
-  for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
 
   const columns = Math.ceil(innerWidth / 4), rows = Math.ceil(innerHeight / 4);
   const layers = new Map();
@@ -212,20 +213,6 @@ _OVERLAY_SCRIPT = r"""
     const right = Math.min(columns, Math.ceil(box.right * columns / innerWidth));
     for (let row = first; right > left && row < last; row++) wanted.fill(1, row * columns + left, row * columns + right);
   };
-  const subtree = (node) => {
-    want(node);
-    for (const child of [...(node.shadowRoot?.children || []), ...node.children]) subtree(child);
-  };
-  const outermost = new Set();
-  for (const root of roots) {
-    for (const node of root.querySelectorAll('*')) {
-      const position = getComputedStyle(node).position;
-      if (position !== 'fixed' && position !== 'sticky') continue;
-      const layer = layerOf(node);
-      if (layer) outermost.add(layer);
-    }
-  }
-  outermost.forEach(subtree);
   const topAt = (x, y) => {
     let node = document.elementFromPoint(x, y);
     while (node?.shadowRoot) {
@@ -246,6 +233,23 @@ _OVERLAY_SCRIPT = r"""
     return null;
   };
   try {
+    for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+    const outermost = new Set();
+    for (const root of roots) {
+      for (const node of root.querySelectorAll('*')) {
+        const position = getComputedStyle(node).position;
+        if (position !== 'fixed' && position !== 'sticky') continue;
+        const layer = layerOf(node);
+        if (layer) outermost.add(layer);
+      }
+    }
+    const pending = [...outermost];
+    while (pending.length) {
+      const node = pending.pop();
+      want(node);
+      for (const child of node.shadowRoot?.children || []) pending.push(child);
+      for (const child of node.children) pending.push(child);
+    }
     for (let column = 0; column < columns; column++) {
       for (let row = 0; row < rows; row++) {
         if (!wanted[row * columns + column]) continue;
@@ -263,31 +267,24 @@ _OVERLAY_SCRIPT = r"""
     for (const root of roots) root.adoptedStyleSheets = root.adoptedStyleSheets.filter((item) => item !== sheet);
   }
 
-  let groups = [];
+  let covered = 0, shown = 0, largest = null;
   for (const [node, found] of layers) {
     const text = textOf(node);
     // A thin bar along the top is a header even without the markup for one.
-    if (found.top === 0 && found.bottom <= rows * 0.2 && !COOKIE.test(text) && !AGE.test(text)) continue;
-    const box = node.getBoundingClientRect();
-    const width = Math.min(box.right, innerWidth) - Math.max(box.left, 0);
-    const height = Math.min(box.bottom, innerHeight) - Math.max(box.top, 0);
-    const backdrop = paints(node) && width * height >= innerWidth * innerHeight * 0.9;
-    groups.push({cells: found.cells, text, backdrop});
+    // A taller painted box showing only its top edge is not such a bar.
+    const tall = paints(node) && node.getBoundingClientRect().height > innerHeight * 0.2;
+    if (!tall && found.top === 0 && found.bottom <= rows * 0.2 && !COOKIE.test(text) && !AGE.test(text)) continue;
+    covered += found.cells;
+    shown += 1;
+    if (!largest || found.cells > largest.cells) largest = {cells: found.cells, text};
   }
-  // A backdrop and the layers shown over it are one dialog.
-  if (groups.some((group) => group.backdrop)) {
-    groups = [{
-      cells: groups.reduce((sum, group) => sum + group.cells, 0),
-      text: groups.map((group) => group.text).join(' '),
-    }];
-  }
-  const largest = groups.reduce((best, group) => (!best || group.cells > best.cells ? group : best), null);
   let kind = null;
   if (largest) {
     kind = COOKIE.test(largest.text) ? 'cookie-consent' : AGE.test(largest.text) ? 'age-gate' : 'fixed overlay';
+    if (shown > 1) kind = `overlays (mainly ${kind})`;
   }
-  const share = largest ? largest.cells / (columns * rows) : 0;
-  return {overlay_viewport_share: Math.round(share * 1000) / 1000, overlay_kind: kind};
+  // Unrounded: the finding threshold is strict, and rounding could cross it.
+  return {overlay_viewport_share: covered / (columns * rows), overlay_kind: kind};
 }
 """
 
