@@ -38,14 +38,7 @@ _ORDINARY_HEADERS = frozenset(
         "x-forwarded-proto",
     }
 )
-# Cookie values that are settings rather than secrets.
-_ORDINARY_VALUES = frozenset({"accepted", "declined", "rejected", "dismissed", "disabled", "necessary"})
 _STORE_ARGS = ("baseline_store", "candidate_store", "source_store", "target_store")
-
-
-def register_cookie(value: str) -> None:
-    if value.lower() not in _ORDINARY_VALUES:
-        SECRETS.register(value, label="cookie")
 
 
 def register_header(name: str, value: str) -> None:
@@ -57,7 +50,7 @@ def register_header(name: str, value: str) -> None:
     if lowered == "cookie":
         SECRETS.register(value, label="cookie")
         for item in parse_cookie_pairs([value]).values():
-            register_cookie(item)
+            SECRETS.register(item, label="cookie")
         return
     SECRETS.register(value, label="request-header")
     scheme, _, credential = value.partition(" ")
@@ -141,7 +134,7 @@ def register_run_secrets(args: argparse.Namespace, environ: Mapping[str, str]) -
         # A malformed line is echoed in the error, so register all of it.
         register_header(name, value) if separator else SECRETS.register(line, label="request-header")
     for value in parse_cookie_pairs(getattr(args, "cookies", None) or []).values():
-        register_cookie(value)
+        SECRETS.register(value, label="cookie")
     seeds = [getattr(args, "seed_urls", None) or []]
     for name in ("url", "urls"):
         value = getattr(args, name, None)

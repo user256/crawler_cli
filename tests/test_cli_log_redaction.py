@@ -8,13 +8,14 @@ secret reaches the ordinary ``fetch_error`` warning.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import logging
 import os
 import subprocess
 import sys
+import textwrap
 import threading
+import warnings
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,8 +23,9 @@ from pathlib import Path
 import pytest
 
 import crawler_cli
+from crawler_cli.__main__ import _build_parser
 from crawler_cli.cli_secrets import register_run_secrets
-from crawler_cli.redaction import SECRETS, redacted_process_output, scrub_text
+from crawler_cli.redaction import SECRETS, install_cli_redaction, scrub_text
 
 SECRET = "FAKEsecret7Qx9"
 
@@ -61,23 +63,49 @@ def site() -> Iterator[_Site]:
     server.server_close()
 
 
-def _cli(tmp_path: Path, *argv: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+# A test must never reach a PostgreSQL server on this machine: several set only a
+# password, which makes the CLI connect to localhost:5432.
+_GUARD = """
+import sys
+
+def _refuse(event, args):
+    if event == "socket.connect":
+        address = args[1]
+        if (address[1] == 5432) if isinstance(address, tuple) else "5432" in str(address):
+            raise ConnectionRefusedError("test guard: port 5432 is off limits")
+
+sys.addaudithook(_refuse)
+"""
+
+
+def _environment(tmp_path: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     # Nothing from the developer's environment may point the run at a database or proxy.
     clean = {
         key: value
         for key, value in os.environ.items()
         if not key.upper().startswith(("CRAWLER_CLI", "POSTGRESQLCRAWLER", "PG")) and not key.upper().endswith("_PROXY")
     }
-    clean["PYTHONPATH"] = str(Path(crawler_cli.__file__).parents[1])
-    clean.update(env or {})
+    guard = tmp_path / "guard"
+    guard.mkdir(exist_ok=True)
+    (guard / "sitecustomize.py").write_text(_GUARD, encoding="utf-8")
+    clean["PYTHONPATH"] = os.pathsep.join([str(guard), str(Path(crawler_cli.__file__).parents[1])])
+    clean.update(extra or {})
+    return clean
+
+
+def _run(tmp_path: Path, argv: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "crawler_cli", "-v", *argv],
+        [sys.executable, *argv],
         capture_output=True,
         text=True,
         timeout=240,
         cwd=tmp_path,
-        env=clean,
+        env=_environment(tmp_path, env),
     )
+
+
+def _cli(tmp_path: Path, *argv: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return _run(tmp_path, ["-m", "crawler_cli", "-v", *argv], env)
 
 
 def _crawl(
@@ -244,18 +272,11 @@ def test_a_rejected_header_is_not_quoted_back(tmp_path: Path, options: list[str]
 
 
 def test_short_and_ordinary_values_leave_the_output_readable(site: _Site, tmp_path: Path) -> None:
-    site.planted = ("1", "en-GB,en", "accepted")
+    site.planted = ("1", "en-GB,en-US")
     base = f"http://127.0.0.1:{site.server_port}"
 
     result = _crawl(
-        tmp_path,
-        f"{base}/",
-        "--header",
-        "X-Flag: 1",
-        "--header",
-        "Accept-Language: en-GB,en",
-        "--cookie",
-        "consent=accepted",
+        tmp_path, f"{base}/", "--header", "X-Flag: 1", "--header", "Accept-Language: en-GB,en-US", "--cookie", "a=1"
     )
 
     assert result.returncode == 0, result.stderr
@@ -265,43 +286,182 @@ def test_short_and_ordinary_values_leave_the_output_readable(site: _Site, tmp_pa
         assert f"fetch_error for {base}/drop/{value}" in result.stderr
 
 
-def test_handlers_and_loggers_added_later_are_covered_and_then_restored(capsys: pytest.CaptureFixture[str]) -> None:
-    original, stdout, stderr = logging.Logger.handle, sys.stdout, sys.stderr
+@pytest.mark.parametrize("value", ["accepted", "disabled", "correct+horse"])
+def test_every_long_cookie_value_and_its_form_encoding_is_redacted(site: _Site, tmp_path: Path, value: str) -> None:
+    site.planted = (value,)
+    base = f"http://127.0.0.1:{site.server_port}"
+
+    result = _crawl(tmp_path, f"{base}/", "--cookie", f"consent={value.replace('+', ' ')}")
+
+    assert result.returncode == 0, result.stderr
+    assert f"fetch_error for {base}/drop/[REDACTED]" in result.stderr
+    assert value not in result.stderr
+
+
+def test_report_output_is_not_altered_when_a_secret_matches_its_data(site: _Site, tmp_path: Path) -> None:
+    base = f"http://127.0.0.1:{site.server_port}"
+    for name in ("a", "b"):
+        site.planted = (name * 9,)
+        crawled = _crawl(tmp_path, f"{base}/", "--save-to", f"{name}.ndjson", env={"PGPASSWORD": "Basic guide"})
+        assert crawled.returncode == 0, crawled.stderr
+    # JSONL: a registered secret that equals a page title is still written.
+    lines = (tmp_path / "a.ndjson").read_text(encoding="utf-8").splitlines()
+    assert "Basic guide" in json.dumps([json.loads(line) for line in lines])
+
+    (tmp_path / "pairs.csv").write_text(f"source_url,target_url\n{base}/,{base}/\n", encoding="utf-8")
+    compare = ["compare", "a.ndjson", "b.ndjson"]
+    urls = ["compare-urls", "--pairs", "pairs.csv", "--source-artifact", "a.ndjson", "--target-artifact", "b.ndjson"]
+    for command, outputs in ((compare, ["rows.json"]), (urls, ["rows.json", "rows.csv"])):
+        for output in outputs:
+            plain = _cli(tmp_path, *command, "--output", output)
+            assert plain.returncode == 0, plain.stderr
+            written = (tmp_path / output).read_bytes()
+            # Each of these is a field name in one of the outputs.
+            for secret in ("missing_urls", "schema_version", "source_url"):
+                again = _cli(tmp_path, *command, "--output", output, env={"PGPASSWORD": secret})
+                assert again.stdout == plain.stdout, again.stderr
+                assert (tmp_path / output).read_bytes() == written
+            if command is compare:
+                assert "missing_urls" in json.loads(plain.stdout[plain.stdout.index("{") :])
+
+
+_DIAGNOSTICS = """
+import asyncio, sys, threading, warnings
+import crawler_cli.__main__ as cli
+
+KEPT = []
+
+async def dispatch(args):
+    secret = "FAKEsecret7Qx9 password=FAKEunregistered1"
+
+    def boom():
+        raise RuntimeError(secret)
+
+    thread = threading.Thread(target=boom, name="worker")
+    thread.start()
+    thread.join()
+    warnings.warn(secret)
+
+    async def fail():
+        raise RuntimeError(secret)
+
+    KEPT.append(asyncio.create_task(fail()))  # never retrieved, and still referenced at exit
+    asyncio.create_task(fail())
+    await asyncio.sleep(0.05)
+    return 0
+
+cli._dispatch = dispatch
+cli.main()
+"""
+
+
+def test_threads_tasks_and_warnings_are_redacted(tmp_path: Path) -> None:
+    result = _run(tmp_path, ["-c", textwrap.dedent(_DIAGNOSTICS), "crawl", "http://h/", "--cookie", f"s={SECRET}"])
+
+    assert result.returncode == 0, result.stderr
+    assert SECRET not in result.stderr and "FAKEunregistered1" not in result.stderr
+    assert "Exception in thread worker" in result.stderr
+    assert "UserWarning" in result.stderr
+    assert result.stderr.count("Task exception was never retrieved") == 2
+
+
+def test_logs_from_later_handlers_are_covered_and_stdout_is_left_alone(capsys: pytest.CaptureFixture[str]) -> None:
+    hooks = (logging.Logger.handle, sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning)
+    stdout, stderr = sys.stdout, sys.stderr
     SECRETS.register(SECRET, label="test")
     late = logging.getLogger("cli-redaction.late")
     late.propagate = False
-    sink = io.StringIO()
+    records: list[str] = []
+
+    class Sink(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(self.format(record))
+
+    undo = install_cli_redaction()
     try:
-        with redacted_process_output():
-            late.addHandler(logging.StreamHandler(sink))
-            late.warning("value %s", SECRET, stack_info=True)
-            print(f"printed {SECRET} https://u:pw@host/")
-            print("warned postgresql://u:pw@host/d", file=sys.stderr)
+        assert (sys.stdout, sys.stderr) == (stdout, stderr)
+        late.addHandler(Sink())
+        late.warning("value %s", SECRET, stack_info=True)
+        print(SECRET)
     finally:
+        undo()
         late.handlers.clear()
         SECRETS.clear()
 
-    captured = capsys.readouterr()
-    assert SECRET not in sink.getvalue() + captured.out
-    assert "value [REDACTED]" in sink.getvalue()
-    # stdout carries report data, so only known secrets are removed from it.
-    assert captured.out == "printed [REDACTED] https://u:pw@host/\n"
-    assert captured.err == "warned postgresql://[REDACTED]@host/d\n"
-    assert (logging.Logger.handle, sys.stdout, sys.stderr) == (original, stdout, stderr)
+    assert records and SECRET not in records[0] and "value [REDACTED]" in records[0]
+    assert capsys.readouterr().out == f"{SECRET}\n"
+    assert (
+        logging.Logger.handle,
+        sys.excepthook,
+        threading.excepthook,
+        sys.unraisablehook,
+        warnings.showwarning,
+    ) == hooks
+
+
+def _parsers(parser: argparse.ArgumentParser) -> Iterator[argparse.ArgumentParser]:
+    yield parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from _parsers(child)
+
+
+def test_no_parser_error_repeats_a_value(capsys: pytest.CaptureFixture[str]) -> None:
+    parsers = list(_parsers(_build_parser()))
+    assert len(parsers) > 15
+    for parser in parsers:
+        for message in (
+            f"argument --x: invalid int value: '{SECRET}'",
+            f"argument --x: invalid choice: '{SECRET}' (choose from 'a', 'b')",
+            f"argument --x: ignored explicit argument '{SECRET}'",
+            f"ambiguous option: --au={SECRET} could match --auth-type, --auth-token",
+            f"unrecognized arguments: --headr X-Api-Key: {SECRET} -{SECRET} --k={SECRET}",
+            f"something new: {SECRET}",
+        ):
+            with pytest.raises(SystemExit):
+                parser.error(message)
+            assert SECRET not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["crawl", "--max-pages", SECRET], "argument --max-pages: invalid value"),
+        (["crawl", "--auth-type", SECRET], "argument --auth-type: invalid choice (choose from "),
+        (["crawl", f"--js={SECRET}"], "argument --js: invalid value"),
+        (["crawl", f"--auth={SECRET}"], "ambiguous option: --auth could match "),
+        (["report", "--format", SECRET], "argument --format: invalid choice (choose from "),
+        (["crawl", "--cookie"], "argument --cookie: expected one argument"),
+        (["crawl", "http://h/", "--headr", SECRET, SECRET], "unrecognized arguments: --headr"),
+    ],
+)
+def test_argument_errors_name_the_option_only(tmp_path: Path, argv: list[str], expected: str) -> None:
+    result = _cli(tmp_path, *argv)
+
+    assert result.returncode == 2
+    assert SECRET not in result.stdout + result.stderr
+    assert expected in result.stderr
+
+
+def test_the_guard_stops_a_test_reaching_a_local_database(tmp_path: Path) -> None:
+    result = _crawl(tmp_path, "http://127.0.0.1:1/", "--postgres-password", SECRET)
+
+    assert result.returncode == 1
+    assert "test guard: port 5432 is off limits" in result.stderr
 
 
 def test_importing_the_library_leaves_logging_alone(tmp_path: Path) -> None:
     code = (
-        "import logging, sys\n"
-        "handle = logging.Logger.handle\n"
+        "import logging, sys, threading, warnings\n"
+        "before = (logging.Logger.handle, sys.excepthook, threading.excepthook, warnings.showwarning)\n"
         "import crawler_cli, crawler_cli.__main__\n"
-        "assert logging.Logger.handle is handle and sys.stdout is sys.__stdout__\n"
+        "assert (logging.Logger.handle, sys.excepthook, threading.excepthook, warnings.showwarning) == before\n"
         "assert not logging.getLogger().handlers and not logging.getLogger().filters\n"
     )
-    env = {**os.environ, "PYTHONPATH": str(Path(crawler_cli.__file__).parents[1])}
-    subprocess.run([sys.executable, "-c", code], check=True, cwd=tmp_path, env=env, timeout=120)
+    result = _run(tmp_path, ["-c", code])
+    assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("text", ["Basic authentication is required", "the token refresh failed"])
-def test_prose_after_an_auth_scheme_word_is_kept(text: str) -> None:
-    assert scrub_text(text) == text
+def test_a_bearer_token_made_of_letters_is_still_redacted() -> None:
+    assert scrub_text("Bearer abcdefghijkl") == "Bearer [REDACTED]"

@@ -86,14 +86,14 @@ from .accept_language_audit import (
 from .exit_codes import EXIT_FAILURE, EXIT_FINDINGS, EXIT_SUCCESS, EXIT_VALIDATION, resolve_crawl_exit_code
 from .intent_signature import DEFAULT_THIN_SIGNATURE_WORDS
 from .persistence import AsyncpgStore, MemoryStore, database_name_from_dsn
-from .cli_secrets import register_cookie, register_header, register_proxy, register_run_secrets, register_url_secrets
+from .cli_parser import SafeArgumentParser
+from .cli_secrets import register_header, register_proxy, register_run_secrets, register_url_secrets
 from .redaction import (
     CorrelationDigest,
-    REDACTED,
     SECRETS,
     project_url,
     redact_traceback,
-    redacted_process_output,
+    install_cli_redaction,
     scrub_text,
 )
 from .remap import Remap
@@ -120,6 +120,12 @@ from .validators import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _err(message: str) -> None:
+    """Print an error or status message to stderr with credentials removed."""
+    print(scrub_text(message), file=sys.stderr)
+
 
 COMPARE_SCHEMA_VERSION = "crawler-cli/compare/1"
 """Schema identifier for ``compare --output`` JSON and its stdout summary (ticket 3344)."""
@@ -423,13 +429,10 @@ def _require_confirm(args: argparse.Namespace, dsn: str) -> int | None:
         # The database asyncpg actually connects to; refuses ambiguous DSNs.
         db_name = database_name_from_dsn(dsn)
     except ValueError as exc:
-        print(f"Refusing to modify the database: {exc}", file=sys.stderr)
+        _err(f"Refusing to modify the database: {exc}")
         return 2
     if getattr(args, "confirm", None) != db_name:
-        print(
-            f"Refusing to modify database {db_name!r} without --confirm {db_name}",
-            file=sys.stderr,
-        )
+        _err(f"Refusing to modify database {db_name!r} without --confirm {db_name}")
         return 2
     return None
 
@@ -458,11 +461,11 @@ def _validate_obscura_args(args: argparse.Namespace) -> None:
     )
 
     if not has_obscura and any_obscura_flag:
-        print("Error: --obscura-* flags require --obscura", file=sys.stderr)
+        _err("Error: --obscura-* flags require --obscura")
         sys.exit(2)
 
     if has_obscura_stealth and has_no_obscura_stealth:
-        print("Error: --obscura-stealth and --no-obscura-stealth are mutually exclusive", file=sys.stderr)
+        _err("Error: --obscura-stealth and --no-obscura-stealth are mutually exclusive")
         sys.exit(2)
 
     if has_obscura and any(
@@ -476,7 +479,7 @@ def _validate_obscura_args(args: argparse.Namespace) -> None:
             getattr(args, "playwright_profile_directory", None),
         )
     ):
-        print("Error: --obscura cannot be combined with Playwright CDP/profile launch flags", file=sys.stderr)
+        _err("Error: --obscura cannot be combined with Playwright CDP/profile launch flags")
         sys.exit(2)
 
 
@@ -490,38 +493,23 @@ def _validate_playwright_args(args: argparse.Namespace) -> None:
     cdp_port = getattr(args, "playwright_cdp_port", None)
 
     if channel and executable_path:
-        print(
-            "Error: --playwright-channel and --playwright-executable-path are mutually exclusive",
-            file=sys.stderr,
-        )
+        _err("Error: --playwright-channel and --playwright-executable-path are mutually exclusive")
         sys.exit(2)
 
     if profile_directory and not user_data_dir:
-        print(
-            "Error: --playwright-profile-directory requires --playwright-user-data-dir",
-            file=sys.stderr,
-        )
+        _err("Error: --playwright-profile-directory requires --playwright-user-data-dir")
         sys.exit(2)
 
     if cdp_host and cdp_port is None:
-        print(
-            "Error: --playwright-cdp-host requires --playwright-cdp-port",
-            file=sys.stderr,
-        )
+        _err("Error: --playwright-cdp-host requires --playwright-cdp-port")
         sys.exit(2)
 
     if cdp_endpoint and any((cdp_host, cdp_port)):
-        print(
-            "Error: --playwright-cdp-endpoint cannot be combined with --playwright-cdp-host/--playwright-cdp-port",
-            file=sys.stderr,
-        )
+        _err("Error: --playwright-cdp-endpoint cannot be combined with --playwright-cdp-host/--playwright-cdp-port")
         sys.exit(2)
 
     if (cdp_endpoint or cdp_port is not None) and any((channel, executable_path, user_data_dir, profile_directory)):
-        print(
-            "Error: --playwright-cdp-endpoint cannot be combined with local Playwright launch/profile flags",
-            file=sys.stderr,
-        )
+        _err("Error: --playwright-cdp-endpoint cannot be combined with local Playwright launch/profile flags")
         sys.exit(2)
 
 
@@ -662,10 +650,9 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
         args.js = True
         analytics = getattr(args, "analytics_detection", False)
         if analytics and obscura_stealth is None:
-            print(
+            _err(
                 "Error: --obscura --analytics-detection requires an explicit stealth choice "
-                "(--obscura-stealth or --no-obscura-stealth)",
-                file=sys.stderr,
+                "(--obscura-stealth or --no-obscura-stealth)"
             )
             sys.exit(2)
 
@@ -707,7 +694,7 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
             # CLI --cookie pairs override file values on name collision.
             cookies.update(parse_cookie_pairs(args.cookies))
     for value in [*cookies.values(), *(cookie.value for cookie in scoped_cookies)]:
-        register_cookie(value)
+        SECRETS.register(value, label="cookie")
 
     # Proxy pool (ticket 045): one URL per line, blanks and #comments skipped.
     proxies: list[str] = []
@@ -1782,23 +1769,23 @@ def _json_ld_compatibility_counts(job: "CrawlJobResult") -> tuple[int, int, int]
 async def _run_crawl(args: argparse.Namespace) -> int:
     seeds = _collect_seed_urls(args)
     if not seeds and not args.csv_file:
-        print("Error: provide a seed URL, one or more --seed-url values, or --csv-file", file=sys.stderr)
+        _err("Error: provide a seed URL, one or more --seed-url values, or --csv-file")
         return EXIT_VALIDATION
     if args.csv_file and not seeds and not args.csv_seed:
         csv_urls = load_urls_from_csv(args.csv_file, column=args.csv_column)
         if not csv_urls:
-            print("Error: CSV contains no crawl URLs", file=sys.stderr)
+            _err("Error: CSV contains no crawl URLs")
             return EXIT_VALIDATION
         args.url = csv_urls[0]
         seeds = _collect_seed_urls(args)
     if args.resume and args.crawl_run_id:
-        print("Error: use --resume RUN_ID or --crawl-run-id for a new run, not both", file=sys.stderr)
+        _err("Error: use --resume RUN_ID or --crawl-run-id for a new run, not both")
         return EXIT_VALIDATION
 
     try:
         config = _build_config(args)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     config.default_open_crawl_limit = args.max_pages
 
@@ -1813,7 +1800,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             assert_inputs_in_scope(config.scope_predicate, seeds, label="seed")
             assert_inputs_in_scope(config.scope_predicate, config.csv_urls, label="CSV input")
         except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            _err(f"Error: {exc}")
             return EXIT_VALIDATION
         print(describe_manifest(config.scope_predicate.manifest))
 
@@ -1846,7 +1833,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
         logger.info("Circuit breaker: disabled")
 
     if args.archive_org_check and not _postgres_config_supplied(args):
-        print("Error: --archive-org-check requires PostgreSQL configuration", file=sys.stderr)
+        _err("Error: --archive-org-check requires PostgreSQL configuration")
         return EXIT_VALIDATION
 
     if _postgres_config_supplied(args):
@@ -1884,7 +1871,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
             try:
                 job = await engine.crawl_list(config.csv_urls, save_to=save_to, run_id=args.crawl_run_id)
             except CrawlRunSelectionError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _err(f"Error: {exc}")
                 return EXIT_VALIDATION
         else:
             try:
@@ -1896,7 +1883,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
                     allow_run_config_mismatch=args.allow_run_config_mismatch,
                 )
             except CrawlRunSelectionError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
+                _err(f"Error: {exc}")
                 return EXIT_VALIDATION
         _exit_code = resolve_crawl_exit_code(
             job,
@@ -1942,7 +1929,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
         if persist_errors:
             summary += f", {persist_errors} persist failures"
             if job.persist_failed_urls:
-                preview = ", ".join(job.persist_failed_urls[:5])
+                preview = scrub_text(", ".join(job.persist_failed_urls[:5]))
                 if persist_errors > 5:
                     preview += ", ..."
                 summary += f" [{preview}]"
@@ -1969,10 +1956,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
                     f"updated={sig_result.updated} unchanged={sig_result.unchanged}"
                 )
             else:
-                print(
-                    "Note: --intent-signatures needs PostgreSQL; skipped for in-memory crawl.",
-                    file=sys.stderr,
-                )
+                _err("Note: --intent-signatures needs PostgreSQL; skipped for in-memory crawl.")
 
         if args.archive_org_check and seeds:
             seen_domains: set[str] = set()
@@ -1982,7 +1966,7 @@ async def _run_crawl(args: argparse.Namespace) -> int:
                     continue
                 seen_domains.add(domain)
                 audit = await audit_archive_urls(domain, store, config, output_dir=args.output_dir)
-                print(f"Archive audit [{domain}]: {audit.archive_url_count} historical URLs")
+                print(f"Archive audit [{scrub_text(domain)}]: {audit.archive_url_count} historical URLs")
                 logger.info("  Missing: %d", len(audit.missing_urls))
                 logger.info("  Legacy issues: %d", len(audit.legacy_issues))
                 if args.output_dir:
@@ -2001,7 +1985,7 @@ async def _run_embeddings(args: argparse.Namespace) -> int:
 
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        print("Error: set --api-key or OPENAI_API_KEY", file=sys.stderr)
+        _err("Error: set --api-key or OPENAI_API_KEY")
         return 2
 
     model = args.model or "text-embedding-3-small"
@@ -2028,7 +2012,7 @@ async def _run_embeddings(args: argparse.Namespace) -> int:
         if result.errors:
             print("Errors:")
             for error in result.errors[:10]:
-                print(f"  - {error}")
+                print(f"  - {scrub_text(str(error))}")
     finally:
         await store.close()
     return 0
@@ -2068,7 +2052,7 @@ async def _run_local_embeddings(args: argparse.Namespace) -> int:
     if result.errors:
         print("Errors:")
         for error in result.errors[:10]:
-            print(f"  - {error}")
+            print(f"  - {scrub_text(str(error))}")
     return 1 if result.failed else 0
 
 
@@ -2129,7 +2113,7 @@ async def _run_intent_overlap(args: argparse.Namespace) -> int:
     try:
         _validate_intent_overlap_numeric_args(args)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     html_report = bool(getattr(args, "html_report", False))
     json_report = bool(getattr(args, "json_report", False) or html_report)
@@ -2180,11 +2164,11 @@ async def _run_intent_overlap(args: argparse.Namespace) -> int:
             crawl_run_id=run_id,
         )
     except MixedModelError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return 2
     except RuntimeError as exc:
         # e.g. hnswlib missing for --ann, or numpy missing for analysis.
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return 2
     finally:
         await store.close()
@@ -2200,7 +2184,7 @@ async def _run_intent_overlap(args: argparse.Namespace) -> int:
             write_report_html(json_path, html_path)
             run.written.append(str(html_path))
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            print(f"Error writing HTML report: {exc}", file=sys.stderr)
+            _err(f"Error writing HTML report: {exc}")
             return 2
 
     s = run.result.summary
@@ -2241,10 +2225,7 @@ async def _run_intent_overlap(args: argparse.Namespace) -> int:
     )
     print(f"Reports written to {args.out}/ ({len(run.written)} files)")
     if run.exit_code:
-        print(
-            f"--fail-on {args.fail_on}: findings present (exit {run.exit_code})",
-            file=sys.stderr,
-        )
+        _err(f"--fail-on {args.fail_on}: findings present (exit {run.exit_code})")
     return run.exit_code
 
 
@@ -2256,10 +2237,10 @@ def _run_render_report(args: argparse.Namespace) -> int:
     try:
         out = write_report_html(args.data, args.output)
     except FileNotFoundError:
-        print(f"Error: report data not found: {args.data}", file=sys.stderr)
+        _err(f"Error: report data not found: {args.data}")
         return 2
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f"Error rendering report: {exc}", file=sys.stderr)
+        _err(f"Error rendering report: {exc}")
         return 2
     print(f"Wrote {out} ({Path(out).stat().st_size} bytes)")
     return 0
@@ -2639,10 +2620,7 @@ async def _run_report(args: argparse.Namespace) -> int:
     requested = list(dict.fromkeys(args.reports))
     unknown = [name for name in requested if name not in _REPORT_NAMES]
     if unknown:
-        print(
-            f"Error: unknown report(s): {', '.join(unknown)}. Valid reports: {', '.join(_REPORT_NAMES)}",
-            file=sys.stderr,
-        )
+        _err(f"Error: unknown report(s): {', '.join(unknown)}. Valid reports: {', '.join(_REPORT_NAMES)}")
         return EXIT_VALIDATION
     if not requested:
         # missing-expected-id needs an identifier, so it only joins the default
@@ -2655,10 +2633,10 @@ async def _run_report(args: argparse.Namespace) -> int:
             if (name != "missing-expected-id" or args.expected_id) and name not in _OPT_IN_REPORTS
         ]
     if "missing-expected-id" in requested and not args.expected_id:
-        print("Error: report 'missing-expected-id' requires --expected-id", file=sys.stderr)
+        _err("Error: report 'missing-expected-id' requires --expected-id")
         return EXIT_VALIDATION
     if args.format == "csv" and not args.out:
-        print("Error: --format csv requires --out DIRECTORY", file=sys.stderr)
+        _err("Error: --format csv requires --out DIRECTORY")
         return EXIT_VALIDATION
 
     import asyncpg
@@ -2670,10 +2648,9 @@ async def _run_report(args: argparse.Namespace) -> int:
         for name in requested:
             results[name] = await _fetch_report(reports, name, args)
     except asyncpg.exceptions.UndefinedTableError as exc:
-        print(
+        _err(
             f"Error: {exc}. This database has no run-aware snapshot schema — it either "
-            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database.",
-            file=sys.stderr,
+            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database."
         )
         return EXIT_VALIDATION
     finally:
@@ -2708,23 +2685,17 @@ async def _collect_run_current_site_files(
     or connection policy cannot be honoured.
     """
     if run_context.get("authorization_scope_active") is True and not args.scope_manifest:
-        print(
-            "Error: this crawl run used an authorization scope; current site-file fetching requires --scope-manifest",
-            file=sys.stderr,
-        )
+        _err("Error: this crawl run used an authorization scope; current site-file fetching requires --scope-manifest")
         return None
     if run_context.get("portal_connection_policy_active") is True:
-        print(
-            "Error: current site-file collection does not reuse the crawl's Portal connection policy",
-            file=sys.stderr,
-        )
+        _err("Error: current site-file collection does not reuse the crawl's Portal connection policy")
         return None
     allowed = run_context.get("declared_allowed_hosts", [])
     seeds = run_context.get("seed_origins", [])
     allowed_hosts = {str(host).lower() for host in (allowed if isinstance(allowed, list) else []) if host}
     seed_origins = [str(origin) for origin in seeds] if isinstance(seeds, list) else []
     if not seed_origins:
-        print("Error: the run records no seed origins, so there are no current site files to fetch", file=sys.stderr)
+        _err("Error: the run records no seed origins, so there are no current site files to fetch")
         return None
     historical_rows = await reports.current_site_join_inventory()
     historical_pages = {str(row["url"]): row for row in historical_rows if row.get("url")}
@@ -2742,7 +2713,7 @@ async def _collect_run_current_site_files(
             else None
         )
         if supplied_digest != stored_digest:
-            print("Error: --scope-manifest does not match the crawl run authorization scope", file=sys.stderr)
+            _err("Error: --scope-manifest does not match the crawl run authorization scope")
             return None
     host_scope = build_site_file_scope(seed_origins, allowed_hosts, scope_predicate)
     current_config = CrawlConfig(
@@ -2787,7 +2758,7 @@ async def _run_reconcile_sources(args: argparse.Namespace) -> int:
     )
 
     if args.scope_manifest and not args.fetch_current_sitemaps:
-        print("Error: --scope-manifest requires --fetch-current-sitemaps", file=sys.stderr)
+        _err("Error: --scope-manifest requires --fetch-current-sitemaps")
         return EXIT_VALIDATION
     import asyncpg
 
@@ -2810,7 +2781,7 @@ async def _run_reconcile_sources(args: argparse.Namespace) -> int:
                 }
                 sources.append(merged)
     except (OSError, ValueError, csv.Error) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     store = _store_from_args(args)
@@ -2828,10 +2799,9 @@ async def _run_reconcile_sources(args: argparse.Namespace) -> int:
             records, graph_urls = project_current_site_files(collected)
             sources.append(current_sitemap_source(graph_urls, records[0] if records else {}))
     except asyncpg.exceptions.UndefinedTableError as exc:
-        print(
+        _err(
             f"Error: {exc}. This database has no run-aware snapshot schema — it either "
-            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database.",
-            file=sys.stderr,
+            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database."
         )
         return EXIT_VALIDATION
     finally:
@@ -2850,14 +2820,14 @@ async def _run_reconcile_sources(args: argparse.Namespace) -> int:
     if summary["out_of_scope_count"]:
         print(f"  out_of_scope (not joined): {summary['out_of_scope_count']}")
     if coverage["complete"] is not True:
-        print(f"Note: {coverage['statement']}", file=sys.stderr)
+        _err(f"Note: {coverage['statement']}")
     return 0
 
 
 async def _run_technical_audit(args: argparse.Namespace) -> int:
     """Build one deterministic evidence bundle from a stored crawl run."""
     if args.scope_manifest and not args.fetch_current_robots_sitemaps:
-        print("Error: --scope-manifest requires --fetch-current-robots-sitemaps", file=sys.stderr)
+        _err("Error: --scope-manifest requires --fetch-current-robots-sitemaps")
         return EXIT_VALIDATION
     import asyncpg
 
@@ -2884,7 +2854,7 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
             try:
                 supplied_inputs["supplied-search-evidence"] = load_search_evidence(args.search_evidence)
             except AuditInputError as exc:
-                print(f"Error: --search-evidence {exc}", file=sys.stderr)
+                _err(f"Error: --search-evidence {exc}")
                 return EXIT_VALIDATION
         if args.inventory_interaction_evidence:
             from .technical_audit_inputs import AuditInputError, load_inventory_interaction_evidence
@@ -2894,7 +2864,7 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
                     args.inventory_interaction_evidence
                 )
             except AuditInputError as exc:
-                print(f"Error: --inventory-interaction-evidence {exc}", file=sys.stderr)
+                _err(f"Error: --inventory-interaction-evidence {exc}")
                 return EXIT_VALIDATION
         for name in TECHNICAL_AUDIT_REPORTS:
             if name in supplied_inputs:
@@ -2937,10 +2907,9 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
             run_context["completion_state"] = "partial"
             run_context["status_after_collection"] = final_run.get("status") if final_run else "missing"
     except asyncpg.exceptions.UndefinedTableError as exc:
-        print(
+        _err(
             f"Error: {exc}. This database has no run-aware snapshot schema — it either "
-            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database.",
-            file=sys.stderr,
+            "predates snapshots (re-crawl with a current version) or is not a crawler_cli database."
         )
         return EXIT_VALIDATION
     finally:
@@ -2951,7 +2920,7 @@ async def _run_technical_audit(args: argparse.Namespace) -> int:
         ticket_language = load_ticket_language(args.ticket_language)
         audit["ticket_register"] = build_ticket_register(audit, ticket_language)
     except TicketLanguageError as exc:
-        print(f"Error: ticket language {exc}", file=sys.stderr)
+        _err(f"Error: ticket language {exc}")
         return EXIT_VALIDATION
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -3003,13 +2972,13 @@ def _publish_google_sheet(
             tables=tables,
         )
     except (RuntimeError, ValueError) as exc:
-        print(f"Error: Google Sheets publish failed: {exc}", file=sys.stderr)
+        _err(f"Error: Google Sheets publish failed: {exc}")
         return None
     except Exception as exc:
         message = google_api_error(exc)
         if message is None:
             raise
-        print(f"Error: Google Sheets publish failed: {message}", file=sys.stderr)
+        _err(f"Error: Google Sheets publish failed: {message}")
         return None
 
 
@@ -3028,16 +2997,16 @@ def _check_google_sheets_template(args: argparse.Namespace) -> int:
         _drive, sheets = google_services(credential_path(getattr(args, "google_sheets_credentials", None)))
         report = check_template_validation(sheets, contract, template=getattr(args, "google_sheets_template", None))
     except (RuntimeError, ValueError) as exc:
-        print(f"Error: Google Sheets template check failed: {exc}", file=sys.stderr)
+        _err(f"Error: Google Sheets template check failed: {exc}")
         return EXIT_VALIDATION
     except Exception as exc:
         message = google_api_error(exc)
         if message is None:
             raise
-        print(f"Error: Google Sheets template check failed: {message}", file=sys.stderr)
+        _err(f"Error: Google Sheets template check failed: {message}")
         return EXIT_VALIDATION
     for line in report.lines():
-        print(line)
+        print(scrub_text(line))
     return EXIT_SUCCESS if report.ok else EXIT_VALIDATION
 
 
@@ -3046,7 +3015,7 @@ def _run_technical_audit_questions(args: argparse.Namespace) -> int:
     if getattr(args, "check_template", False):
         return _check_google_sheets_template(args)
     if not getattr(args, "audit", None) or not getattr(args, "out", None):
-        print("Error: technical-audit-questions needs --audit and --out (unless --check-template)", file=sys.stderr)
+        _err("Error: technical-audit-questions needs --audit and --out (unless --check-template)")
         return EXIT_VALIDATION
     from .audit_observations import ObservationError, attach_observations, load_observation_bundle
     from .technical_audit_questions import (
@@ -3069,14 +3038,14 @@ def _run_technical_audit_questions(args: argparse.Namespace) -> int:
         if observation_paths:
             audit = attach_observations(audit, [load_observation_bundle(path) for path in observation_paths])
     except (OSError, json.JSONDecodeError, QuestionRegistryError, TicketLanguageError, ObservationError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     if profile is not None:
         try:
             validate_question_registry(registry, profile)
         except QuestionRegistryError as exc:
             # Missing keys only leave those questions Pending; say which.
-            print(f"Warning: {exc}", file=sys.stderr)
+            _err(f"Warning: {exc}")
 
     answers = answer_questions(audit, registry, profile)
     tickets = question_ticket_rows(audit, registry, answers, language)
@@ -3146,7 +3115,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                 )
             )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ObservationError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     if args.html_signals:
@@ -3162,7 +3131,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                 async for url, html in store.iter_run_html(run_id=run_id)
             ]
         except (OSError, ValueError, asyncpg.PostgresError) as exc:
-            print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+            _err(f"Error: {exc}")
             return EXIT_VALIDATION
         finally:
             await store.close()
@@ -3201,7 +3170,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
             if (
                 getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False)
             ) and not seed_origins:
-                print("Error: the run records no seed hosts, so live probes have no origin to target", file=sys.stderr)
+                _err("Error: the run records no seed hosts, so live probes have no origin to target")
                 return EXIT_VALIDATION
             if getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False):
                 probe_engine = CrawlEngine(_probe_engine_config(args, seed_origins, allowed_hosts))
@@ -3314,7 +3283,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                     )
                 )
         except (OSError, ValueError, asyncpg.PostgresError) as exc:
-            print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+            _err(f"Error: {exc}")
             return EXIT_VALIDATION
         finally:
             if probe_engine is not None:
@@ -3322,12 +3291,12 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
             await store.close()
 
     if not collections:
-        print("Error: nothing to observe; pass --html-signals or an artifact option", file=sys.stderr)
+        _err("Error: nothing to observe; pass --html-signals or an artifact option")
         return EXIT_VALIDATION
     try:
         bundle = new_bundle(run_id, collections)
     except ObservationError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -3348,7 +3317,7 @@ async def _run_import_backlinks(args: argparse.Namespace) -> int:
             referring_column=args.referring_column,
         )
     except (OSError, BacklinkImportError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     store = _store_from_args(args)
@@ -3356,7 +3325,7 @@ async def _run_import_backlinks(args: argparse.Namespace) -> int:
         await store.initialize()
         run = await store.get_crawl_run(args.crawl_run_id)
         if run is None:
-            print(f"Error: crawl run {args.crawl_run_id!r} was not found", file=sys.stderr)
+            _err(f"Error: crawl run {args.crawl_run_id!r} was not found")
             return EXIT_VALIDATION
         store.set_active_crawl_run(args.crawl_run_id)
         await store.record_sources_bulk(imported.pairs, source="backlink")
@@ -3778,7 +3747,7 @@ async def _run_compare(args: argparse.Namespace) -> int:
     try:
         remap = Remap.from_specs(getattr(args, "replace", None))
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     try:
         baseline_job = await _load_compare_side(
@@ -3796,7 +3765,7 @@ async def _run_compare(args: argparse.Namespace) -> int:
             include_html=bool(remap),
         )
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     diff = compare_deep(
@@ -3811,16 +3780,15 @@ async def _run_compare(args: argparse.Namespace) -> int:
         # A silently-ineffective --replace looks exactly like a clean diff, so
         # say so loudly rather than let host noise read as real change (t123).
         count = len(diff.remap_fallback_paths)
-        print(
+        _err(
             f"Warning: --replace could not be applied to {count} page(s) — no stored HTML to re-hash, "
             "so their content verdicts use un-remapped hashes and may report host-derived noise. "
-            "Re-crawl with --content-hashing (and without --no-store-html), or compare JSON artifacts.",
-            file=sys.stderr,
+            "Re-crawl with --content-hashing (and without --no-store-html), or compare JSON artifacts."
         )
         for path in diff.remap_fallback_paths[:10]:
-            print(f"  - {path}", file=sys.stderr)
+            _err(f"  - {path}")
         if count > 10:
-            print(f"  … and {count - 10} more", file=sys.stderr)
+            _err(f"  … and {count - 10} more")
 
     if args.output:
         payload = {"schema_version": COMPARE_SCHEMA_VERSION, "rows": comparison_rows(diff)}
@@ -3975,7 +3943,7 @@ async def _run_compare_urls(args: argparse.Namespace) -> int:
     try:
         remap = Remap.from_specs(args.replace)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     try:
         parsed = load_url_pairs(
@@ -3984,22 +3952,22 @@ async def _run_compare_urls(args: argparse.Namespace) -> int:
             target_column=args.target_column,
         )
     except (FileNotFoundError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     if not parsed.pairs:
-        print("Error: no usable source/target pairs in mapping CSV", file=sys.stderr)
+        _err("Error: no usable source/target pairs in mapping CSV")
         return EXIT_VALIDATION
     if parsed.skipped:
-        print(f"Skipped {parsed.skipped} pair(s):", file=sys.stderr)
+        _err(f"Skipped {parsed.skipped} pair(s):")
         for reason in parsed.skipped_reasons:
-            print(f"  - {reason}", file=sys.stderr)
+            _err(f"  - {reason}")
 
     try:
         source_dsn = _resolve_store_dsn(args, "source")
         target_dsn = _resolve_store_dsn(args, "target")
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     try:
@@ -4025,7 +3993,7 @@ async def _run_compare_urls(args: argparse.Namespace) -> int:
             args=args,
         )
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     rows = build_pair_rows(
@@ -4074,10 +4042,7 @@ async def _run_compare_urls(args: argparse.Namespace) -> int:
             # Findings, not a usage error: the run completed and the data
             # failed the gate — distinct from EXIT_VALIDATION so CI callers can
             # tell "bad invocation" from "bad mapping" (ticket 3344).
-            print(
-                f"FAIL: {len(failures)} pair(s) tripped --fail-on {args.fail_on}",
-                file=sys.stderr,
-            )
+            _err(f"FAIL: {len(failures)} pair(s) tripped --fail-on {args.fail_on}")
             return EXIT_FINDINGS
     return 0
 
@@ -4480,10 +4445,10 @@ def _write_render_comparison_html(payload: dict[str, object], output: str) -> No
 
 async def _run_compare_renders(args: argparse.Namespace) -> int:
     if args.max_pages < 1:
-        print("Error: --max-pages must be at least 1 for compare-renders", file=sys.stderr)
+        _err("Error: --max-pages must be at least 1 for compare-renders")
         return EXIT_VALIDATION
     if args.render_concurrency > 2:
-        print("Error: --render-concurrency must be at most 2", file=sys.stderr)
+        _err("Error: --render-concurrency must be at most 2")
         return EXIT_VALIDATION
     try:
         args.js = True
@@ -4493,20 +4458,20 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
         config.max_concurrency = args.render_concurrency
         config.validate()
     except (OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     explicit_urls = list(dict.fromkeys([*_collect_seed_urls(args), *config.csv_urls]))
     try:
         template_labels = _render_template_labels(args)
     except (OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
     source_run_id: str | None = args.crawl_run_id
     store: AsyncpgStore | None = None
     input_metadata: dict[str, object] | None = None
     if source_run_id:
         if explicit_urls:
-            print("Error: --crawl-run-id cannot be combined with URLs, --seed-url, or --csv-file", file=sys.stderr)
+            _err("Error: --crawl-run-id cannot be combined with URLs, --seed-url, or --csv-file")
             return EXIT_VALIDATION
         store = _store_from_args(args)
         try:
@@ -4515,13 +4480,13 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
             if source_run is None:
                 await store.close()
                 store = None
-                print(f"Error: crawl run not found: {scrub_text(source_run_id)}", file=sys.stderr)
+                _err(f"Error: crawl run not found: {source_run_id}")
                 return EXIT_VALIDATION
             candidates = await store.fetch_render_comparison_candidates(run_id=source_run_id)
         except (OSError, ValueError, asyncpg.PostgresError) as exc:
             await store.close()
             store = None
-            print(f"Error: unable to select crawl run: {scrub_text(str(exc))}", file=sys.stderr)
+            _err(f"Error: unable to select crawl run: {exc}")
             return EXIT_VALIDATION
         selected, strata, url_strata, stratum_sources = _select_run_render_candidates(
             candidates, max_pages=args.max_pages
@@ -4542,7 +4507,7 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
         capped = len(selected) < len(candidates)
     else:
         if not explicit_urls:
-            print("Error: provide a URL, one or more --seed-url values, --csv-file, or --crawl-run-id", file=sys.stderr)
+            _err("Error: provide a URL, one or more --seed-url values, --csv-file, or --crawl-run-id")
             return EXIT_VALIDATION
         selected = explicit_urls[: args.max_pages]
         capped = len(selected) < len(explicit_urls)
@@ -4581,7 +4546,7 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
             except (OSError, ValueError, asyncpg.PostgresError) as exc:
                 await store.close()
                 store = None
-                print(f"Error: unable to initialize render-comparison storage: {scrub_text(str(exc))}", file=sys.stderr)
+                _err(f"Error: unable to initialize render-comparison storage: {exc}")
                 return EXIT_FAILURE
         try:
             session_id = await store.persist_render_comparison_session(
@@ -4594,7 +4559,7 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
             )
             print(f"Persisted render-comparison session {session_id}")
         except (OSError, ValueError, asyncpg.PostgresError) as exc:
-            print(f"Error: unable to persist render comparison: {scrub_text(str(exc))}", file=sys.stderr)
+            _err(f"Error: unable to persist render comparison: {exc}")
             return EXIT_FAILURE
         finally:
             await store.close()
@@ -4642,7 +4607,7 @@ async def _run_delete_crawl(args: argparse.Namespace) -> int:
         # the one asyncpg connects to, or the command refuses outright.
         db_name = database_name_from_dsn(dsn)
     except ValueError as exc:
-        print(f"Refusing to delete: {exc}", file=sys.stderr)
+        _err(f"Refusing to delete: {exc}")
         return 2
     store = _store_from_args(args)
     await store.initialize()
@@ -4670,7 +4635,7 @@ async def _run_delete_crawl(args: argparse.Namespace) -> int:
             print("Dry run — no changes made.")
             return 0
         if getattr(args, "confirm", None) != db_name:
-            print(f"Re-run with --confirm {db_name} to proceed.", file=sys.stderr)
+            _err(f"Re-run with --confirm {db_name} to proceed.")
             return 2
         if args.mode == "drop-database":
             try:
@@ -4678,7 +4643,7 @@ async def _run_delete_crawl(args: argparse.Namespace) -> int:
                     maintenance_dsn=args.maintenance_dsn or None,
                 )
             except ValueError as exc:
-                print(f"Refusing to drop: {exc}", file=sys.stderr)
+                _err(f"Refusing to drop: {exc}")
                 return 2
             print(f"Dropped database {db_name}")
         else:
@@ -4701,16 +4666,15 @@ async def _run_compact_crawl(args: argparse.Namespace) -> int:
         print(json.dumps({"security_evidence": await store.security_evidence_stats(run_id=run_id)}, indent=2))
         missing = stats["pages_with_html_missing_hash"]
         if args.require_hashes and missing > 0 and not args.backfill_hashes:
-            print(
+            _err(
                 f"Refusing: {missing} pages have HTML but no content_hash_sha256. "
-                "Re-crawl with --content-hashing or pass --backfill-hashes.",
-                file=sys.stderr,
+                "Re-crawl with --content-hashing or pass --backfill-hashes."
             )
             return 2
         if (code := _require_confirm(args, dsn)) is not None:
             return code
         if args.backfill_hashes:
-            print("Snapshot hashes are immutable; re-crawl the selected run to add missing hashes.", file=sys.stderr)
+            _err("Snapshot hashes are immutable; re-crawl the selected run to add missing hashes.")
             return 2
         result = await store.purge_run_snapshot_html(
             run_id=run_id, drop_headers=args.drop_headers, dry_run=args.dry_run
@@ -4727,7 +4691,7 @@ async def _run_compact_crawl(args: argparse.Namespace) -> int:
         if args.dry_run:
             print("Dry run — HTML not purged.")
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return 2
     finally:
         await store.close()
@@ -4743,13 +4707,13 @@ async def _run_generate_sitemap(args: argparse.Namespace) -> int:
         run_id = await store.resolve_reporting_run_id(args.crawl_run_id)
         urls = await fetch_indexable_urls(store, run_id=run_id)
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return 2
     finally:
         await store.close()
 
     if not urls:
-        print("No indexable, canonical, 200-OK URLs found — nothing to write.", file=sys.stderr)
+        _err("No indexable, canonical, 200-OK URLs found — nothing to write.")
         return 1
 
     written = write_sitemap(
@@ -4776,22 +4740,21 @@ async def _run_exposure_inventory(args: argparse.Namespace) -> int:
     from .authorisation import compile_scope_predicate, load_scope_manifest
 
     if not getattr(args, "scope_manifest", ""):
-        print(
+        _err(
             "Error: exposure-inventory requires --scope-manifest; deriving hostnames "
-            "expands the target set and must be declared first",
-            file=sys.stderr,
+            "expands the target set and must be declared first"
         )
         return EXIT_VALIDATION
     try:
         predicate = compile_scope_predicate(load_scope_manifest(args.scope_manifest))
         labels = normalise_labels(args.label) if args.label else DEFAULT_NONPROD_LABELS
     except (OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _err(f"Error: {exc}")
         return EXIT_VALIDATION
 
     seeds = _collect_seed_urls(args)
     if not seeds:
-        print("Error: provide at least one crawled URL to derive candidates from", file=sys.stderr)
+        _err("Error: provide at least one crawled URL to derive candidates from")
         return EXIT_VALIDATION
     crawled_hosts = [host for host in (host_from_url(url) for url in seeds) if host]
 
@@ -4830,7 +4793,7 @@ async def _run_exposure_inventory(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = SafeArgumentParser(
         prog="crawler-cli",
         description="Async SEO crawler with PostgreSQL persistence",
     )
@@ -5736,9 +5699,11 @@ def _run_install_obscura(args: argparse.Namespace) -> int:
 
     version = getattr(args, "obscura_version", None) or DEFAULT_OBSCURA_VERSION
     try:
-        install_obscura(version, force=getattr(args, "force", False), log=print)
+        install_obscura(
+            version, force=getattr(args, "force", False), log=lambda message: print(scrub_text(str(message)))
+        )
     except Exception as exc:  # noqa: BLE001 - surface a clean CLI error
-        print(f"Error installing Obscura: {exc}", file=sys.stderr)
+        _err(f"Error installing Obscura: {exc}")
         return 1
     return 0
 
@@ -5787,29 +5752,14 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await _run_generate_sitemap(args)
     if command == "exposure-inventory":
         return await _run_exposure_inventory(args)
-    print(f"Unknown command: {command}", file=sys.stderr)
+    _err(f"Unknown command: {command}")
     return 2
-
-
-def _without_values(unknown: list[str]) -> list[str]:
-    """Rejected arguments without flag values: a mistyped flag may carry a secret."""
-    shown: list[str] = []
-    for token in unknown:
-        if token.startswith("-"):
-            flag, separator, _value = token.partition("=")
-            shown.append(f"{flag}={REDACTED}" if separator else flag)
-        else:
-            follows_flag = bool(shown) and shown[-1].startswith("-") and "=" not in shown[-1]
-            shown.append(REDACTED if follows_flag else token)
-    return shown
 
 
 def main() -> None:
     argv = _normalize_argv(sys.argv[1:])
     parser = _build_parser()
-    args, unknown = parser.parse_known_args(argv)
-    if unknown:
-        parser.error(f"unrecognized arguments: {' '.join(_without_values(unknown))}")
+    args = parser.parse_args(argv)
     if args.command in {None, "crawl"} and not getattr(args, "command", None):
         args.command = "crawl"
 
@@ -5821,23 +5771,23 @@ def main() -> None:
         level = logging.WARNING
     else:
         level = logging.INFO
-    with redacted_process_output():
-        logging.basicConfig(
-            level=level,
-            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-            datefmt="%H:%M:%S",
-        )
-        register_run_secrets(args, os.environ)
-        try:
-            sys.exit(asyncio.run(_dispatch(args)))
-        except ValueError as exc:
-            print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
-            sys.exit(EXIT_VALIDATION)
-        except KeyboardInterrupt:
-            sys.exit(130)
-        except Exception as exc:  # noqa: BLE001 - the traceback must be scrubbed
-            sys.stderr.write(redact_traceback(exc))
-            sys.exit(1)
+    install_cli_redaction()
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    register_run_secrets(args, os.environ)
+    try:
+        sys.exit(asyncio.run(_dispatch(args)))
+    except ValueError as exc:
+        _err(f"Error: {exc}")
+        sys.exit(EXIT_VALIDATION)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:  # noqa: BLE001 - the traceback must be scrubbed
+        sys.stderr.write(redact_traceback(exc))
+        sys.exit(1)
 
 
 if __name__ == "__main__":

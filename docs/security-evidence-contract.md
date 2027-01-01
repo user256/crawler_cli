@@ -101,16 +101,24 @@ messages, positional and structured arguments, structured extras, and
 exception tracebacks attached to a record. Error messages for missing
 credentials name the source field or environment variable, never the value.
 
-The `crawler-cli` command applies this to its whole process: every log record,
-uncaught tracebacks, and anything printed to stdout or stderr. The run's own
-secrets (configured headers, cookies, basic and bearer credentials, and proxy
-and database passwords, from flags, files or the environment) are registered
-and removed wherever they appear. The limits are:
+The `crawler-cli` command covers its logs, tracebacks and error messages:
+every log record, uncaught exceptions (including those in threads and unretrieved
+asyncio tasks), Python warnings, the command's own messages on stderr, and the
+status messages on stdout that quote an exception or a URL. Argument errors name
+the option and never repeat what was typed. The run's own secrets (configured
+headers, cookies, basic and bearer credentials, and proxy and database passwords,
+from flags, files or the environment) are registered and removed from all of
+these. The limits are:
 
+- **report output is not altered.** Data written to stdout or to files (JSON,
+  CSV, JSONL, HTML, sitemaps) follows the rules for that artifact, not these, and
+  may contain whatever the crawl recorded, including a password typed into a seed
+  URL;
 - a secret shorter than eight characters is not registered, so it is removed
   only where its name or position gives it away (a URL's user info, an
   `Authorization` value, `password=...`);
-- stdout carries report data, so only registered secrets are removed from it;
+- ordinary request headers such as `User-Agent` and `Accept-Language` are not
+  treated as secrets;
 - output written directly by a browser or other child process is not filtered;
 - importing `crawler_cli` changes nothing. A library caller installs
   `install_log_redaction` and registers its own secrets.

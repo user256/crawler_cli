@@ -48,18 +48,20 @@ This module performs data minimisation, not a guarantee.
 from __future__ import annotations
 
 import base64
-import contextlib
 import hashlib
 import hmac
 import logging
 import re
 import sys
+import threading
 import secrets
 import traceback
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, TextIO, cast
-from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
+from types import TracebackType
+from typing import Any, TextIO
+from urllib.parse import quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 """Replacement text for any value that has been removed."""
@@ -315,7 +317,12 @@ class SecretRegistry:
         """Register *value* (and its obvious encodings) as a literal secret."""
         if not value or len(value) < MIN_REGISTERED_SECRET_LENGTH:
             return
-        candidates = [value, quote(value, safe=""), base64.b64encode(value.encode("utf-8")).decode("ascii")]
+        candidates = [
+            value,
+            quote(value, safe=""),
+            quote_plus(value),
+            base64.b64encode(value.encode("utf-8")).decode("ascii"),
+        ]
         for candidate in candidates:
             self._secrets[candidate] = label
         self._longest_first = None
@@ -370,11 +377,7 @@ _PEM_PRIVATE_KEY_RE = re.compile(
 )
 _SET_COOKIE_LINE_RE = re.compile(r"(?i)(\bset-cookie\b\s*[:=]\s*)([^=;,\s]+)=([^;\r\n]*)")
 _COOKIE_LINE_RE = re.compile(r"(?i)(?<!set-)(\bcookie\b\s*[:=]\s*)([^\r\n]+)")
-_AUTH_SCHEME_RE = re.compile(
-    r"(?i)\b(basic|bearer|token|digest|negotiate)\s+"
-    # A short plain word after the scheme is prose ("basic authentication").
-    r"(?!(?-i:[A-Z]?[a-z]{1,15})(?![A-Za-z0-9_~+/=-]))([A-Za-z0-9._~+/=-]{6,})"
-)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(basic|bearer|token|digest|negotiate)\s+([A-Za-z0-9._~+/=-]{6,})")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}")
 _URL_USERINFO_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*)://([^/\s:@]+):([^/\s@]*)@")
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
@@ -997,54 +1000,69 @@ def install_log_redaction(
     return log_filter
 
 
-class _ScrubbedStream:
-    """A text stream that removes this run's secrets from what is written."""
+def install_cli_redaction() -> Callable[[], None]:
+    """Scrub this process's diagnostics, for a CLI entry point only.
 
-    def __init__(self, stream: TextIO, *, url_credentials: bool) -> None:
-        self._stream = stream
-        self._url_credentials = url_credentials
-
-    def write(self, text: str) -> int:
-        clean = SECRETS.scrub(text)
-        if self._url_credentials:
-            clean = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}://{REDACTED}@", clean)
-        self._stream.write(clean)
-        return len(text)
-
-    def writelines(self, lines: Iterable[str]) -> None:
-        for line in lines:
-            self.write(line)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream, name)
-
-
-@contextlib.contextmanager
-def redacted_process_output() -> Iterator[None]:
-    """Redact everything this process logs or prints, for a CLI entry point.
-
-    Every log record is scrubbed before any handler sees it, whichever logger
-    made it and whenever the handler was added. Printed output loses only the
-    registered secrets, so reports and JSON on stdout are otherwise untouched;
-    stderr also loses URL credentials. Never call this from library code: it
-    changes the whole process until the block exits.
+    Covers every log record, whichever logger made it and whenever its handler
+    was added (so also asyncio's "Task exception was never retrieved"),
+    uncaught exceptions in any thread, and Python warnings. Program output on
+    stdout is not touched. It stays installed until the returned function is
+    called, so that errors reported while the interpreter shuts down are
+    covered too. Never call it from library code.
     """
+    global _cli_redaction_undo
+    if _cli_redaction_undo is not None:
+        return _cli_redaction_undo
+
     log_filter = SecretRedactingLogFilter()
     handle = logging.Logger.handle
-    stdout, stderr = sys.stdout, sys.stderr
+    previous = (sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning)
 
     def redacting_handle(logger: logging.Logger, record: logging.LogRecord) -> None:
         log_filter.filter(record)
         handle(logger, record)
 
-    logging.Logger.handle = redacting_handle  # type: ignore[method-assign, assignment]
-    sys.stdout = cast("TextIO", _ScrubbedStream(stdout, url_credentials=False))
-    sys.stderr = cast("TextIO", _ScrubbedStream(stderr, url_credentials=True))
-    try:
-        yield
-    finally:
+    def report(heading: str, exc: BaseException | None) -> None:
+        sys.stderr.write(heading + (redact_traceback(exc) if exc is not None else "\n"))
+
+    def excepthook(_type: type[BaseException], exc: BaseException, trace: TracebackType | None) -> None:
+        report("", exc.with_traceback(trace))
+
+    def thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is not SystemExit:
+            name = args.thread.name if args.thread else "unknown"
+            report(f"Exception in thread {name}:\n", args.exc_value)
+
+    def unraisablehook(args: sys.UnraisableHookArgs) -> None:
+        report(f"Exception ignored in: {scrub_text(repr(args.object))}\n", args.exc_value)
+
+    def showwarning(
+        message: Warning | str,
+        category: type[Warning],
+        filename: str,
+        lineno: int,
+        file: TextIO | None = None,
+        line: str | None = None,
+    ) -> None:
+        text = warnings.formatwarning(message, category, filename, lineno, line)
+        (file or sys.stderr).write(scrub_text(text))
+
+    def undo() -> None:
+        global _cli_redaction_undo
         logging.Logger.handle = handle  # type: ignore[method-assign]
-        sys.stdout, sys.stderr = stdout, stderr
+        sys.excepthook, threading.excepthook, sys.unraisablehook, warnings.showwarning = previous
+        _cli_redaction_undo = None
+
+    logging.Logger.handle = redacting_handle  # type: ignore[method-assign, assignment]
+    sys.excepthook = excepthook
+    threading.excepthook = thread_excepthook
+    sys.unraisablehook = unraisablehook
+    warnings.showwarning = showwarning
+    _cli_redaction_undo = undo
+    return undo
+
+
+_cli_redaction_undo: Callable[[], None] | None = None
 
 
 # --- CSV hygiene ---------------------------------------------------------------------

@@ -4,6 +4,7 @@ import os
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -21,7 +22,16 @@ if str(SRC) not in sys.path:
 if str(ROOT) not in sys.path:
     sys.path.append(str(ROOT))
 
+from crawler_cli import redaction  # noqa: E402
 from crawler_cli.dsn import AmbiguousDatabaseError, resolve_dsn_database  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _remove_cli_redaction():
+    """``main()`` installs process-wide redaction and leaves it on; a test must not."""
+    yield
+    if redaction._cli_redaction_undo is not None:
+        redaction._cli_redaction_undo()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -40,6 +50,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 TEST_DSN_ENV = "CRAWLER_CLI_TEST_DSN"
 TEST_DATABASE_PREFIX = "crawler_cli_test_"
 ALLOW_DATABASE_DDL_ENV = "CRAWLER_CLI_TEST_ALLOW_DATABASE_DDL"
+
+
+def _refuse_local_postgres(event: str, args: tuple[object, ...]) -> None:
+    if event != "socket.connect":
+        return
+    address = args[1]
+    if isinstance(address, tuple):
+        local = address[0] in {"127.0.0.1", "::1"} and address[1] == 5432
+    else:
+        local = "PGSQL.5432" in str(address)
+    if local:
+        raise ConnectionRefusedError("test guard: the local PostgreSQL on port 5432 is off limits")
+
+
+# The default port holds an operator's databases. Tests may use it only when the
+# test DSN itself names it, as the CI service container does.
+_TEST_DSN = urlparse(os.environ.get(TEST_DSN_ENV, ""))
+if not (_TEST_DSN.scheme and (_TEST_DSN.port or 5432) == 5432):
+    sys.addaudithook(_refuse_local_postgres)
 
 
 # asyncpg is the only driver the database-backed tests use (AsyncpgStore and the
