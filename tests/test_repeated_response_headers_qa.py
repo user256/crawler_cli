@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -113,7 +115,14 @@ class _Handler(BaseHTTPRequestHandler):
         # Lowercase, as HTTP/2 origins send it.
         self.send_header("content-type", "application/gzip" if binary else "text/html; charset=ISO-8859-1")
         self.end_headers()
-        self.wfile.write(body)
+        if self.path == "/slow.bin":
+            # A first chunk shorter than the sniff, with more to come.
+            self.wfile.write(body[:100])
+            self.wfile.flush()
+            time.sleep(0.2)
+            body = body[100:]
+        with contextlib.suppress(ConnectionError):
+            self.wfile.write(body)
 
     def log_message(self, *args: object) -> None:
         pass
@@ -148,13 +157,24 @@ async def test_content_type_is_found_whatever_its_case(site: str, backend_name: 
 
 
 @pytest.mark.asyncio
-async def test_curl_cffi_still_reads_a_gzipped_sitemap_whole(site: str) -> None:
+async def test_curl_cffi_reads_a_binary_typed_sitemap_whole(site: str) -> None:
     backend = CurlCffiBackend(CrawlConfig(backend="curl_cffi"))
     try:
-        response = await backend.fetch(f"{site}/sitemap.xml.gz")
+        # No ".gz" in the path: the purpose, not the URL, says this is a sitemap.
+        response = await backend.fetch_for_purpose(f"{site}/sitemap", "sitemap")
     finally:
         await backend.close()
-    assert len(response.body) == 200_000
+    assert (len(response.body), response.body_truncated) == (200_000, False)
+
+
+@pytest.mark.asyncio
+async def test_curl_cffi_marks_a_binary_sniffed_over_several_chunks_as_truncated(site: str) -> None:
+    backend = CurlCffiBackend(CrawlConfig(backend="curl_cffi"))
+    try:
+        response = await backend.fetch(f"{site}/slow.bin")
+    finally:
+        await backend.close()
+    assert (len(response.body), response.body_truncated, response.body_sniffed) == (256, True, True)
 
 
 class _Redirect:

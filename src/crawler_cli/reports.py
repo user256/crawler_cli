@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections.abc import Sequence
 from typing import Any, SupportsIndex, SupportsInt, cast
 from urllib.parse import parse_qsl, urljoin, urlparse
 
@@ -13,7 +15,7 @@ from .hashing import hamming64
 from .html_audit import canonical_targets, inspect_stored_html
 from .hreflang_audit import hreflang_facts
 from .semantic_html_audit import inspect_semantic_html
-from .persistence import AsyncpgStore
+from .persistence import DEFAULT_CRAWL_RUN_ID, AsyncpgStore
 from .technical_audit_evidence import HEADING_LINK_XPATH_PATTERN, HEADING_WRAPPING_LINK_FIELD
 
 
@@ -66,6 +68,33 @@ _MAX_CLUSTER_URLS = 50
 # page_run_snapshots columns added by migrations after the table first
 # shipped.  A database crawled by an older version can lack any of them, so
 # technical_audit_context reports each one in ``schema_capabilities``.
+# What the end-of-crawl record contributes to audit-run-integrity (ticket 430).
+_CRAWL_END_FIELDS = (
+    "max_urls",
+    "resume",
+    "crawl_run_status",
+    "interrupted",
+    "budget_stop_reason",
+    "blocked_count",
+    "persist_error_count",
+    "frontier_mark_done_error_count",
+    "refresh_skipped_count",
+    "speculative_capped_count",
+    "enqueue_error_count",
+    "truncated_body_count",
+    "skipped_count",
+    "unexplained_skip_count",
+)
+# run_url_sources details the engine writes when it finishes a URL without fetching it on purpose.
+_EXCLUSION_DETAILS = (
+    "path_out_of_scope",
+    "path_exclude",
+    "path_restriction",
+    "static_asset",
+    "javascript_candidate_out_of_scope",
+    "css_candidate_out_of_scope",
+)
+_ERROR_RESPONSE_EXAMPLES = 20
 SNAPSHOT_OPTIONAL_COLUMNS = (
     "amphtml_url",
     "analytics_json",
@@ -428,11 +457,12 @@ class CrawlReports:
                     WHERE u.kind = 'html' AND {extraction_true}
                 )::INT AS parsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE u.kind = 'html' AND {extraction_false}
+                    WHERE parse.needs_extraction AND {extraction_false}
                 )::INT AS unparsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE u.kind = 'html' AND {extraction_unknown}
+                    WHERE parse.needs_extraction AND {extraction_unknown}
                 )::INT AS extraction_state_unknown_html_count,
+                COUNT(*) FILTER (WHERE s.final_status_code IN (401, 403))::INT AS refused_count,
                 COUNT(*) FILTER (
                     WHERE u.kind = 'html' AND s.html_compressed IS NOT NULL
                 )::INT AS stored_html_count,
@@ -448,11 +478,74 @@ class CrawlReports:
                 MAX(s.fetched_at)::BIGINT AS last_snapshot_at
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
+            -- Computed per row: a CTE of whole rows would materialise every stored body.
+            CROSS JOIN LATERAL (
+                SELECT lower(COALESCE((
+                           SELECT h.value FROM jsonb_each_text(
+                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
+                           ) h WHERE lower(h.key) = 'content-type' LIMIT 1
+                       ), '')) AS content_type,
+                       EXISTS (
+                           SELECT 1 FROM jsonb_each_text(
+                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
+                           ) h WHERE lower(h.key) = 'content-length' AND h.value ~ '^ *0( *, *0)* *$'
+                       ) AS declared_empty
+                -- OFFSET 0 stops PostgreSQL inlining these subqueries, which would
+                -- re-parse each page's headers for every FILTER below.
+                OFFSET 0
+            ) served
+            -- Only a served HTML document needs parsing. Redirect hops are judged on
+            -- the response they led to; an unlabelled body may be HTML unless its
+            -- status is an answer in itself.
+            CROSS JOIN LATERAL (
+                SELECT (
+                    -- No status at all is counted as untested below, not as unparsed.
+                    COALESCE(s.final_status_code, 0) >= 200
+                    AND s.final_status_code NOT IN (204, 205, 304)
+                    AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
+                    AND NOT (
+                        COALESCE(s.final_url_id, s.url_id) <> s.url_id
+                        AND EXISTS (
+                            SELECT 1 FROM page_run_snapshots t
+                            WHERE t.run_id = s.run_id AND t.url_id = s.final_url_id
+                        )
+                    )
+                    AND (
+                        -- Older curl_cffi runs stored repeated lines comma-joined;
+                        -- any HTML one makes the body HTML.
+                        served.content_type ~ '(^|,) *(text/html|application/xhtml[+]xml) *($|;|,)'
+                        OR (
+                            btrim(served.content_type) = '' AND NOT served.declared_empty
+                            AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
+                        )
+                    )
+                ) AS needs_extraction
+                OFFSET 0
+            ) parse
             WHERE s.run_id = $1
             """,
             run_id,
         )
         stats = dict(coverage[0]) if coverage else {}
+        # Retries are over by the time a response is stored, so these URLs were never
+        # read. The crawler makes no conditional requests and reuses no stored body,
+        # so a 304 delivered nothing either.
+        errors = await self._fetch(
+            """
+            SELECT u.url, MIN(s.final_status_code)::INT AS status, COUNT(*) OVER ()::INT AS error_url_count
+            FROM page_run_snapshots s JOIN urls u ON u.id = COALESCE(s.final_url_id, s.url_id)
+            WHERE s.run_id = $1 AND (
+                COALESCE(s.final_status_code, 0) < 200
+                OR s.final_status_code IN (304, 408, 429)
+                OR s.final_status_code >= 500
+            )
+            GROUP BY u.url ORDER BY u.url LIMIT $2
+            """,
+            run_id,
+            _ERROR_RESPONSE_EXAMPLES,
+        )
+        stats["error_response_count"] = _int_or_none(errors[0].get("error_url_count")) if errors else 0
+        stats["error_responses"] = [{"url": row.get("url"), "status": row.get("status")} for row in errors]
         sitemap_sources = await self._fetch(
             """SELECT COUNT(*)::INT AS n FROM run_url_sources
                WHERE run_id = $1 AND source IN ('sitemap', 'robots_sitemap')""",
@@ -502,8 +595,27 @@ class CrawlReports:
         if not has_extraction_state:
             stats["parsed_html_count"] = None
             stats["unparsed_html_count"] = None
+        crawl_record = await self._crawl_end_record(run_id)
+        robots_blocked_urls = crawl_record.pop("robots_blocked_urls", None) if crawl_record else None
+        unfetched_url_count = await self._unfetched_url_count(
+            run_id, robots_blocked_urls if isinstance(robots_blocked_urls, list) else []
+        )
         config = run.get("config") if isinstance(run.get("config"), dict) else {}
         seed_urls = run.get("seed_urls") if isinstance(run.get("seed_urls"), list) else []
+        # Origins only: seed paths, queries and credentials stay out of the audit.
+        seed_origins = sorted(
+            {
+                f"{parsed.scheme.lower()}://{parsed.netloc.rsplit('@', 1)[-1]}"
+                for seed in seed_urls
+                if (parsed := urlparse(str(seed))).scheme in {"http", "https"} and parsed.netloc
+            }
+        )
+        authorization_scope = config.get("authorization_scope")
+        authorization_scope_digest = (
+            hashlib.sha256(json.dumps(authorization_scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if isinstance(authorization_scope, dict)
+            else None
+        )
         seed_hosts = sorted({parsed.hostname.lower() for seed in seed_urls if (parsed := urlparse(str(seed))).hostname})
         declared_hosts = config.get("allowed_hosts", [])
         if not isinstance(declared_hosts, list):
@@ -523,7 +635,21 @@ class CrawlReports:
             "config_keys": sorted(str(key) for key in config),
             "seed_count": len(seed_urls),
             "seed_hosts": seed_hosts,
+            "seed_origins": seed_origins,
             "declared_allowed_hosts": declared_hosts,
+            "authorization_scope_active": authorization_scope_digest is not None,
+            "authorization_scope_digest": authorization_scope_digest,
+            "portal_connection_policy_active": config.get("portal_connection_policy") is True,
+            "collected_features_mixed": config.get("collected_features_mixed", []),
+            "crawl_record": crawl_record,
+            "unfetched_url_count": unfetched_url_count,
+            "missing_seed_url_count": (
+                await self._missing_seed_url_count(
+                    run_id, seed_urls, robots_blocked_urls if isinstance(robots_blocked_urls, list) else []
+                )
+                if run.get("mode") == "list"
+                else None
+            ),
             "schema_capabilities": {
                 **{column: column in snapshot_columns for column in SNAPSHOT_OPTIONAL_COLUMNS},
                 "content_hash_simhash": "content_hash_simhash" in snapshot_columns,
@@ -535,6 +661,65 @@ class CrawlReports:
             "locale_signature_count": locale_signature_count,
             **stats,
         }
+
+    async def _crawl_end_record(self, run_id: str) -> dict[str, object] | None:
+        """The subset of the record a crawl writes when it ends that the audit needs.
+
+        It is the only trace of the page limit, of a resume and of which URLs
+        robots.txt blocked. None means the run did not write one. An open crawl
+        record wins: a list run continued with ``--resume`` writes one.
+        """
+        for name in ("crawl_open", "crawl_list"):
+            key = name if run_id == DEFAULT_CRAWL_RUN_ID else f"{run_id}:{name}"
+            rows = await self._fetch("SELECT value_json FROM crawl_metadata WHERE key = $1", key)
+            raw = rows[0].get("value_json") if rows else None
+            value = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(value, dict) and value.get("run_id") == run_id:
+                return {field: value[field] for field in (*_CRAWL_END_FIELDS, "robots_blocked_urls") if field in value}
+        return None
+
+    async def _missing_seed_url_count(
+        self, run_id: str, seed_urls: Sequence[object], robots_blocked_urls: Sequence[object]
+    ) -> int | None:
+        """Listed URLs with no stored response and no robots.txt block, matched by URL."""
+        seeds = {str(url) for url in seed_urls} - {str(url) for url in robots_blocked_urls}
+        rows = await self._fetch(
+            """
+            SELECT COUNT(DISTINCT u.url)::INT AS stored_seed_url_count
+            FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
+            WHERE s.run_id = $1 AND u.url = ANY($2::text[])
+            """,
+            run_id,
+            sorted(seeds),
+        )
+        stored = _int_or_none(rows[0].get("stored_seed_url_count")) if rows else None
+        return None if stored is None else len(seeds) - stored
+
+    async def _unfetched_url_count(self, run_id: str, robots_blocked_urls: list[object]) -> int | None:
+        """Finished frontier URLs with no stored response and no reason recorded by this run.
+
+        A URL is explained only by an exclusion this run recorded, or by being
+        one of the URLs this run's robots.txt rules blocked.
+        """
+        rows = await self._fetch(
+            """
+            SELECT COUNT(*)::INT AS unfetched_url_count FROM frontier f
+            JOIN urls u ON u.id = f.url_id
+            WHERE f.run_id = $1 AND f.status = 'done'
+              AND NOT (u.url = ANY($3::text[]))
+              AND NOT EXISTS (
+                  SELECT 1 FROM page_run_snapshots s WHERE s.run_id = f.run_id AND s.url_id = f.url_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM run_url_sources us WHERE us.run_id = f.run_id AND us.url_id = f.url_id
+                    AND (us.detail = ANY($2::text[]) OR us.detail LIKE 'scope_manifest_denied:%')
+              )
+            """,
+            run_id,
+            list(_EXCLUSION_DETAILS),
+            [str(url) for url in robots_blocked_urls],
+        )
+        return _int_or_none(rows[0].get("unfetched_url_count")) if rows else None
 
     async def accept_language_probes(self) -> list[dict[str, object]]:
         """Return persisted language evidence or an explicit no-session state."""
@@ -598,7 +783,7 @@ class CrawlReports:
         extraction_field = "s.content_extracted" if "content_extracted" in snapshot_columns else "NULL::BOOLEAN"
         rows = await self._fetch(
             f"""
-            SELECT u.url, u.kind, s.final_status_code, s.overall_indexable,
+            SELECT u.url, u.kind, s.initial_status_code, s.final_status_code, s.overall_indexable,
                    {extraction_field} AS content_extracted,
                    s.html_lang, s.custom_data ->> 'template' AS template,
                    s.canonical_urls_json, s.links_json

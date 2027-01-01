@@ -15,7 +15,7 @@ line only, so the page was treated as indexable. curl_cffi joined the lines, whi
 | 5 | `x_robots_tag` and `meta_robots` use generic and `googlebot` rules only, most restrictive wins; `bingbot` and others no longer decide indexability. | `test_repeated_response_headers_qa.py` |
 | 6 | `monitoring.extract_page` and the artifact loader keep `X-Robots-Tag` scopes; the loader rebuilds the lines from the saved directive evidence. | `test_repeated_response_headers_qa.py` |
 | 7 | An `unavailable_after` date with a comma after the weekday stays one directive. | `test_repeated_response_headers_qa.py` |
-| 8 | Headers are read case-insensitively, so curl_cffi now decodes the declared charset and skips binary bodies (gzipped files are still read whole); a repeated `Location` uses the first. | `test_repeated_response_headers_qa.py` |
+| 8 | Headers are read case-insensitively, so curl_cffi now decodes the declared charset and skips binary bodies (sitemap and robots.txt reads are exempt by purpose, ticket 430); a repeated `Location` uses the first. | `test_repeated_response_headers_qa.py` |
 
 The artifact schema and `CrawlResult.headers` type are unchanged. On curl_cffi the stored `set-cookie` value is now
 the first cookie instead of all of them joined by commas.
@@ -27,4 +27,4 @@ combined value, so line boundaries cannot be recovered from an old run.
 
 | Round | Revision | Reviewer | Verdict | Outcome |
 |---|---|---|---|---|
-| 1 | `4bed9ab` | Codex | FAIL | Rows 5 to 8. Re-review pending. |
+| 1 | `4bed9ab` | Codex | FAIL | Rows 5 to 8. |\n| 2 | `c2e9daa` | Codex | FAIL | P1: sitemaps served as binary were sniffed on curl_cffi. P2: a sniff over several chunks was not marked truncated. Both fixed by merging master (#139) and using its purpose-based reads and truncation flags; stored comma-joined `Content-Type` and `Content-Length` are now read by `technical-audit`. Re-review pending. |

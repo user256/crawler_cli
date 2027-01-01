@@ -89,6 +89,182 @@ async def test_initialize_is_idempotent(store: AsyncpgStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_technical_audit_context_reads_the_end_record_and_unfetched_urls(store: AsyncpgStore) -> None:
+    """Ticket 430: excluded URLs are not errors; failed ones are, and the page limit and resume are read back."""
+    run_id = "run-integrity"
+    seed, failed, asset = (f"https://integrity.example/{path}" for path in ("", "failed", "logo.png"))
+    await store.create_crawl_run(run_id, seed_urls=[seed], config_hash="integrity", config={})
+    await store.enqueue_frontier([(seed, 0, None, 0.0), (failed, 1, seed, 0.0)])
+    await store.persist(
+        CrawlResult(
+            requested_url=seed,
+            final_url=seed,
+            status=200,
+            headers={"content-type": "text/html"},
+            content_type="text/html",
+            fetch_backend="test",
+            extracted=None,
+            raw_html="<html></html>",
+        )
+    )
+    blocked, stale = (f"https://integrity.example/{path}" for path in ("blocked", "stale"))
+    # An earlier run excluded "stale"; that says nothing about this run's failure to fetch it.
+    await store.create_crawl_run("earlier", seed_urls=[seed], config_hash="earlier", config={})
+    await store.record_sources_bulk([(stale, "static_asset")], source="link")
+    store.set_active_crawl_run(run_id)
+    await store.enqueue_frontier([(blocked, 1, seed, 0.0), (stale, 1, seed, 0.0)])
+    await store.record_sources_bulk([(asset, "static_asset")], source="link")
+    await store.frontier_mark_done([seed, failed, asset, blocked, stale])
+    await store.save_metadata(
+        "crawl_open", {"max_urls": 10, "resume": True, "seed_urls": [seed], "robots_blocked_urls": [blocked]}
+    )
+    await store.update_crawl_run_status(run_id, "complete")
+
+    context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+
+    assert context["unfetched_url_count"] == 2  # failed and stale
+    assert context["crawl_record"] == {"max_urls": 10, "resume": True}
+    assert context["missing_seed_url_count"] is None
+    assert context["seed_origins"] == ["https://integrity.example"]
+
+
+async def _serve_fixture_site():
+    """A local site with every kind of answer a complete crawl must accept."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    def page(body: str, content_type: str = "text/html", status: int = 200):
+        async def handler(request):
+            return web.Response(text=body, content_type=content_type, status=status)
+
+        return handler
+
+    async def moved(request):
+        raise web.HTTPMovedPermanently("/new")
+
+    links = ("/ok", "/old", "/gone", "/gone-text", "/report.pdf", "/private")
+    home = "".join(f'<a href="{link}">{link}</a>' for link in links)
+    app = web.Application()
+    app.router.add_get("/robots.txt", page("User-agent: *\nDisallow: /private\n", "text/plain"))
+    app.router.add_get("/", page(f"<html><head><title>Home</title></head><body>{home}</body></html>"))
+    app.router.add_get("/ok", page("<html><head><title>Ok</title></head><body>ok</body></html>"))
+    app.router.add_get("/old", moved)
+    app.router.add_get("/new", page("<html><head><title>New</title></head><body>new</body></html>"))
+    app.router.add_get("/gone", page("<html><body>not here</body></html>", status=404))
+    app.router.add_get("/gone-text", page("not here", "text/plain", 404))
+    app.router.add_get("/report.pdf", page("%PDF-1.4 " + "x" * 2000, "application/pdf"))
+    app.router.add_get("/private", page("<html><body>private</body></html>"))
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    return server
+
+
+@pytest.mark.parametrize("mode", ["open", "list"])
+@pytest.mark.asyncio
+async def test_a_fresh_complete_crawl_passes_run_integrity(store: AsyncpgStore, tmp_path: Path, mode: str) -> None:
+    """Ticket 430: redirects, 404s, non-HTML files and robots-blocked URLs do not stop a pass."""
+    from crawler_cli.__main__ import _build_parser, _dispatch
+
+    server = await _serve_fixture_site()
+    run_id = f"integrity-{mode}"
+    engine = CrawlEngine(
+        CrawlConfig(
+            max_concurrency=1,
+            discover_sitemaps=False,
+            follow_asset_links=True,
+            destination_guard="off",
+        ),
+        store=store,
+    )
+    try:
+        root = str(server.make_url("/"))
+        if mode == "open":
+            job = await engine.crawl_open([root], max_urls=100, run_id=run_id)
+        else:
+            paths = ("", "ok", "old", "gone", "gone-text", "report.pdf", "private")
+            job = await engine.crawl_list([root + path for path in paths], run_id=run_id)
+    finally:
+        await engine.close()
+        await server.close()
+    assert job.blocked_count == 1
+
+    assert store.pool is not None
+    out = tmp_path / "audit.json"
+    args = _build_parser().parse_args(
+        ["technical-audit", "--postgres-dsn", store.dsn, "--crawl-run-id", run_id, "--out", str(out)]
+    )
+    await _dispatch(args)
+    checks = json.loads(out.read_text(encoding="utf-8"))["checks"]
+    integrity = next(check for check in checks if check["id"] == "audit-run-integrity")
+    assert integrity["status"] == "pass", integrity["evidence"]
+    assert "blocked by robots.txt and not fetched: 1" in integrity["interpretation"]
+
+
+@pytest.mark.asyncio
+async def test_technical_audit_counts_responses_by_what_was_served(store: AsyncpgStore) -> None:
+    """Ticket 430: only HTML needs parsing; every final 5xx and 429 is an untested URL."""
+    run_id = "served"
+    base = "https://served.example"
+    await store.create_crawl_run(run_id, seed_urls=[f"{base}/"], config_hash="served", config={})
+    responses = [
+        # path, status, headers
+        ("unparsed", 200, {"content-type": "text/html; charset=utf-8"}),
+        ("xhtml", 200, {"Content-Type": "application/xhtml+xml"}),
+        ("untyped", 200, {"Content-Length": "12"}),
+        ("empty", 200, {"Content-Length": "0"}),
+        ("no-content", 204, {}),
+        ("data.json", 200, {"Content-Type": "application/json"}),
+        ("text", 404, {"Content-Type": "text/plain"}),
+        ("e500", 500, {"Content-Type": "text/plain"}),
+        ("e502", 502, {"Content-Type": "text/plain"}),
+        ("e524", 524, {"Content-Type": "text/plain"}),
+        ("e429", 429, {"Content-Type": "text/plain"}),
+        ("e410", 410, {"Content-Type": "text/plain"}),
+        # Valid answers without a content type are not HTML waiting to be parsed.
+        ("bare404", 404, {"Content-Length": "9"}),
+        ("bare410", 410, {}),
+        ("bare401", 401, {}),
+        ("bare403", 403, {}),
+        # Nothing was served: the crawler keeps no earlier body to reuse.
+        ("c304", 304, {}),
+        ("c304html", 304, {"Content-Type": "text/html"}),
+        ("c000", 0, {}),
+    ]
+    for path, status, headers in responses:
+        await store.persist(
+            CrawlResult(
+                requested_url=f"{base}/{path}",
+                final_url=f"{base}/{path}",
+                status=status,
+                headers=headers,
+                content_type=None,
+                fetch_backend="test",
+                extracted=None,
+                raw_html=None,
+            )
+        )
+    await store.update_crawl_run_status(run_id, "complete")
+
+    context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+
+    assert context["unparsed_html_count"] == 3  # unparsed, xhtml and untyped
+    assert context["error_response_count"] == 7
+    assert context["error_responses"] == [
+        {"url": f"{base}/{path}", "status": status}
+        for path, status in (
+            ("c000", 0),
+            ("c304", 304),
+            ("c304html", 304),
+            ("e429", 429),
+            ("e500", 500),
+            ("e502", 502),
+            ("e524", 524),
+        )
+    ]
+    assert context["refused_count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_technical_audit_marks_legacy_snapshot_reports_unavailable(store: AsyncpgStore, tmp_path: Path) -> None:
     """Older run snapshots omit newer fields; audit coverage must degrade safely."""
     from crawler_cli.__main__ import _build_parser, _dispatch
@@ -2343,3 +2519,36 @@ async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgSto
     assert await reports.pages_missing_analytics(vendor="ga4") == bare
     assert await reports.pages_missing_expected_id("G-ABC123") == bare
     assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}
+
+
+@pytest.mark.asyncio
+async def test_technical_audit_reads_comma_joined_headers_from_older_runs(store: AsyncpgStore) -> None:
+    """Ticket 433: curl_cffi runs stored a repeated header as one comma-joined value."""
+    run_id = "joined"
+    base = "https://joined.example"
+    await store.create_crawl_run(run_id, seed_urls=[f"{base}/"], config_hash="joined", config={})
+    responses = [
+        ("twice", {"content-type": "text/html, text/html"}),
+        ("mixed", {"content-type": "application/json, text/html; charset=utf-8"}),
+        ("empty", {"content-length": "0, 0"}),
+        ("json", {"content-type": "application/json, application/json"}),
+        ("conflicting-length", {"content-length": "0, 12"}),
+    ]
+    for path, headers in responses:
+        await store.persist(
+            CrawlResult(
+                requested_url=f"{base}/{path}",
+                final_url=f"{base}/{path}",
+                status=200,
+                headers=headers,
+                content_type=None,
+                fetch_backend="test",
+                extracted=None,
+                raw_html=None,
+            )
+        )
+    await store.update_crawl_run_status(run_id, "complete")
+
+    context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+
+    assert context["unparsed_html_count"] == 3  # twice, mixed and conflicting-length
