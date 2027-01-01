@@ -308,7 +308,7 @@ async def test_playwright_backend_recovers_after_timeout_and_cleans_up(playwrigh
 @pytest.mark.asyncio
 @pytest.mark.parametrize("options", [(), ("header",), ("cookie",), ("header", "cookie"), ("auth",)])
 async def test_playwright_keeps_repeated_header_lines(unused_tcp_port: int, options: tuple[str, ...]) -> None:
-    # Each option turns on the request interception of ticket 434 (ticket 433).
+    # Each option turns on the request interception of PR #140 (ticket 433).
     seen: dict[str, str] = {}
 
     async def page(request: web.Request) -> web.Response:
