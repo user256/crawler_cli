@@ -89,6 +89,37 @@ async def test_initialize_is_idempotent(store: AsyncpgStore) -> None:
 
 
 @pytest.mark.asyncio
+async def test_technical_audit_context_reads_the_end_record_and_unfetched_urls(store: AsyncpgStore) -> None:
+    """Ticket 430: excluded URLs are not errors; failed ones are, and the page limit and resume are read back."""
+    run_id = "run-integrity"
+    seed, failed, asset = (f"https://integrity.example/{path}" for path in ("", "failed", "logo.png"))
+    await store.create_crawl_run(run_id, seed_urls=[seed], config_hash="integrity", config={})
+    await store.enqueue_frontier([(seed, 0, None, 0.0), (failed, 1, seed, 0.0)])
+    await store.persist(
+        CrawlResult(
+            requested_url=seed,
+            final_url=seed,
+            status=200,
+            headers={"content-type": "text/html"},
+            content_type="text/html",
+            fetch_backend="test",
+            extracted=None,
+            raw_html="<html></html>",
+        )
+    )
+    await store.record_sources_bulk([(asset, "static_asset")], source="link")
+    await store.frontier_mark_done([seed, failed, asset])
+    await store.save_metadata("crawl_open", {"max_urls": 10, "resume": True, "seed_urls": [seed]})
+    await store.update_crawl_run_status(run_id, "complete")
+
+    context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+
+    assert context["unfetched_url_count"] == 1
+    assert context["crawl_record"] == {"max_urls": 10, "resume": True}
+    assert context["seed_origins"] == ["https://integrity.example"]
+
+
+@pytest.mark.asyncio
 async def test_technical_audit_marks_legacy_snapshot_reports_unavailable(store: AsyncpgStore, tmp_path: Path) -> None:
     """Older run snapshots omit newer fields; audit coverage must degrade safely."""
     from crawler_cli.__main__ import _build_parser, _dispatch

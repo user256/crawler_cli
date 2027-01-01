@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any, SupportsIndex, SupportsInt, cast
@@ -13,7 +14,7 @@ from .hashing import hamming64
 from .html_audit import canonical_targets, inspect_stored_html
 from .hreflang_audit import hreflang_facts
 from .semantic_html_audit import inspect_semantic_html
-from .persistence import AsyncpgStore
+from .persistence import DEFAULT_CRAWL_RUN_ID, AsyncpgStore
 from .technical_audit_evidence import HEADING_LINK_XPATH_PATTERN, HEADING_WRAPPING_LINK_FIELD
 
 
@@ -66,6 +67,28 @@ _MAX_CLUSTER_URLS = 50
 # page_run_snapshots columns added by migrations after the table first
 # shipped.  A database crawled by an older version can lack any of them, so
 # technical_audit_context reports each one in ``schema_capabilities``.
+# What the end-of-crawl record contributes to audit-run-integrity (ticket 430).
+_CRAWL_END_FIELDS = (
+    "max_urls",
+    "resume",
+    "crawl_run_status",
+    "interrupted",
+    "budget_stop_reason",
+    "blocked_count",
+    "persist_error_count",
+    "frontier_mark_done_error_count",
+    "refresh_skipped_count",
+    "speculative_capped_count",
+)
+# url_sources details the engine writes when it finishes a URL without fetching it on purpose.
+_EXCLUSION_DETAILS = (
+    "path_out_of_scope",
+    "path_exclude",
+    "path_restriction",
+    "static_asset",
+    "javascript_candidate_out_of_scope",
+    "css_candidate_out_of_scope",
+)
 SNAPSHOT_OPTIONAL_COLUMNS = (
     "amphtml_url",
     "analytics_json",
@@ -502,8 +525,24 @@ class CrawlReports:
         if not has_extraction_state:
             stats["parsed_html_count"] = None
             stats["unparsed_html_count"] = None
+        crawl_record = await self._crawl_end_record(run_id)
+        unfetched_url_count = await self._unfetched_url_count(run_id)
         config = run.get("config") if isinstance(run.get("config"), dict) else {}
         seed_urls = run.get("seed_urls") if isinstance(run.get("seed_urls"), list) else []
+        # Origins only: seed paths, queries and credentials stay out of the audit.
+        seed_origins = sorted(
+            {
+                f"{parsed.scheme.lower()}://{parsed.netloc.rsplit('@', 1)[-1]}"
+                for seed in seed_urls
+                if (parsed := urlparse(str(seed))).scheme in {"http", "https"} and parsed.netloc
+            }
+        )
+        authorization_scope = config.get("authorization_scope")
+        authorization_scope_digest = (
+            hashlib.sha256(json.dumps(authorization_scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            if isinstance(authorization_scope, dict)
+            else None
+        )
         seed_hosts = sorted({parsed.hostname.lower() for seed in seed_urls if (parsed := urlparse(str(seed))).hostname})
         declared_hosts = config.get("allowed_hosts", [])
         if not isinstance(declared_hosts, list):
@@ -523,7 +562,14 @@ class CrawlReports:
             "config_keys": sorted(str(key) for key in config),
             "seed_count": len(seed_urls),
             "seed_hosts": seed_hosts,
+            "seed_origins": seed_origins,
             "declared_allowed_hosts": declared_hosts,
+            "authorization_scope_active": authorization_scope_digest is not None,
+            "authorization_scope_digest": authorization_scope_digest,
+            "portal_connection_policy_active": config.get("portal_connection_policy") is True,
+            "collected_features_mixed": config.get("collected_features_mixed", []),
+            "crawl_record": crawl_record,
+            "unfetched_url_count": unfetched_url_count,
             "schema_capabilities": {
                 **{column: column in snapshot_columns for column in SNAPSHOT_OPTIONAL_COLUMNS},
                 "content_hash_simhash": "content_hash_simhash" in snapshot_columns,
@@ -535,6 +581,43 @@ class CrawlReports:
             "locale_signature_count": locale_signature_count,
             **stats,
         }
+
+    async def _crawl_end_record(self, run_id: str) -> dict[str, object] | None:
+        """The safe subset of the record an open crawl writes when it ends.
+
+        It is the only trace of the page limit and of a resume. None means the
+        run did not write one, so neither is known.
+        """
+        key = "crawl_open" if run_id == DEFAULT_CRAWL_RUN_ID else f"{run_id}:crawl_open"
+        rows = await self._fetch("SELECT value_json FROM crawl_metadata WHERE key = $1", key)
+        raw = rows[0].get("value_json") if rows else None
+        value = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(value, dict) or value.get("run_id") != run_id:
+            return None
+        return {name: value[name] for name in _CRAWL_END_FIELDS if name in value}
+
+    async def _unfetched_url_count(self, run_id: str) -> int | None:
+        """Finished frontier URLs with no stored response, excluding deliberate scope exclusions.
+
+        Robots-blocked URLs are still counted here; the end-of-crawl record
+        says how many of them there were.
+        """
+        rows = await self._fetch(
+            """
+            SELECT COUNT(*)::INT AS unfetched_url_count FROM frontier f
+            WHERE f.run_id = $1 AND f.status = 'done'
+              AND NOT EXISTS (
+                  SELECT 1 FROM page_run_snapshots s WHERE s.run_id = f.run_id AND s.url_id = f.url_id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM url_sources us WHERE us.url_id = f.url_id
+                    AND (us.detail = ANY($2::text[]) OR us.detail LIKE 'scope_manifest_denied:%')
+              )
+            """,
+            run_id,
+            list(_EXCLUSION_DETAILS),
+        )
+        return _int_or_none(rows[0].get("unfetched_url_count")) if rows else None
 
     async def accept_language_probes(self) -> list[dict[str, object]]:
         """Return persisted language evidence or an explicit no-session state."""
@@ -598,7 +681,7 @@ class CrawlReports:
         extraction_field = "s.content_extracted" if "content_extracted" in snapshot_columns else "NULL::BOOLEAN"
         rows = await self._fetch(
             f"""
-            SELECT u.url, u.kind, s.final_status_code, s.overall_indexable,
+            SELECT u.url, u.kind, s.initial_status_code, s.final_status_code, s.overall_indexable,
                    {extraction_field} AS content_extracted,
                    s.html_lang, s.custom_data ->> 'template' AS template,
                    s.canonical_urls_json, s.links_json

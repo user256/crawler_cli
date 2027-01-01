@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from .extract import extract_page_data
 from .authorisation import ScopeDecision, ScopeManifestDenied
 from .redaction import redact_url_without_digest
+from .robots import _path_with_query
 from .sitemap import SitemapParser, discover_sitemap_paths
 
 if TYPE_CHECKING:
@@ -69,6 +70,8 @@ async def collect_current_site_files(
     if not seed_origins or max_sitemaps < 1 or max_urls < 1 or max_live_samples < 0 or max_depth < 0:
         raise ValueError("site-file collection requires origins and positive bounded budgets")
     parser = SitemapParser()
+    seeds = {_origin(value).lower() for value in seed_origins}
+    hosts = {host.lower() for host in allowed_hosts}
     robots_records: dict[str, dict[str, object]] = {}
     robots_rules: dict[str, object] = {}
 
@@ -99,8 +102,22 @@ async def collect_current_site_files(
                     "matched_controls": controls,
                     "sitemaps": [_safe_url(value) for value in directives],
                     "malformed_bare_sitemap_lines": malformed,
+                    "looks_like_html": raw.lstrip().startswith("<"),
+                    "root_allowed": rules.check("/", "Googlebot").allowed,
                 }
         return robots_rules[origin]
+
+    async def googlebot_allowed(url: str) -> bool | None:
+        """Whether the current robots.txt lets Googlebot fetch *url*; None when unknown.
+
+        Origins outside the run's host boundary are left unknown, not requested.
+        """
+        if _origin(url).lower() not in seeds and urlsplit(url).netloc.lower() not in hosts:
+            return None
+        rules = await get_rules(url)
+        if rules is None or getattr(rules, "http_status", None) not in {200, 404, 410}:
+            return None
+        return rules.check(_path_with_query(url), "Googlebot").allowed
 
     sitemap_urls: list[tuple[str, str, int]] = []
     rejected_sitemaps: list[dict[str, object]] = []
@@ -251,6 +268,8 @@ async def collect_current_site_files(
                     ],
                     "historical_crawl": "crawled" if item.loc in historical_pages else "not_crawled_in_selected_run",
                     "historical_status": historical_pages.get(item.loc, {}).get("final_status_code"),
+                    "historical_initial_status": historical_pages.get(item.loc, {}).get("initial_status_code"),
+                    "robots_allowed": await googlebot_allowed(item.loc) if url_reason is None else None,
                     "historical_indexable": historical_pages.get(item.loc, {}).get("overall_indexable"),
                     "historical_canonical_state": _canonical_state(
                         item.loc, historical_pages.get(item.loc, {}).get("canonical_urls_json")
@@ -259,6 +278,23 @@ async def collect_current_site_files(
                     **({"admission_reason": url_reason} if url_reason else {}),
                 }
             )
+    # "Consistent with the crawl": is any page the run found indexable blocked now?
+    evaluated: Counter[str] = Counter()
+    blocked: dict[str, list[str]] = defaultdict(list)
+    unevaluated = 0
+    for page_url, page in historical_pages.items():
+        if page.get("overall_indexable") is not True:
+            continue
+        allowed = await googlebot_allowed(page_url)
+        if allowed is None:
+            unevaluated += 1
+            continue
+        evaluated[_origin(page_url)] += 1
+        if not allowed:
+            blocked[_origin(page_url)].append(_safe_url(page_url))
+    for origin, record in robots_records.items():
+        record["evaluated_indexable_url_count"] = evaluated[origin]
+        record["blocked_indexable_urls"] = blocked.get(origin, [])
     live_samples = await _fetch_live_samples(
         engine,
         sitemap_entries,
@@ -387,6 +423,7 @@ async def collect_current_site_files(
         "seed_origins": [_safe_url(origin) for origin in seed_origins],
         "allowed_host_count": len(allowed_hosts),
         "robots_documents": list(robots_records.values()),
+        "robots_unevaluated_indexable_url_count": unevaluated,
         "sitemap_document_count": len(documents),
         "sitemap_entry_count": len(sitemap_entries),
         "unique_sitemap_url_count": len(duplicates),
@@ -443,8 +480,7 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
     candidates = []
     seen = set()
     for entry in entries:
-        safe_url = str(entry["url"])
-        raw_url = _raw_url_for_redacted(entries, safe_url)
+        raw_url = str(entry.get("_raw_url") or "")
         if not raw_url or raw_url in seen or entry.get("admission_state") != "in_scope":
             continue
         seen.add(raw_url)
@@ -621,13 +657,3 @@ def _safe_headers(headers: Mapping[str, str]) -> dict[str, str]:
             continue
         safe[lowered_name] = _safe_url(str(value)) if lowered_name == "location" else str(value)
     return safe
-
-
-def _raw_url_for_redacted(entries: Sequence[Mapping[str, object]], safe_url: str) -> str | None:
-    # The collector can only fetch its original in-memory URL. URL values are
-    # not reconstructed from redacted output because that would be lossy.
-    for entry in entries:
-        raw = entry.get("_raw_url")
-        if isinstance(raw, str) and _safe_url(raw) == safe_url:
-            return raw
-    return None

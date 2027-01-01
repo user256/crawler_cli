@@ -647,6 +647,20 @@ crawler-cli technical-audit --postgres-dsn ... --crawl-run-id crawl-20260716-a \
   --out ./audit-evidence/technical-audit.json
 ```
 
+`audit-run-integrity` is computed from the stored run alone: a run that was
+resumed, reached its page limit, left frontier URLs unfinished, recorded fetch,
+persistence, challenge or 429/503 errors, or has no end-of-crawl record is
+reported as `partial`, never as a pass.
+
+`technical-audit` makes no network requests by default. Add
+`--fetch-current-robots-sitemaps` to collect `robots-controls` and
+`sitemap-integrity` from the current robots.txt, sitemaps and a bounded sample
+of sitemap URLs (`--current-max-sitemaps`, `--current-max-sitemap-urls`,
+`--current-max-live-samples`; a run crawled under a scope manifest also needs
+`--scope-manifest`). Anything that could not be fetched or compared is reported
+as `partial` or `unavailable`. `url-host-and-variants` is not collected here:
+it is answered by `technical-audit-observations` and the question runner.
+
 The bundle answers the audit template's Questions tab through
 `technical-audit-questions`. Evidence a stored crawl cannot hold (rendered
 pages, active probes, supplied Search Console records) reaches the runner as an

@@ -27,17 +27,29 @@ these controls as never collected.
 
 ## Tasks
 
-- [ ] Decide the intended home for each check: restore collectors in
-      `technical-audit`, or mark them as answered by the question runner, with a
-      pointer to the producing command instead of "collector did not run".
-- [ ] Implement `audit-run-integrity` from `technical_audit_context()`. It
-      needs no network.
-- [ ] Re-attach current robots and sitemap collection (the
-      `current_site_files` producer) so `robots-controls` and `sitemap-integrity`
-      can be `complete` on an open crawl, and fix the stale docstring.
-- [ ] Decide what to do about URL-variant/soft-404 probes (ticket 193's
-      collector was removed).
-- [ ] Tests on a saved fixture run with no network.
+- [x] Decide the intended home for each check.
+- [x] Implement `audit-run-integrity` from `technical_audit_context()`.
+- [x] Re-attach current robots and sitemap collection behind
+      `--fetch-current-robots-sitemaps`.
+- [x] URL-variant/soft-404 probes: not collected by `technical-audit`; the
+      check points to `technical-audit-observations` and the question runner
+      (the probe itself is separate work).
+- [x] Tests on fixtures with no network.
+
+## Outcome (built, awaiting independent QA)
+
+- Builder: Claude (Sonnet). Branch `feature/ticket-430-run-level-collectors`.
+- `audit-run-integrity` is `pass` only for a finished, unresumed, uncapped run
+  with no recorded errors; anything missing is `partial`. Open runs read the
+  end-of-crawl record in `crawl_metadata` for the page limit and resume flag.
+- `technical_audit_context()` again returns `seed_origins`,
+  `authorization_scope_active`, `authorization_scope_digest` and
+  `portal_connection_policy_active`. PR #118 had dropped them, which broke
+  `reconcile-sources --fetch-current-sitemaps` and left its scope guards dead.
+- Not covered: sitemap discovery truncation during the crawl itself
+  (`sitemap_max_urls`, `sitemap_max_depth`) is not recorded by the engine.
+  Other checks and the Q26 run gate still take a capped or resumed run with
+  status `complete` as complete.
 
 ## Related: orphan-candidates on the same run
 

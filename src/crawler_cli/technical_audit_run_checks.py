@@ -1,0 +1,435 @@
+"""Run-level technical-audit controls: run integrity, current robots.txt and sitemaps.
+
+Pure classification over ``technical_audit_context()`` and the rows of
+``current_site_files.project_current_site_files``; nothing here touches the
+network. The house rule for every control is that evidence which is missing,
+failed or partial is never reported as a pass (ticket 430).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+CURRENT_SITE_FILES_COMMAND = "crawler-cli technical-audit --fetch-current-robots-sitemaps"
+_MAX_UNPARSED_SHARE = 0.02
+
+
+@dataclass(slots=True)
+class RunCheck:
+    """Outcome of one run-level control, before it is shaped into a check row."""
+
+    status: str
+    interpretation: str
+    evidence: list[dict[str, object]] = field(default_factory=list)
+    verified_evidence: list[dict[str, object]] = field(default_factory=list)
+    denominator: int | None = None
+    # How much of the denominator was actually tested; None means all of it.
+    tested: int | None = None
+    qualification: str | None = None
+    coverage_state: str = "unavailable"
+
+
+def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
+    """Whether the selected run is identifiable, finished, whole and uncapped."""
+
+    if not context or "run_status" not in context:
+        return RunCheck(
+            status="unavailable",
+            interpretation=(
+                "No crawl/job metadata was supplied. Run `crawler-cli technical-audit --crawl-run-id ...` "
+                "against the stored run."
+            ),
+            qualification="missing_required_evidence: crawl/job metadata",
+        )
+
+    problems: list[dict[str, object]] = []
+
+    def problem(condition: str, observed: object, expected: object) -> None:
+        problems.append({"condition": condition, "observed": observed, "expected": expected})
+
+    def count(key: str, label: str) -> int | None:
+        value = _int(context.get(key))
+        if value is None:
+            problem(f"{label} not recorded", "unknown", "recorded")
+        return value
+
+    if context.get("run_id") != crawl_run_id:
+        problem("run ID does not match the audited run", context.get("run_id") or "unknown", crawl_run_id)
+    run_status = str(context.get("run_status") or "unknown")
+    if run_status != "complete":
+        problem("run status", run_status, "complete")
+    completion_state = str(context.get("completion_state") or "unavailable")
+    if completion_state != "complete" and completion_state != run_status:
+        problem("run completion state", completion_state, "complete")
+    consistency = context.get("snapshot_consistency")
+    if consistency != "stable":
+        problem("run state stable while the audit read it", consistency or "unknown", "stable")
+    for key, label in (("created_at", "start timestamp"), ("updated_at", "end timestamp")):
+        if context.get(key) in (None, ""):
+            problem(f"{label} not recorded", "unknown", "recorded")
+
+    mode = str(context.get("mode") or "unknown")
+    if mode not in {"open", "list"}:
+        problem("crawl mode", mode, "open or list")
+    seeds = count("seed_count", "seed count")
+    if seeds == 0:
+        problem("no seed URLs recorded", 0, ">= 1")
+    snapshots = count("snapshot_count", "stored response count")
+    if snapshots == 0:
+        problem("no responses stored", 0, ">= 1")
+    queued = count("frontier_queued", "queued frontier count")
+    pending = count("frontier_pending", "pending frontier count")
+    done = count("frontier_done", "finished frontier count")
+    if queued:
+        problem("frontier URLs still queued", queued, 0)
+    if pending:
+        problem("frontier URLs still pending", pending, 0)
+    if mode == "open" and done == 0:
+        problem("no frontier URLs finished", 0, ">= 1")
+    if mode == "list" and seeds and snapshots is not None and snapshots < seeds:
+        problem("listed URLs without a stored response", seeds - snapshots, 0)
+
+    record = context.get("crawl_record")
+    record = record if isinstance(record, Mapping) else None
+    if mode == "open":
+        if record is None:
+            problem("end-of-crawl record (page limit, resume, errors) not found", "unknown", "recorded")
+        else:
+            _check_crawl_record(record, run_status, queued, pending, done, problem)
+        unfetched = count("unfetched_url_count", "unfetched URL count")
+        blocked = _int(record.get("blocked_count")) if record else None
+        errored = None if unfetched is None else unfetched - (blocked or 0)
+        if errored is not None and errored > 0:
+            problem("in-scope URLs finished without a stored response (fetch errors or skips)", errored, 0)
+    if context.get("collected_features_mixed"):
+        problem("run resumed with different collector settings", context.get("collected_features_mixed"), "none")
+
+    for key, label in (("challenged_count", "bot-challenge responses"), ("rate_limited_count", "429/503 responses")):
+        value = count(key, f"{label} count")
+        if value:
+            problem(label, value, 0)
+    parsed = count("parsed_html_count", "parsed HTML count")
+    if parsed is not None:
+        unknown_state = _int(context.get("extraction_state_unknown_html_count"))
+        if unknown_state:
+            problem("HTML responses with unknown parse state", unknown_state, 0)
+        html = _int(context.get("html_count"))
+        unparsed = _int(context.get("unparsed_html_count"))
+        if html and unparsed and unparsed / html > _MAX_UNPARSED_SHARE:
+            problem("HTML responses not parsed", f"{unparsed:,} of {html:,}", f"<= {_MAX_UNPARSED_SHARE:.0%}")
+
+    summary = {
+        key: context.get(key)
+        for key in (
+            "run_id",
+            "run_status",
+            "mode",
+            "created_at",
+            "updated_at",
+            "seed_hosts",
+            "declared_allowed_hosts",
+            "seed_count",
+            "snapshot_count",
+            "frontier_queued",
+            "frontier_pending",
+            "frontier_done",
+            "unfetched_url_count",
+        )
+    }
+    summary["max_urls"] = record.get("max_urls") if record else None
+    if problems:
+        return RunCheck(
+            status="partial",
+            interpretation=(
+                "The run is partial, resumed, capped, errored or not fully recorded; treat every count from it "
+                "as a lower bound and do not report the crawl as complete."
+            ),
+            evidence=problems,
+            verified_evidence=[summary],
+            denominator=snapshots,
+            coverage_state=completion_state if completion_state != "complete" else "partial",
+        )
+    return RunCheck(
+        status="pass",
+        interpretation=(
+            "The run finished in one segment with an empty frontier, below its page limit, with no recorded "
+            "fetch, persistence, challenge or rate-limit errors. Sitemap discovery completeness is assessed "
+            "separately by sitemap-integrity."
+        ),
+        verified_evidence=[summary],
+        denominator=snapshots,
+        coverage_state="complete",
+    )
+
+
+def _check_crawl_record(
+    record: Mapping[str, object],
+    run_status: str,
+    queued: int | None,
+    pending: int | None,
+    done: int | None,
+    problem: Callable[[str, object, object], None],
+) -> None:
+    if record.get("crawl_run_status") not in (None, run_status):
+        problem("end-of-crawl record disagrees with the run status", record.get("crawl_run_status"), run_status)
+    resumed = record.get("resume")
+    if not isinstance(resumed, bool):
+        problem("whether the run was resumed is not recorded", "unknown", "recorded")
+    elif resumed:
+        problem("run was resumed", "resumed", "a single uninterrupted crawl")
+    limit = _int(record.get("max_urls"))
+    if limit is None:
+        problem("page limit not recorded", "unknown", "recorded")
+    elif (
+        limit > 0
+        and queued is not None
+        and pending is not None
+        and done is not None
+        and queued + pending + done >= limit
+    ):
+        # Links past the limit are never enqueued, so an empty queue proves nothing.
+        problem("page limit reached (further URLs may have been dropped)", queued + pending + done, f"< {limit}")
+    if record.get("interrupted"):
+        problem("crawl was interrupted", True, False)
+    if record.get("budget_stop_reason"):
+        problem("request/byte budget exhausted", record.get("budget_stop_reason"), "none")
+    for key, label in (
+        ("persist_error_count", "persistence failures"),
+        ("frontier_mark_done_error_count", "frontier bookkeeping failures"),
+        ("refresh_skipped_count", "URLs skipped as recently fetched (--refresh-days)"),
+        ("speculative_capped_count", "speculative URL candidates dropped by the per-host cap"),
+    ):
+        value = _int(record.get(key))
+        if value:
+            problem(label, value, 0)
+
+
+def current_site_checks(rows: Sequence[Mapping[str, object]] | None) -> dict[str, RunCheck]:
+    """``robots-controls`` and ``sitemap-integrity`` from one current site-file collection."""
+
+    coverage = next((row for row in rows or () if row.get("record_type") == "coverage"), None)
+    inventory = next((row for row in rows or () if row.get("record_type") == "inventory"), None)
+    if coverage is None or inventory is None:
+        return {
+            identifier: RunCheck(
+                status="unavailable",
+                interpretation=(
+                    f"Not collected: current {subject} is only fetched on request. Run `{CURRENT_SITE_FILES_COMMAND}`."
+                ),
+                qualification=f"requires_explicit_current_fetch: {CURRENT_SITE_FILES_COMMAND}",
+            )
+            for identifier, subject in (("robots-controls", "robots.txt"), ("sitemap-integrity", "sitemap evidence"))
+        }
+    return {
+        "robots-controls": _robots_controls(inventory),
+        "sitemap-integrity": _sitemap_integrity(coverage, inventory),
+    }
+
+
+def _robots_controls(inventory: Mapping[str, object]) -> RunCheck:
+    documents = _mappings(inventory.get("robots_documents"))
+    rows: list[dict[str, object]] = []
+    definite = False
+    unknown = False
+    evaluated = 0
+    readable = 0
+
+    def add(url: object, problem: str, *, certain: bool = True) -> None:
+        nonlocal definite, unknown
+        rows.append({"url": url, "problem": problem})
+        definite = definite or certain
+        unknown = unknown or not certain
+
+    for document in documents:
+        url = document.get("source_url")
+        status = _int(document.get("http_status"))
+        if document.get("state") != "fetched" or status is None:
+            add(url, "could not be fetched (server error, timeout, block or truncated response)", certain=False)
+            continue
+        if status != 200:
+            add(url, f"returns HTTP {status}", certain=400 <= status < 500 and status not in {401, 403, 429})
+            continue
+        readable += 1
+        if document.get("looks_like_html"):
+            add(url, "serves HTML instead of a robots.txt file")
+        for line in _items(document.get("malformed_bare_sitemap_lines")):
+            add(url, f"sitemap URL without the Sitemap: prefix: {line}")
+        if document.get("root_allowed") is False:
+            add(url, "disallows the site root for Googlebot")
+        for blocked in _items(document.get("blocked_indexable_urls")):
+            add(blocked, "indexable in the crawl but now disallowed for Googlebot")
+        evaluated += _int(document.get("evaluated_indexable_url_count")) or 0
+    unevaluated = _int(inventory.get("robots_unevaluated_indexable_url_count"))
+    if unevaluated is None or unevaluated or not evaluated:
+        unknown = True
+
+    if not documents:
+        outcome = "unavailable"
+    elif definite:
+        outcome = "finding"
+    elif unknown:
+        outcome = "partial"
+    else:
+        outcome = "pass"
+    interpretation = (
+        "Current robots.txt fetch: status, HTML soft responses, unprefixed sitemap lines, a blocked site root "
+        "and indexable crawled URLs now disallowed for Googlebot. Blocked CSS/JavaScript resources are not tested."
+    )
+    if unknown:
+        interpretation += (
+            f" Not fully tested: {evaluated:,} indexable crawled URLs evaluated, "
+            f"{'an unknown number' if unevaluated is None else f'{unevaluated:,}'} not evaluated."
+        )
+    return RunCheck(
+        status=outcome,
+        interpretation=interpretation,
+        evidence=rows,
+        verified_evidence=documents,
+        denominator=len(documents) or None,
+        tested=readable,
+        qualification="recheck_required" if unknown else None,
+        coverage_state="partial" if unknown else "complete",
+    )
+
+
+def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, object]) -> RunCheck:
+    documents = _mappings(inventory.get("documents"))
+    entries = _mappings(inventory.get("entries"))
+    rejected = _mappings(inventory.get("rejected_sitemaps"))
+    issues: dict[str, list[str]] = {}
+    untested: dict[str, int] = {}
+
+    def add(url: object, issue: str) -> None:
+        found = issues.setdefault(str(url), [])
+        if issue not in found:
+            found.append(issue)
+
+    def unknown(reason: str) -> None:
+        untested[reason] = untested.get(reason, 0) + 1
+
+    if any(row.get("state") != "fetched" for row in _mappings(inventory.get("robots_documents"))):
+        unknown("robots.txt unavailable, so declared sitemaps may be missing")
+    parsed = [row for row in documents if row.get("state") == "parsed"]
+    for document in documents:
+        state = document.get("state")
+        url = document.get("url")
+        declared = document.get("discovery_source") != "well_known_path"
+        if state == "parsed":
+            if declared and not document.get("url_count") and not document.get("child_count"):
+                add(url, "sitemap file lists no URLs")
+        elif state == "not_found":
+            continue
+        elif state == "parse_error":
+            # A guessed well-known path often answers with a soft 200 page.
+            if declared:
+                add(url, "sitemap file does not parse")
+        elif state == "http_error":
+            status = _int(document.get("http_status"))
+            if status is not None and 400 <= status < 500 and status not in {401, 403, 429}:
+                # A guessed path answering 4xx is not a sitemap the site claims.
+                if declared:
+                    add(url, f"sitemap file returns HTTP {status}")
+            else:
+                unknown(f"sitemap file answered HTTP {status}")
+        elif state == "robots_disallowed_not_fetched":
+            if declared:
+                add(url, "declared sitemap is disallowed by robots.txt")
+        else:
+            unknown(f"sitemap file not fetched ({state})")
+    for row in rejected:
+        unknown(f"sitemap not fetched ({row.get('reason')})")
+
+    seen: set[str] = set()
+    uncompared = 0
+    for entry in entries:
+        url = entry.get("url")
+        digest = str(entry.get("url_digest_sha256") or url)
+        if digest in seen:
+            add(url, "listed more than once")
+            continue
+        seen.add(digest)
+        if entry.get("lastmod_state") != "credible_or_absent":
+            add(url, f"lastmod is {entry.get('lastmod_state') or 'unknown'}")
+        if entry.get("admission_state") != "in_scope":
+            add(url, "outside the crawl scope")
+            continue
+        if entry.get("robots_allowed") is False:
+            add(url, "disallowed by robots.txt")
+        elif entry.get("robots_allowed") is None:
+            unknown("sitemap URL not evaluated against robots.txt")
+        if entry.get("historical_crawl") != "crawled":
+            uncompared += 1
+            unknown("sitemap URL not crawled in this run")
+            continue
+        initial = _int(entry.get("historical_initial_status"))
+        final = _int(entry.get("historical_status"))
+        if initial is not None and 300 <= initial < 400:
+            add(url, f"redirects (HTTP {initial})")
+        elif final is None or final == 0:
+            unknown("sitemap URL has no saved status")
+        elif final != 200:
+            add(url, f"returned HTTP {final} in the crawl")
+        else:
+            if entry.get("historical_indexable") is False:
+                add(url, "not indexable in the crawl")
+            elif entry.get("historical_indexable") is not True:
+                unknown("sitemap URL indexability unknown")
+            if entry.get("historical_canonical_state") == "noncanonical":
+                add(url, "canonicalises to another URL")
+            elif entry.get("historical_canonical_state") not in {"declared_self", "implicit_self"}:
+                unknown("sitemap URL canonical unknown")
+    for sample in _mappings(inventory.get("live_samples")):
+        status = _int(sample.get("http_status"))
+        if sample.get("state") != "fetched" or status in {401, 403, 429} or (status or 0) >= 500:
+            unknown("live sample could not be checked")
+        elif status != 200:
+            add(sample.get("url"), f"returns HTTP {status} live")
+        elif sample.get("redirect_chain"):
+            add(sample.get("url"), "redirects live")
+        elif sample.get("indexable_by_saved_directives") is False:
+            add(sample.get("url"), "noindex live")
+
+    if not parsed and not issues and not untested:
+        add(next(iter(_items(coverage.get("seed_origins"))), ""), "no XML sitemap found")
+    if coverage.get("complete") is not True and not issues and not untested:
+        unknown("bounded or incomplete sitemap collection")
+
+    rows: list[dict[str, object]] = [{"url": url, "problem": "; ".join(found)} for url, found in issues.items()]
+    gaps: list[dict[str, object]] = [
+        {"not_tested": reason, "count": count} for reason, count in sorted(untested.items())
+    ]
+    interpretation = (
+        "Current sitemap files and entries, compared with statuses, indexability and canonicals saved by the "
+        "selected run and a bounded live sample."
+    )
+    if gaps:
+        interpretation += " Not fully tested: " + "; ".join(
+            f"{reason} ({number:,})" for reason, number in sorted(untested.items())
+        )
+    return RunCheck(
+        status="finding" if rows else "partial" if gaps else "pass",
+        interpretation=interpretation,
+        evidence=rows,
+        verified_evidence=[*gaps, *documents],
+        denominator=_int(coverage.get("unique_sitemap_url_count")),
+        tested=max(0, (_int(coverage.get("unique_sitemap_url_count")) or 0) - uncompared),
+        coverage_state="partial" if gaps else "complete",
+    )
+
+
+def _items(value: object) -> list[object]:
+    return value if isinstance(value, list) else []
+
+
+def _mappings(value: object) -> list[dict[str, object]]:
+    return [dict(row) for row in value if isinstance(row, Mapping)] if isinstance(value, list) else []
+
+
+def _int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value) if isinstance(value, (int, float, str)) else None
+    except ValueError:
+        return None
