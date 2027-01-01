@@ -1699,7 +1699,10 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         metavar="NAME=VALUE",
         help="Session cookie to send with every crawled URL. Repeatable; a single value may also contain "
         "';'-joined pairs. A redirect keeps it only within the registrable domain first requested and "
-        "never from https to http. The configured value wins over a same-named cookie the site sets.",
+        "never from https to http. The configured value wins over a same-named cookie the site sets. "
+        "A --header Cookie is merged by name: both keep their own scope, --cookie wins a clash. Of "
+        "configured cookies with one name, the longest path wins, then the most specific domain (one "
+        "with no domain ranks last), then the last given.",
     )
     cookies.add_argument(
         "--cookies-file",

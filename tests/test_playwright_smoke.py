@@ -662,3 +662,17 @@ async def test_browser_applies_a_domain_cookie_to_a_chain_that_started_without_o
 
     assert seen["/start"] is None
     assert (seen["/set"], seen["/end"]) == ("session=secret", "session=secret")
+
+
+@pytest.mark.asyncio
+async def test_browser_merges_header_cookie_and_cookies_by_name(redirect_site):
+    base, seen = redirect_site
+    options = ("--header", "Cookie: shared=header; onlyheader=1", "--cookie", "shared=cookie; onlycookie=2")
+    merged = ["onlycookie=2", "onlyheader=1", "shared=cookie"]
+
+    await _browser_fetch(f"{base}/old", *options)
+    assert sorted(seen["127.0.0.1", "/old"]["cookie"].split("; ")) == merged
+    assert sorted(seen["127.0.0.1", "/dir/new"]["cookie"].split("; ")) == ["hop=1", *merged]
+
+    await _browser_fetch(f"{base}/away", *options)
+    assert "cookie" not in seen["localhost", "/landed"]

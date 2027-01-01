@@ -442,3 +442,53 @@ async def test_overlapping_cookie_scopes_are_sent_once(backend_name):
         await backend.close()
         await runner.cleanup()
     assert seen == ["session=deep"]
+
+
+MIXED_COOKIES = ("--header", "Cookie: shared=header; onlyheader=1", "--cookie", "shared=cookie; onlycookie=2")
+MERGED = ["onlycookie=2", "onlyheader=1", "shared=cookie"]
+
+
+def _pairs(value: str | None) -> list[str]:
+    return sorted(pair.strip() for pair in (value or "").split(";") if pair.strip())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+@pytest.mark.parametrize(
+    ("target", "after"),
+    [("site.test", MERGED), ("www.site.test", ["onlycookie=2", "shared=cookie"]), ("other.test", [])],
+    ids=["same-origin", "same-site", "cross-site"],
+)
+async def test_header_cookie_and_cookies_merge_by_name(server, local_dns, backend_name, target, after):
+    port, seen = server
+    config = _cli_config(f"http://site.test:{port}/", "--http-backend", backend_name, *MIXED_COOKIES)
+    if backend_name == "aiohttp":
+        backend = AiohttpBackend(config)
+    else:
+        backend = CurlCffiBackend(config)
+        resolve = [f"{host}:{port}:127.0.0.1" for host in HOSTS]
+        backend._session = AsyncSession(curl_options={CurlOpt.RESOLVE: resolve})
+    first: list[str] = []
+    try:
+        await backend.fetch(f"http://site.test:{port}/")
+        first = _pairs(seen.raw["site.test"].get("Cookie"))
+        await backend.fetch(f"http://site.test:{port}/?to={target}")
+    finally:
+        await backend.close()
+    assert first == MERGED
+    assert _pairs(seen.raw[target].get("Cookie")) == after
+
+
+@pytest.mark.parametrize(
+    ("hop", "expected"),
+    [
+        ("http://site.test/next", MERGED),
+        ("http://www.site.test/", ["onlycookie=2", "shared=cookie"]),
+        ("http://other.test/", []),
+    ],
+)
+def test_guarded_path_merges_header_cookie_by_name(hop, expected):
+    config = _cli_config("http://site.test/", *MIXED_COOKIES)
+    chain = _RedirectChain("http://site.test/")
+    chain.visit(hop)
+    assert _pairs(_guarded_request_headers(config, hop, minimal=False, chain=chain).get("Cookie")) == expected

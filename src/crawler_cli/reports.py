@@ -52,6 +52,10 @@ HTML_RESPONSE_SQL = (
 #   * else once for a labelled HTML error page, and not at all for a definite
 #     answer that is not a page (other type, 204/205, redirect, declared empty,
 #     unlabelled 401/403/404/410).
+# Two consequences are intended.  A definite answer from any row of a document
+# outranks a missing answer from another.  Page content is persisted only on the
+# final URL's row (persistence.py, content_url_id), so a redirect row has no
+# evidence of its own to prefer.
 # OFFSET 0 stops PostgreSQL pulling a LATERAL subquery up into the outer query,
 # which re-parsed the headers at every use (51 s against 4.4 s at 300,000 URLs).
 EXTRACTION_ELIGIBILITY_SQL = """

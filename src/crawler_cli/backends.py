@@ -413,16 +413,24 @@ class _SessionCookies(Cookies):
         return [morsel for morsel in super().get_cookies_for_curl(request) if morsel.name not in taken]
 
 
+def _merge_header_cookie(header: str, cookies: str) -> str:
+    """Merge a configured ``Cookie`` header with configured cookies by name.
+
+    Both are already scoped to the request. A cookie wins over the header's
+    same name, every other name is kept, and no name is sent twice.
+    """
+    if not cookies:
+        return header
+    by_name = {pair.split("=", 1)[0].strip(): pair.strip() for pair in header.split(";") if pair.strip()}
+    return _merge_cookie_header("; ".join(by_name.values()), cookies)
+
+
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
     """Headers for a request to *url*; *chain* is given when it belongs to a redirect chain."""
     headers = _user_agent_headers(config, url)
     _override_headers(headers, config.request_headers)
     # Scoped cookies (ticket 048) take precedence over the flat map (ticket 028).
     cookie_value = _cookie_header(config, url, chain)
-    if cookie_value:
-        key = next((name for name in headers if name.lower() == "cookie"), "Cookie")
-        existing = headers.get(key)
-        headers[key] = f"{existing}; {cookie_value}" if existing else cookie_value
     auth = config.auth
     if auth:
         credentials = chain is None or chain.credentials_allowed
@@ -435,10 +443,13 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
         if not chain.credentials_allowed:
             # Whatever their source; configured cookies are already filtered to this hop.
             headers = _without_headers(headers, _CREDENTIAL_HEADERS)
-            if cookie_value:
-                headers["Cookie"] = cookie_value
         if not chain.custom_allowed:
             headers = _without_headers(headers, _custom_header_names(config))
+    # Whatever Cookie header is still in scope for this hop joins the cookies.
+    header_cookie = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
+    merged = _merge_header_cookie(header_cookie, cookie_value)
+    if merged:
+        _override_headers(headers, {"Cookie": merged})
     return headers
 
 
@@ -1608,7 +1619,7 @@ class PlaywrightBackend(FetchBackend):
             if send or cookie_header:
                 replaced = {name.lower() for name in send} - {"cookie"}
                 headers = _without_headers(request["headers"], replaced)
-                extra = []
+                header_cookie = ""
                 for name, value in send.items():
                     lowered = name.lower()
                     if lowered == "user-agent":
@@ -1620,13 +1631,12 @@ class PlaywrightBackend(FetchBackend):
                     if not allowed:
                         continue
                     if lowered == "cookie":
-                        extra.append(value)
+                        header_cookie = value
                     else:
                         _override_headers(headers, {name: value})
-                extra.append(cookie_header)
                 # An overridden Cookie replaces the jar's, so keep what Chromium put there.
                 jar = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
-                merged = _merge_cookie_header(jar, "; ".join(filter(None, extra)))
+                merged = _merge_cookie_header(jar, _merge_header_cookie(header_cookie, cookie_header))
                 if merged:
                     _override_headers(headers, {"Cookie": merged})
                 params["headers"] = [{"name": name, "value": value} for name, value in headers.items()]
