@@ -85,6 +85,14 @@ def build_ticket_register(audit: Mapping[str, object], language: Mapping[str, ob
             suffix = _render(shared.get("partial_suffix", ""), values)
             description = _append(description, suffix)
             notes = _append(notes, suffix)
+        untested = _integer(check.get("excluded_count"))
+        if untested:
+            coverage = (
+                f"Tested {_integer(check.get('tested_count')):,} of {_integer(check.get('eligible_count')):,} pages; "
+                f"{untested:,} could not be tested."
+            )
+            description = _append(description, coverage)
+            notes = _append(notes, coverage)
         qualification = str(check.get("qualification") or "").split(":", 1)[0]
         qualification_note = _render(qualification_text.get(qualification, ""), values)
         notes = _append(notes, qualification_note)

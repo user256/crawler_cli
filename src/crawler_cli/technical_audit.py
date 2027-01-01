@@ -455,8 +455,13 @@ def build_technical_audit(
 
     indexability_rows = [row for row in rows["indexability"] if row.get("content_extracted") is True]
     indexability_conflicts, indexability_unknown = _indexability_conflicts(indexability_rows)
+    indexability_assessed = len(indexability_rows) - indexability_unknown
     # Snapshots predating content_extracted were never assessed either.
     indexability_unknown += sum(row.get("content_extracted") is None for row in rows["indexability"])
+    # Only pages whose declarations could be read count as tested.
+    indexability_tested = parsed_html_count
+    if indexability_unknown and parsed_html_count is not None:
+        indexability_tested = min(indexability_assessed, parsed_html_count)
     schema_defects = [row for row in rows["schema-compatibility"] if row.get("is_valid") is False]
     link_failures = _link_target_failures(rows["internal-link-quality"])
     locale_signature_count = _optional_int(context.get("locale_signature_count"))
@@ -617,7 +622,7 @@ def build_technical_audit(
             # The stored allow/deny booleans read an absent directive as allowed,
             # so a page without declaration evidence is unknown, never clean.
             available=source_coverage["indexability"]["available"] is True and not indexability_unknown,
-            denominator=parsed_html_count,
+            denominator=indexability_tested,
             completion_state="partial" if indexability_unknown else completion_state,
         ),
         _check(
@@ -758,6 +763,8 @@ def build_technical_audit(
     )
 
     checks = _complete_contract_checks(detector_checks, source_coverage)
+    if indexability_unknown and parsed_html_count is not None:
+        _record_untested(checks, rows["indexability"], parsed_html_count, indexability_tested)
 
     audit_log = [
         *_indexability_actions(indexability_conflicts),
@@ -946,6 +953,28 @@ def _check(
         "evidence": evidence,
         "verified_evidence": verified_evidence or [],
     }
+
+
+def _record_untested(
+    checks: Sequence[dict[str, object]],
+    rows: Sequence[Mapping[str, object]],
+    total: int,
+    tested: int | None,
+) -> None:
+    """State how much of the segmentation population had unreadable declarations."""
+
+    check = next(check for check in checks if check["id"] == "indexability-segmentation")
+    check.update(
+        eligible_count=total,
+        tested_count=tested,
+        excluded_count=total - (tested or 0),
+        untested_urls=sorted(
+            str(row.get("url", ""))
+            for row in rows
+            if row.get("content_extracted") is None
+            or (row.get("content_extracted") is True and _directive_evidence(row.get("directive_evidence")) is None)
+        ),
+    )
 
 
 def _complete_contract_checks(

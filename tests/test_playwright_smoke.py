@@ -422,3 +422,141 @@ async def test_browser_keeps_library_headers_off_other_hosts(redirect_site):
     assert seen["127.0.0.1", "/away"]["authorization"] == "Bearer t"
     landed = seen["localhost", "/landed"]
     assert "authorization" not in landed and "x-api-key" not in landed
+
+
+@pytest_asyncio.fixture
+async def guarded_site():
+    """A site on 127.0.0.1 beside a listener on 127.0.0.2, which the guard is told to refuse."""
+    seen: list[tuple[str, str, str | None]] = []
+    release = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        host = request.host.rsplit(":", 1)[0]
+        seen.append((host, request.path, request.headers.get("X-API-Key")))
+        denied = f"http://127.0.0.2:{request.url.port}"
+        if request.path == "/old":
+            raise web.HTTPFound("/new")
+        if request.path == "/to-denied":
+            raise web.HTTPFound(f"{denied}/landed")
+        if request.path == "/hang":
+            await release.wait()
+        src = {"/sub-to-denied": "/image-to-denied", "/sub-hang": "/hang"}.get(request.path)
+        if request.path == "/image-to-denied":
+            raise web.HTTPFound(f"{denied}/image")
+        body = f"<html><body><img src='{src}'>ok</body></html>" if src else "<html><body>ok</body></html>"
+        return web.Response(text=body, content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    allowed = web.TCPSite(runner, "127.0.0.1", 0)
+    await allowed.start()
+    port = runner.addresses[0][1]
+    await web.TCPSite(runner, "127.0.0.2", port).start()
+    try:
+        yield f"http://127.0.0.1:{port}", seen
+    finally:
+        release.set()
+        await runner.cleanup()
+
+
+async def _guarded_browser_fetch(url: str, **overrides):
+    """Fetch with the guard on and header interception active; also return requests left paused."""
+    config = CrawlConfig(
+        backend="playwright",
+        destination_guard="resolver",
+        allow_private_network=True,
+        allow_network_cidrs=("127.0.0.1/32",),
+        request_headers={"X-API-Key": "secret"},
+        playwright_executable_path=os.environ.get("CRAWLER_CLI_TEST_CHROMIUM"),
+    )
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    paused: set[str] = set()
+
+    class Backend(PlaywrightBackend):
+        async def _scope_browser_headers(self, context, page, url):
+            open_session = context.new_cdp_session
+
+            async def watched(target):
+                session = await open_session(target)
+                send = session.send
+
+                async def tracked_send(method, params=None):
+                    result = await send(method, params)
+                    if method in {"Fetch.continueRequest", "Fetch.failRequest"}:
+                        paused.discard(params["requestId"])
+                    return result
+
+                session.on("Fetch.requestPaused", lambda event: paused.add(event["requestId"]))
+                session.send = tracked_send
+                return session
+
+            context.new_cdp_session = watched
+            try:
+                await super()._scope_browser_headers(context, page, url)
+            finally:
+                context.new_cdp_session = open_session
+
+    backend = Backend(config)
+    response = error = None
+    try:
+        try:
+            response = await backend.fetch(url)
+        except Exception as exc:
+            error = exc
+        # Let an in-flight decision finish before looking.
+        await asyncio.sleep(0.2)
+    finally:
+        await backend.close()
+    return response, error, paused
+
+
+@pytest.mark.asyncio
+async def test_guarded_browser_crawl_with_custom_headers_follows_a_redirect(guarded_site):
+    base, seen = guarded_site
+    response, error, paused = await _guarded_browser_fetch(f"{base}/old")
+
+    assert error is None
+    assert (response.status, response.url) == (200, f"{base}/new")
+    assert [item for item in seen if item[1] != "/favicon.ico"] == [
+        ("127.0.0.1", "/old", "secret"),
+        ("127.0.0.1", "/new", "secret"),
+    ]
+    assert paused == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/to-denied", "/sub-to-denied"], ids=["navigation", "subresource"])
+async def test_guarded_browser_sends_nothing_to_a_denied_redirect_target(guarded_site, path):
+    base, seen = guarded_site
+    _response, error, paused = await _guarded_browser_fetch(f"{base}{path}")
+
+    assert (error is not None) is (path == "/to-denied")
+    assert [item for item in seen if item[0] == "127.0.0.2"] == []
+    assert paused == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/hang", "/sub-hang"], ids=["navigation", "subresource"])
+async def test_guarded_browser_leaves_nothing_paused_after_a_timeout(guarded_site, path):
+    base, _seen = guarded_site
+    _response, _error, paused = await _guarded_browser_fetch(
+        f"{base}{path}", timeout_seconds=2.0, playwright_network_idle_timeout_seconds=1.0
+    )
+
+    assert paused == set()
+
+
+@pytest.mark.asyncio
+async def test_guarded_browser_fails_a_request_it_cannot_continue(guarded_site):
+    """Chromium refuses a header value with a line break; the request must not stay paused."""
+    base, seen = guarded_site
+    _response, error, paused = await _guarded_browser_fetch(
+        f"{base}/new", request_headers={"X-API-Key": "a\nb"}, timeout_seconds=10.0
+    )
+
+    assert error is not None and "Timeout" not in type(error).__name__
+    assert seen == []
+    assert paused == set()

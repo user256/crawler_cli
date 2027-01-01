@@ -46,6 +46,9 @@ class Evidence:
     # Plural noun for what the denominator counts (pages, hosts, host-agent
     # policies...).  It often differs from the question's finding unit.
     denominator_unit: str | None = None
+    # Set when part of the population could not be tested.
+    total: int | None = None
+    untested: int = 0
 
 
 @dataclass(frozen=True)

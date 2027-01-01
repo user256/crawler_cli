@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 import socket
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import aiohttp
@@ -12,6 +13,7 @@ import pytest_asyncio
 from aiohttp import web
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
+from multidict import CIMultiDict
 
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.archive import discover_historical_urls
@@ -22,6 +24,7 @@ from crawler_cli.backends import (
     _RedirectChain,
 )
 from crawler_cli.config import CrawlConfig
+from crawler_cli.cookies import Cookie
 from crawler_cli.portal_policy import PinnedConnection
 from test_crawler_zero_redirects import _backend
 
@@ -225,3 +228,55 @@ async def test_archive_service_gets_only_the_user_agent(monkeypatch):
     config = CrawlConfig(request_headers={"user-agent": "agent/2", "X-API-Key": "secret"})
     await discover_historical_urls("site.test", config)
     assert sent == [{"user-agent": "agent/2"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_jar_cookie", [False, True], ids=["no-jar-cookie", "jar-cookie"])
+async def test_aiohttp_redirect_sends_only_the_destinations_own_cookies(with_jar_cookie):
+    seen: dict[tuple[str, str], list[str]] = {}
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen[request.host.rsplit(":", 1)[0], request.path] = request.headers.getall("Cookie", [])
+        if request.path == "/go":
+            raise web.HTTPFound(f"http://localhost:{request.url.port}/end")
+        response = web.Response(text="ok", content_type="text/html")
+        if request.path == "/set":
+            response.set_cookie("server", "jar")
+        return response
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    port = runner.addresses[0][1]
+    scoped = [Cookie(name="dest", value="1", domain="localhost", path="/")] if with_jar_cookie else []
+    backend = AiohttpBackend(
+        CrawlConfig(request_headers={"Cookie": "session=secret"}, scoped_cookies=scoped, destination_guard="off")
+    )
+    try:
+        if with_jar_cookie:
+            await backend.fetch(f"http://localhost:{port}/set")
+        await backend.fetch(f"http://127.0.0.1:{port}/go")
+    finally:
+        await backend.close()
+        await runner.cleanup()
+
+    assert "secret" in "".join(seen["127.0.0.1", "/go"])
+    landed = "; ".join(seen["localhost", "/end"])
+    assert "secret" not in landed
+    assert sorted(filter(None, landed.split("; "))) == (["dest=1", "server=jar"] if with_jar_cookie else [])
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_drops_credentials_that_an_older_aiohttp_leaves_on_a_redirect():
+    """aiohttp 3.12.0, which our pin allows, removes only Authorization off-origin."""
+    credentials = {"Cookie": "session=secret", "Proxy-Authorization": "Basic secret"}
+    backend = AiohttpBackend(CrawlConfig(request_headers=credentials, destination_guard="off"))
+    (scope,) = backend._redirect_header_kwargs("http://site.test/")["middlewares"]
+
+    async def send(request):
+        return request.headers
+
+    survived = SimpleNamespace(url="http://other.test/", headers=CIMultiDict(credentials))
+    assert dict(await scope(survived, send)) == {}

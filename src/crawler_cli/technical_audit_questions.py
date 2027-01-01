@@ -263,6 +263,8 @@ def _from_check(
             note=scope_note,
             language_check=identifier,
             denominator_unit=_check_denominator_unit(identifier),
+            total=_int_or_none(check.get("eligible_count")),
+            untested=_int_or_none(check.get("excluded_count")) or 0,
         )
 
     return answer
@@ -480,20 +482,54 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
         return Evidence(available=False, note="header/HTML parity needs both saved directives and raw HTML")
     robots = _from_check("indexability-segmentation")(audit, question, profile)
     canonical = _check_kinds("canonical-declarations", "html-header-canonical-mismatch")(audit, question, profile)
-    if not robots.available or not canonical.available:
+    # Unreadable robots declarations must not hide a known canonical mismatch.
+    if not canonical.available or not (robots.available or canonical.rows):
         return Evidence(available=False, note=robots.note or canonical.note)
     # This question is header versus HTML; contradictions within one channel
     # stay in the segmentation check.
     robots_rows = _cross_channel_rows(robots.rows)
     scopes = crawler_scope_summary(robots_rows)
+    notes = [f"Robots conflicts by crawler scope (pages): {scopes}."] if scopes else []
+    rows = _merge_by_url(robots_rows, canonical.rows)
+    denominator = robots.denominator if robots.available else None
+    total, untested = None, 0
+    check = _check(audit, "indexability-segmentation") or {}
+    if check.get("excluded_count"):
+        total = _int_or_none(check.get("eligible_count")) or 0
+        tested = _int_or_none(check.get("tested_count")) or 0
+        notes.append(
+            f"Robots header/meta parity could not be tested on {_int_or_none(check['excluded_count']):,} of "
+            f"{unit_label(total, 'pages')} (missing or unreadable saved declarations)."
+        )
+        # A page with a known mismatch was tested, whatever its robots evidence.
+        raw_untested = check.get("untested_urls")
+        untested_urls = set(raw_untested) if isinstance(raw_untested, list) else set()
+        tested += sum(_row_url(row) in untested_urls for row in rows)
+        # With no robots evidence at all, a share of the known mismatches alone would mislead.
+        denominator = min(tested, total) if check.get("tested_count") else None
+        untested = total - (denominator or 0)
+    elif not robots.available:
+        notes.append(robots.note)
     return Evidence(
-        rows=[*robots_rows, *canonical.rows],
-        note=f"Robots conflicts by crawler scope (pages): {scopes}." if scopes else "",
-        denominator=robots.denominator,
-        coverage_complete=robots.coverage_complete and canonical.coverage_complete,
+        rows=rows,
+        note=" ".join(notes),
+        denominator=denominator,
+        coverage_complete=robots.available and robots.coverage_complete and canonical.coverage_complete,
         language_check="indexability-segmentation",
-        denominator_unit=robots.denominator_unit,
+        denominator_unit=robots.denominator_unit or canonical.denominator_unit,
+        total=total,
+        untested=untested,
     )
+
+
+def _merge_by_url(*groups: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """One row per page, keeping every group's evidence fields."""
+    merged: dict[object, dict[str, object]] = {}
+    for group in groups:
+        for row in group:
+            key: object = _row_url(row) or id(row)
+            merged[key] = {**row, **merged.get(key, {})}
+    return list(merged.values())
 
 
 def _semantic_rows(audit: Json) -> tuple[list[dict[str, object]], bool]:
@@ -972,6 +1008,8 @@ def _answer_one(
         language_check=evidence.language_check,
         qualification=evidence.qualification,
     )
+    if evidence.untested:
+        answer.update(total_count=evidence.total, untested_count=evidence.untested)
     if not rows and evidence.denominator == 0:
         # An empty tested population is not evidence that the rule passed.
         notes.append("No items in the tested population, so the rule could not be tested.")
@@ -1071,6 +1109,14 @@ def question_ticket_rows(
             same_unit = population_unit == finding_unit or population_unit.endswith(" " + finding_unit)
             share = f" ({values['affected_pct']})" if same_unit and values["affected_pct"] else ""
             tested = f", across {unit_label(int(answer['denominator']), denominator_unit)} tested{share}"
+        untested = int(answer.get("untested_count") or 0)
+        if untested:
+            total = unit_label(int(answer["total_count"]), "pages")
+            tested += (
+                f" of {total}; {untested:,} could not be tested"
+                if answer.get("denominator")
+                else f"; robots declarations could not be tested on {untested:,} of {total}"
+            )
         description = "\n\n".join(
             part
             for part in (
@@ -1121,7 +1167,9 @@ def _tested_summary(answer: Json) -> str:
     denominator = _int_or_none(answer.get("denominator"))
     if denominator is None:
         return ""
-    return f"Tested: {unit_label(denominator, _denominator_unit(answer))}."
+    untested = _int_or_none(answer.get("untested_count"))
+    scope = f" of {_int_or_none(answer.get('total_count')):,}; {untested:,} untested" if untested else ""
+    return f"Tested: {unit_label(denominator, _denominator_unit(answer))}{scope}."
 
 
 def _ticket_grade(entry: Json) -> tuple[str, str]:

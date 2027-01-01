@@ -973,7 +973,9 @@ class AiohttpBackend(FetchBackend):
     def _redirect_header_kwargs(self, first_url: str) -> dict[str, Any]:
         """Re-scope configured headers on every hop aiohttp follows by itself."""
         names = _custom_header_names(self.config)
-        if not names and not any(name.lower() in _CREDENTIAL_HEADERS for name in self.config.request_headers):
+        configured = [*self.config.request_headers, *(self.config.auth.custom_headers if self.config.auth else ())]
+        carries_credentials = any(name.lower() in _CREDENTIAL_HEADERS for name in configured)
+        if not (names or carries_credentials or self.config.cookies or self.config.scoped_cookies):
             return {}
         chain = _RedirectChain(first_url)
 
@@ -981,14 +983,22 @@ class AiohttpBackend(FetchBackend):
             url = str(request.url)
             chain.visit(url)
             for name in names:
-                request.headers.pop(name, None)
+                request.headers.popall(name, None)
             for name, value in _request_headers(self.config, url, chain).items():
                 if name.lower() in names:
                     request.headers[name] = value
             if not chain.credentials_allowed:
-                # aiohttp already drops Authorization and Cookie off-origin.
-                request.headers.pop("Authorization", None)
-                request.headers.pop("Proxy-Authorization", None)
+                # Not left to aiohttp: releases within our pin drop only
+                # Authorization, and it removes one spelling of a header.
+                for name in _CREDENTIAL_HEADERS:
+                    request.headers.popall(name, None)
+                # Then restore the cookies scoped to this destination.
+                if self.config.scoped_cookies:
+                    scoped = build_scoped_cookie_header(self.config.scoped_cookies, url)
+                    if scoped:
+                        request.headers["Cookie"] = scoped
+                if self._session is not None:
+                    request.update_cookies(self._session.cookie_jar.filter_cookies(request.url))
             return await handler(request)
 
         return {"middlewares": (scope,)}
@@ -1193,6 +1203,18 @@ def _browser_url_denied(url: str, policy: DestinationPolicy) -> bool:
     except DestinationRejection:
         return True
     return False
+
+
+def _browser_request_denied(url: str, policy: DestinationPolicy) -> bool:
+    """Whether the guard refuses a URL Chromium is about to request."""
+    try:
+        _url, hostname, _port = normalize_destination_url(url)
+        literal = ip_address(hostname)
+    except (DestinationRejection, ValueError):
+        # Either the URL is structurally disallowed, or the host is a name
+        # this process cannot resolve on Chromium's behalf.
+        return _browser_url_denied(url, policy)
+    return classify_address(literal, policy) is not None
 
 
 class _GuardedResolver(aiohttp.abc.AbstractResolver):
@@ -1501,8 +1523,9 @@ class PlaywrightBackend(FetchBackend):
 
         session = await context.new_cdp_session(page)
         chains: dict[str, tuple[_RedirectChain, dict[str, str]] | None] = {}
+        policy = self._destination_policy()
 
-        async def on_paused(event: dict[str, Any]) -> None:
+        def decide(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             request = event["request"]
             target = request["url"]
             previous = event.get("redirectedRequestId")
@@ -1517,6 +1540,9 @@ class PlaywrightBackend(FetchBackend):
                 entry = (_RedirectChain(target), send) if send else None
             chains[event["requestId"]] = entry
             params: dict[str, Any] = {"requestId": event["requestId"]}
+            # The guard's context route never sees a redirect hop; this does.
+            if policy is not None and _browser_request_denied(target, policy):
+                return "Fetch.failRequest", {**params, "errorReason": "BlockedByClient"}
             if entry:
                 chain, send = entry
                 headers = _without_headers(request["headers"], {name.lower() for name in send})
@@ -1531,9 +1557,17 @@ class PlaywrightBackend(FetchBackend):
                     if allowed:
                         _override_headers(headers, {name: value})
                 params["headers"] = [{"name": name, "value": value} for name, value in headers.items()]
-            # The request may be gone already: page closed, or the guard aborted it.
-            with contextlib.suppress(Exception):
-                await session.send("Fetch.continueRequest", params)
+            return "Fetch.continueRequest", params
+
+        async def on_paused(event: dict[str, Any]) -> None:
+            try:
+                await session.send(*decide(event))
+            except Exception:
+                # A refused command (an invalid header value, say) must not
+                # leave the request paused. The request may also be gone
+                # already: page closed, or the context route aborted it.
+                with contextlib.suppress(Exception):
+                    await session.send("Fetch.failRequest", {"requestId": event["requestId"], "errorReason": "Failed"})
 
         session.on("Fetch.requestPaused", on_paused)
         await session.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
@@ -1658,21 +1692,7 @@ class PlaywrightBackend(FetchBackend):
             return
 
         async def _guard(route: object, request: object) -> None:
-            url = str(getattr(request, "url", ""))
-            try:
-                _url, hostname, _port = normalize_destination_url(url)
-                literal = ip_address(hostname)
-            except (DestinationRejection, ValueError):
-                # Either the URL is structurally disallowed, or the host is a
-                # name this process cannot resolve on Chromium's behalf.
-                if _browser_url_denied(url, policy):
-                    with contextlib.suppress(Exception):
-                        await route.abort("blockedbyclient")  # type: ignore[attr-defined]
-                    return
-                with contextlib.suppress(Exception):
-                    await route.continue_()  # type: ignore[attr-defined]
-                return
-            if classify_address(literal, policy) is not None:
+            if _browser_request_denied(str(getattr(request, "url", "")), policy):
                 with contextlib.suppress(Exception):
                     await route.abort("blockedbyclient")  # type: ignore[attr-defined]
                 return
