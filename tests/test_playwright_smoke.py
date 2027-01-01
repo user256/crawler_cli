@@ -1393,7 +1393,10 @@ _CARD_SHARE = 358 * 430 / (390 * 844)
 )
 async def test_mobile_overlay_share_is_the_one_largest_overlay(overlay: str, share: float, kind: str | None) -> None:
     viewport = "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    page = f"{viewport}<body style='margin:0'><main>{'<p>Product text here.</p>' * 40}</main>{overlay}</body>"
+    # A sticky header only sticks at the top when it comes before the content.
+    header, rest = (_HEADER, overlay.removeprefix(_HEADER)) if overlay.startswith(_HEADER) else ("", overlay)
+    body = f"{header}<main>{'<p>Product text here.</p>' * 40}</main>{rest}"
+    page = f"{viewport}<body style='margin:0'>{body}</body>"
     engine = _render_engine()
     # The command's phone viewport.
     engine.config.playwright_viewport_width, engine.config.playwright_viewport_height = MOBILE_VIEWPORT
