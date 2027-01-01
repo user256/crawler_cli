@@ -1273,7 +1273,9 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
             "Path to a crawler-cli/scope-manifest/1 JSON document declaring the operator's asserted "
             "authorisation: exact origins, path prefixes, methods, and a mandatory UTC validity window. "
             "The manifest is read and validated before any network activity, and every URL class "
-            "(seed, discovered link, sitemap, robots.txt, redirect hop, probe) is checked against it. "
+            "(seed, discovered link, sitemap, robots.txt, redirect hop, probe) is checked against it, but only "
+            "curl_cffi, --destination-guard pinned and a Portal policy check a redirect before following it; "
+            "other paths request the target and discard the result, and browser page resources are not checked. "
             "Existing scope flags may narrow it and can never widen it. This records operator "
             "ATTESTATION only: it is not proof of legal permission and does not replace organisational "
             "approval. Ordinary technical-SEO crawling does not require it."
@@ -1284,7 +1286,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         "--destination-guard",
         choices=["off", "resolver", "pinned"],
         default="resolver",
-        help="Destination-address guard (default: resolver). Use off only for a trusted environment.",
+        help="Destination-address guard (default: resolver). Not applied to curl_cffi or Obscura fetch, and only "
+        "partly to browsers. Use off only for a trusted environment.",
     )
     destination.add_argument(
         "--allow-private-network",
@@ -1738,7 +1741,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="'Name: Value'",
         help="Extra request header to send on requests to the primary seed host (repeatable). "
-        "Only a User-Agent here is also sent to robots.txt and matched against its rules. Nothing here is "
+        "A User-Agent here is also matched against robots.txt rules. Under the default destination guard "
+        "and on browser crawls, robots.txt requests to that host carry these headers too. Nothing here is "
         "sent on requests addressed to other hosts; a redirect keeps it only "
         "within the registrable domain first requested and never from https to http (User-Agent "
         "is always kept). With --js, a User-Agent here is sent on requests only: "

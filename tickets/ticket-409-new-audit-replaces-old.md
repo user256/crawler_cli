@@ -44,4 +44,7 @@ producer for the new runner's `host-probe`, `utility-path-probe`,
 
 ## Status
 
-Merged in PR #118 at `72629af` (Priority: **P0**); producers written on `feature/ticket-409-probe-producers`, awaiting review and merge. Post-merge QA reproduced the saved Rainbet answer summary exactly and filed tickets 410–417; see [QA report](./qa-new-audit-2026-10-06/README.md).
+Done. The audit replacement merged in PR #118 at `72629af` (Priority: **P0**) and the probe producers, the last open
+task, in PR #138 at `daf0572`. Both built by Claude. Independent QA of PR #138 by Codex: 6 rounds, PASS. The producers
+have not yet been run against a public site. Post-merge QA of PR #118 reproduced the saved Rainbet answer summary
+exactly and filed tickets 410–417; see [QA report](./qa-new-audit-2026-10-06/README.md).

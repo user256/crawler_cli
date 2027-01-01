@@ -36,7 +36,9 @@ these controls as never collected.
       (the probe itself is separate work).
 - [x] Tests on fixtures with no network.
 
-## Outcome (built, awaiting independent QA)
+## Outcome (done, merged in [PR #139](https://github.com/user256/crawler_cli/pull/139))
+
+- Final independent QA: Codex, 8 rounds, PASS.
 
 - Builder: Claude (Sonnet). Branch `feature/ticket-430-run-level-collectors`.
 - `audit-run-integrity` is `pass` only for a finished, unresumed, uncapped run

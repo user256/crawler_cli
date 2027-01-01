@@ -172,7 +172,10 @@ operator, a mandatory UTC validity window, exact `scheme://host:port` origins
 (no wildcards, and a parent domain does not authorise a subdomain), path
 prefixes, and methods. One compiled predicate governs seeds, anchors, hreflang
 targets, sitemaps and their locs, robots.txt, redirect hops, and probes; a
-refusal reports `scope_manifest_denied:<reason>` and no request is made.
+refusal reports `scope_manifest_denied:<reason>`. A directly refused URL is not
+requested, but only `curl_cffi`, `--destination-guard pinned` and a Portal
+policy check a redirect before following it; other paths request the target and
+discard the result. Browser page resources are not checked. See the README.
 `--ignore-robots` requires both `allow_ignore_robots` in the manifest and an
 explicit `--confirm-ignore-robots`.
 
@@ -274,7 +277,7 @@ robots-disallowed, unknown/missing evidence and a healthy target.
 changes about the served HTML, not what two crawls disagree about.
 
 JSON outputs use versioned envelopes — `crawler-cli/compare-urls/1`,
-`crawler-cli/compare/1`, crawl artifacts `crawler-cli/crawl-artifact/8` — frozen
+`crawler-cli/compare/1`, crawl artifacts `crawler-cli/crawl-artifact/9` — frozen
 by golden files in `tests/contract/` and documented in
 `docs/portal-integration-contract.md`. Treat those shapes as a contract.
 
