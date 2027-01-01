@@ -198,8 +198,8 @@ def link_follow_states(doc: dict, base: str):
     show that, the state is "link-unknown", never assumed followed. raw_html is the
     rendered DOM for a browser crawl; an HTTP crawl that also rendered the page saved only
     the HTML from before rendering, so a nofollow anchor there settles nothing.
-    A followed anchor there does settle it: URLs are discovered from the initial HTML before
-    any script can add nofollow.
+    A followed anchor there does settle it: URLs can be discovered from the initial HTML
+    before any script adds nofollow.
     """
     page = google_directive(doc.get("extracted") or {}, "nofollow")
     if page:
