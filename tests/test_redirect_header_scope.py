@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 import socket
+from urllib.parse import urlparse
 
 import aiohttp
 import pytest
@@ -21,6 +22,7 @@ from crawler_cli.backends import (
     _RedirectChain,
 )
 from crawler_cli.config import CrawlConfig
+from crawler_cli.portal_policy import PinnedConnection
 from test_crawler_zero_redirects import _backend
 
 HOSTS = ("site.test", "www.site.test", "other.test")
@@ -183,6 +185,22 @@ async def test_library_credentials_stay_on_the_exact_origin(server, local_dns, b
     assert seen["site.test"][1] == "Bearer t"
     assert seen[target][1] is None
     assert set(seen.raw[target]) & set(CREDENTIALS) == set()
+
+
+class _LocalPolicy:
+    async def authorize(self, url, purpose):
+        parsed = urlparse(url)
+        return PinnedConnection(parsed.hostname, parsed.port, "127.0.0.1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["www.site.test", "other.test"])
+async def test_guarded_redirect_keeps_library_credentials_on_the_exact_origin(server, target):
+    port, seen = server
+    config = CrawlConfig(portal_connection_policy=_LocalPolicy(), request_headers=dict(CREDENTIALS))
+    await AiohttpBackend(config).fetch_for_purpose(f"http://site.test:{port}/?to={target}", "page")
+    assert set(CREDENTIALS) <= set(seen.raw["site.test"])
+    assert not set(CREDENTIALS) & set(seen.raw[target])
 
 
 @pytest.mark.asyncio
