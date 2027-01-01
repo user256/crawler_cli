@@ -46,7 +46,7 @@ complete. Probe-producer follow-ups in that ticket remain open.
 - `429` `in review` [--js crawls report every URL as blocked by robots](./ticket-429-js-robots-fetched-through-browser.md) — **P1.** robots.txt and sitemaps went through the browser page path. Builder: Claude (Opus 5.5); Codex gpt-5.6-terra QA PASS WITH NOTES (round 3). Live `--js` rerun pending a Chromium install.
 - `430` `proposed` [technical-audit leaves four run-level checks unavailable on every run](./ticket-430-technical-audit-run-level-collectors.md) — **P2.** Collectors dropped by PR #118; also records that the 2026-11-20 orphan count came from a stale checkout.
 
-Next unreserved ticket number is **431**.
+Next unreserved ticket number is **433**.
 
 Earlier positions below are historical.
 
@@ -875,4 +875,4 @@ reuses either range; the next unreserved number after both lineages is **410**.
 
 ### Skills (2026-11-30)
 
-- `429` `in progress` [URL discovery controls skill](./ticket-429-url-discovery-controls-skill.md) — **P2**.
+- `432` `in progress` [URL discovery controls skill](./ticket-432-url-discovery-controls-skill.md) — **P2**.

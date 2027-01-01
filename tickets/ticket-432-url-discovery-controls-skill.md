@@ -1,4 +1,4 @@
-# Ticket 429: URL discovery controls skill
+# Ticket 432: URL discovery controls skill
 
 ## Problem
 
@@ -55,3 +55,6 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
 ## Builder
 
 Claude Opus 5.5, 2026-11-30.
+
+Renumbered from 429 to 432 on 2027-01-01: 429 was also taken on master by the
+`--js` robots ticket. Earlier commit messages on this branch still say 429.
