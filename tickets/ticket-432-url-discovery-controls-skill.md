@@ -57,6 +57,12 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
       robots block and the inline-script scan; tests added. Offline rerun on the saved uisge run: 0 unknown
       links, discovery-surface and outside-href figures unchanged (status probes not rerun). Awaiting
       re-review.
+- [ ] Round 6, Codex (GPT), on `7194be8`: confirmed round 5; two findings. Bots missing from a fixed list
+      (e.g. applebot) leaked `X-Robots-Tag` directives into the generic scope, and a `nofollow` in pre-render
+      HTML decided follow state on a rendered page. Fixed by Claude Sonnet 5.6: agents are recognised by
+      syntax (comma-joined values that cannot be settled are reported unknown; the package parser is ticket
+      433), and pre-render `nofollow` on an HTTP crawl's rendered page is unknown. Tests added. Offline rerun
+      on the saved uisge run: no figure changed. Awaiting re-review.
 - [ ] Merged, and linked with `link-skill` from the master checkout.
 
 ## Run on uisgebeatha.co.uk
@@ -65,7 +71,7 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
 
 ## Builder
 
-Claude Opus 5.5, 2026-11-30. Round 4 and 5 fixes: Claude Sonnet 5.6, 2027-01-01.
+Claude Opus 5.5, 2026-11-30. Round 4 to 6 fixes: Claude Sonnet 5.6, 2027-01-01.
 
 Renumbered from 429 to 432 on 2027-01-01: 429 was also taken on master by the
 `--js` robots ticket. Earlier commit messages on this branch still say 429.
