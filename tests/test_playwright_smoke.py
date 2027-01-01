@@ -1429,6 +1429,12 @@ _OVERLAY_CASES: list[tuple[str, float, str | None]] = [
         0.0,
         None,
     ),
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;opacity:.15}</style>"
+        '<div id=w style="position:fixed;inset:0;opacity:.5"></div>',
+        0.0,
+        None,
+    ),
     # 10340 of 20678 points: just above half, where rounding would lose the finding.
     (
         '<div style="position:fixed;left:0;right:0;bottom:0;height:420px;background:#eee">Offer</div>'

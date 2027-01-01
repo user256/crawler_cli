@@ -143,7 +143,7 @@ _OVERLAY_SCRIPT = r"""
   const pseudoPaints = (node) => ['::before', '::after'].some((pseudo) => {
     const part = getComputedStyle(node, pseudo);
     return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part)
-      && part.visibility === 'visible' && Number(part.opacity) >= 0.1
+      && part.visibility === 'visible' && opacity(node) * Number(part.opacity) >= 0.1
       && parseFloat(part.width) * parseFloat(part.height) >= innerWidth * innerHeight * 0.5;
   });
   const paints = memo((node) => {
