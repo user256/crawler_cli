@@ -125,9 +125,9 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
             problem(label, value, 0)
     count("parsed_html_count", "parsed HTML count")
     count("html_count", "HTML response count")
-    failed = count("error_response_count", "5xx, 408 or 429 response count")
+    failed = count("error_response_count", "untested response count")
     if failed:
-        problem("5xx, 408 or 429 responses, so untested", failed, 0)
+        problem("304, 408, 429, 5xx or status-less responses, so untested", failed, 0)
         problems[-1]["examples"] = context.get("error_responses") or []
     # One private URL is a valid answer; nothing but refusals means the site was never read.
     refused = count("refused_count", "401/403 response count")

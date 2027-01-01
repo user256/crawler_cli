@@ -278,9 +278,13 @@ async def _capture_render_image_layout(page) -> tuple[list[dict[str, object]], d
     }
 
 
-def _is_skippable_content_type(content_type: str | None) -> bool:
+# robots.txt and sitemaps are parsed, and servers often label them as binary.
+_SITE_FILE_SUFFIXES = (".txt", ".xml", ".txt.gz", ".xml.gz")
+
+
+def _is_skippable_content_type(content_type: str | None, url: str) -> bool:
     """Return True if the content-type is clearly non-HTML/XML and need not be fully read."""
-    if not content_type:
+    if not content_type or urlparse(url).path.lower().endswith(_SITE_FILE_SUFFIXES):
         return False
     ct_lower = content_type.lower().split(";", 1)[0].strip()
     return any(ct_lower.startswith(skip) for skip in _SKIP_CONTENT_TYPES)
@@ -567,7 +571,8 @@ async def _read_budgeted_body(
     parsing/hashing. A budget hit is a partial terminal response, not an
     uncaught worker exception.
     """
-    cap = min(max_response_bytes, _SNIFF_BYTES) if _is_skippable_content_type(content_type) else max_response_bytes
+    sniff = _is_skippable_content_type(content_type, str(response.url))
+    cap = min(max_response_bytes, _SNIFF_BYTES) if sniff else max_response_bytes
     decoder = _WireBodyDecoder(response.headers.get("Content-Encoding"))
     if not decoder.supported:
         # A composite encoding needs reverse-order decoding and an unknown one
@@ -898,7 +903,7 @@ class AiohttpBackend(FetchBackend):
             cap = self.config.max_response_bytes
             truncated = False
 
-            if _is_skippable_content_type(ct):
+            if _is_skippable_content_type(ct, url):
                 # Non-parseable type: read only a small sniff buffer.
                 body = await response.content.read(_SNIFF_BYTES)
             else:
@@ -1228,7 +1233,7 @@ class CurlCffiBackend(FetchBackend):
             truncated = False
             chunks: list[bytes] = []
             total = 0
-            skippable = _is_skippable_content_type(ct)
+            skippable = _is_skippable_content_type(ct, url)
             async for chunk in response.aiter_content():
                 if ttfb is None:
                     ttfb = time.monotonic() - started

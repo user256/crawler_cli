@@ -347,6 +347,8 @@ class RobotsPolicyCache:
         self._fetch_response = fetch_response
         self.cache = RobotsCache(default_ttl=int(config.robots_cache_ttl_seconds))
         self._locks: dict[str, asyncio.Lock] = {}
+        # Origins whose robots.txt was cut off, so callers can say why it is unreadable.
+        self.truncated_origins: set[str] = set()
         self._proxy_pool: ProxyPool | None = build_proxy_pool(config)
 
     def _user_agent_for(self, url: str) -> str:
@@ -462,6 +464,7 @@ class RobotsPolicyCache:
                 # A retained prefix can omit Disallow or Sitemap directives.
                 # Treat it as unreachable rather than caching partial rules.
                 if guarded_response.status == 200 and guarded_response.body_truncated:
+                    self.truncated_origins.add(f"{parsed.scheme}://{parsed.netloc}".lower())
                     return None, {}, 0
                 return (
                     guarded_response.text if guarded_response.status == 200 else None,

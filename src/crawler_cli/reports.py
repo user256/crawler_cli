@@ -447,36 +447,6 @@ class CrawlReports:
         image_count = "COALESCE(SUM(jsonb_array_length(s.images_json)), 0)::INT" if has_images else "NULL::INT"
         coverage = await self._fetch(
             f"""
-            WITH run_snapshots AS (
-                SELECT s.*, lower(btrim(split_part(COALESCE((
-                           SELECT h.value FROM jsonb_each_text(
-                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
-                           ) h WHERE lower(h.key) = 'content-type' LIMIT 1
-                       ), ''), ';', 1))) AS media_type,
-                       EXISTS (
-                           SELECT 1 FROM jsonb_each_text(
-                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
-                           ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
-                       ) AS declared_empty
-                FROM page_run_snapshots s WHERE s.run_id = $1
-            ), snapshots AS (
-                -- Only a served HTML document needs parsing. Redirect hops are
-                -- judged on the response they led to, and an unlabelled body
-                -- may be HTML.
-                SELECT r.*, (
-                    COALESCE(r.final_status_code, 0) NOT IN (204, 205, 304)
-                    AND COALESCE(r.final_status_code, 0) NOT BETWEEN 300 AND 399
-                    AND NOT (
-                        COALESCE(r.final_url_id, r.url_id) <> r.url_id
-                        AND EXISTS (SELECT 1 FROM run_snapshots t WHERE t.url_id = r.final_url_id)
-                    )
-                    AND (
-                        r.media_type IN ('text/html', 'application/xhtml+xml')
-                        OR (r.media_type = '' AND NOT r.declared_empty)
-                    )
-                ) AS needs_extraction
-                FROM run_snapshots r
-            )
             SELECT
                 COUNT(*)::INT AS snapshot_count,
                 COUNT(*) FILTER (WHERE u.kind = 'html')::INT AS html_count,
@@ -487,10 +457,10 @@ class CrawlReports:
                     WHERE u.kind = 'html' AND {extraction_true}
                 )::INT AS parsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE s.needs_extraction AND {extraction_false}
+                    WHERE parse.needs_extraction AND {extraction_false}
                 )::INT AS unparsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE s.needs_extraction AND {extraction_unknown}
+                    WHERE parse.needs_extraction AND {extraction_unknown}
                 )::INT AS extraction_state_unknown_html_count,
                 COUNT(*) FILTER (WHERE s.final_status_code IN (401, 403))::INT AS refused_count,
                 COUNT(*) FILTER (
@@ -506,18 +476,61 @@ class CrawlReports:
                 COUNT(*) FILTER (WHERE s.content_hash_simhash IS NOT NULL)::INT AS hashed_count,
                 {image_count} AS image_reference_count,
                 MAX(s.fetched_at)::BIGINT AS last_snapshot_at
-            FROM snapshots s
+            FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
+            -- Computed per row: a CTE of whole rows would materialise every stored body.
+            CROSS JOIN LATERAL (
+                SELECT lower(btrim(split_part(COALESCE((
+                           SELECT h.value FROM jsonb_each_text(
+                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
+                           ) h WHERE lower(h.key) = 'content-type' LIMIT 1
+                       ), ''), ';', 1))) AS media_type,
+                       EXISTS (
+                           SELECT 1 FROM jsonb_each_text(
+                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
+                           ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
+                       ) AS declared_empty
+            ) served
+            -- Only a served HTML document needs parsing. Redirect hops are judged on
+            -- the response they led to; an unlabelled body may be HTML unless its
+            -- status is an answer in itself.
+            CROSS JOIN LATERAL (
+                SELECT (
+                    COALESCE(s.final_status_code, 0) NOT IN (204, 205, 304)
+                    AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
+                    AND NOT (
+                        COALESCE(s.final_url_id, s.url_id) <> s.url_id
+                        AND EXISTS (
+                            SELECT 1 FROM page_run_snapshots t
+                            WHERE t.run_id = s.run_id AND t.url_id = s.final_url_id
+                        )
+                    )
+                    AND (
+                        served.media_type IN ('text/html', 'application/xhtml+xml')
+                        OR (
+                            served.media_type = '' AND NOT served.declared_empty
+                            AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
+                        )
+                    )
+                ) AS needs_extraction
+            ) parse
+            WHERE s.run_id = $1
             """,
             run_id,
         )
         stats = dict(coverage[0]) if coverage else {}
-        # Retries are over by the time a response is stored, so these URLs were never read.
+        # Retries are over by the time a response is stored, so these URLs were never
+        # read. The crawler makes no conditional requests and reuses no stored body,
+        # so a 304 delivered nothing either.
         errors = await self._fetch(
             """
             SELECT u.url, MIN(s.final_status_code)::INT AS status, COUNT(*) OVER ()::INT AS error_url_count
             FROM page_run_snapshots s JOIN urls u ON u.id = COALESCE(s.final_url_id, s.url_id)
-            WHERE s.run_id = $1 AND (s.final_status_code IN (408, 429) OR s.final_status_code >= 500)
+            WHERE s.run_id = $1 AND (
+                COALESCE(s.final_status_code, 0) < 200
+                OR s.final_status_code IN (304, 408, 429)
+                OR s.final_status_code >= 500
+            )
             GROUP BY u.url ORDER BY u.url LIMIT $2
             """,
             run_id,

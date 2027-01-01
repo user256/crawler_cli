@@ -46,7 +46,9 @@ these controls as never collected.
   fields and so report `partial`.
 - QA (Codex, on e150cff) failed the first head with eight findings; round two
   confirmed those fixes and raised four more. Those are fixed on the branch and
-  await re-review. Fresh open and list crawls of a local fixture site (redirect,
+  were re-reviewed; round three raised four more, also fixed and awaiting
+  re-review. Binary-labelled robots.txt and sitemaps (`.txt`, `.xml`, `.gz`)
+  are now read in full instead of being cut at the 256-byte sniff. Fresh open and list crawls of a local fixture site (redirect,
   HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and

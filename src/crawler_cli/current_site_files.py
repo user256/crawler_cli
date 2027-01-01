@@ -87,6 +87,7 @@ async def collect_current_site_files(
                     "http_status": None,
                     "matched_controls": [],
                     "sitemaps": [],
+                    "truncated": origin.lower() in getattr(engine._robots, "truncated_origins", ()),
                 }
             else:
                 raw = str(getattr(rules, "raw_content", ""))
@@ -154,6 +155,11 @@ async def collect_current_site_files(
     sitemap_entries: list[dict[str, object]] = []
     queue = sitemap_urls
     complete = not rejected_sitemaps
+    # An unreadable robots.txt hides whatever sitemaps it declares.
+    for seed in seed_origins:
+        rules = await get_rules(seed)
+        if rules is None or getattr(rules, "http_status", None) == 0:
+            complete = False
     while queue:
         url, discovery_source, depth = queue.pop(0)
         if url in fetched:
@@ -187,11 +193,13 @@ async def collect_current_site_files(
             )
             complete = False
             continue
-        response = await engine._bounded_fetch_response(url)
-        if response is None:
-            documents.append(
-                {"url": _safe_url(url), "state": "fetch_unavailable", "discovery_source": discovery_source}
-            )
+        skipped: list[str] = []
+        response = await engine._bounded_fetch_response(url, on_skip=skipped.append)
+        if response is None or response.body_truncated:
+            # A prefix is not a sitemap: record it and parse nothing from it.
+            cut = response is not None or any(reason.startswith("truncated:") for reason in skipped)
+            state = "truncated" if cut else "fetch_unavailable"
+            documents.append({"url": _safe_url(url), "state": state, "discovery_source": discovery_source})
             complete = False
             continue
         document = {
@@ -526,7 +534,8 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
                 }
             )
             continue
-        response = await engine._bounded_fetch_response(url)
+        skipped: list[str] = []
+        response = await engine._bounded_fetch_response(url, on_skip=skipped.append)
         sample = {
             "url": _safe_url(url),
             "crawl_state": crawl_state,
@@ -535,6 +544,8 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
             "state": "fetch_unavailable" if response is None else "fetched",
             "historical_status": historical_pages.get(url, {}).get("final_status_code"),
         }
+        if any(reason.startswith("truncated:") for reason in skipped):
+            sample["body_truncated"] = True
         if response is not None:
             sample.update(
                 {
