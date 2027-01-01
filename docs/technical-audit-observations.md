@@ -196,7 +196,10 @@ when there are several. It is 0 with a null kind when there is none.
 - The viewport is hit-tested on a 4px grid, so clipping, stacking order and
   rounded corners are the browser's. A point belongs to the topmost element that
   paints there (a background of at least 5% alpha, an image or other replaced
-  content, or a positioned pseudo-element). Clear wrappers cover nothing;
+  content, or a dimming pseudo-element). A positioned, painted `::before` or
+  `::after` counts only as a dimmer, when its used width times height is at least
+  half the viewport's area; a smaller one is decoration, and its host counts only
+  if it paints by itself. Clear wrappers cover nothing;
   click-through (`pointer-events: none`) overlays still count. Layers behind the
   page or under 10% opacity do not.
 - A backdrop, the dialog over it and any other bar all add to the share. A modal

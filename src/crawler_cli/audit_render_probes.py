@@ -139,9 +139,11 @@ _OVERLAY_SCRIPT = r"""
     const alpha = color.match(/(?:rgba\([^,]+,[^,]+,[^,]+,|\/)\s*([\d.]+)(%?)\s*\)$/);
     return !alpha || Number(alpha[1]) / (alpha[2] ? 100 : 1) >= 0.05;
   };
+  // A pseudo-element paints only as a dimmer, over half the viewport; smaller ones are decoration.
   const pseudoPaints = (node) => ['::before', '::after'].some((pseudo) => {
     const part = getComputedStyle(node, pseudo);
-    return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part);
+    return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part)
+      && parseFloat(part.width) * parseFloat(part.height) >= innerWidth * innerHeight * 0.5;
   });
   const paints = memo((node) => {
     if (REPLACED.test(node.localName) || node.ownerSVGElement || node.matches(':modal')) return true;

@@ -1402,6 +1402,20 @@ _OVERLAY_CASES: list[tuple[str, float, str | None]] = [
         1.0,
         "cookie-consent",
     ),
+    # A small pseudo-element is decoration: a clear wrapper with a badge covers only its button.
+    (
+        "<style>#w::after{content:'';position:absolute;right:20px;top:20px;width:12px;height:12px;background:red}"
+        '</style><div id=w style="position:fixed;inset:0;pointer-events:none"><button style="position:absolute;'
+        'right:16px;bottom:16px;width:100px;height:100px;border:0;background:#06c">Chat</button></div>',
+        100 * 100 / (390 * 844),
+        "fixed overlay",
+    ),
+    (
+        "<style>#d::before{content:'';position:absolute;right:8px;top:-60px;width:40px;height:40px;background:red}"
+        f'</style><div id=d style="{_CARD}">Cookies</div>',
+        _CARD_SHARE,
+        "cookie-consent",
+    ),
     # 10340 of 20678 points: just above half, where rounding would lose the finding.
     (
         '<div style="position:fixed;left:0;right:0;bottom:0;height:420px;background:#eee">Offer</div>'
