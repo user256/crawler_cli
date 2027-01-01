@@ -51,6 +51,12 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
       documented artifact version was stale. Fixed by Claude Sonnet 5.6, with offline tests in
       `tests/test_url_discovery_controls.py`; awaiting re-review. Offline rerun on the saved uisge run
       (`--probe-limit 0`) left the discovery-surface figures unchanged.
+- [ ] Round 5, Codex (GPT): FAIL on two points. Saved HTML without the literal `nofollow` marked every
+      link followed (missing JavaScript-added and entity-encoded cases), and other bots' directives decided
+      indexability. Fixed by Claude Sonnet 5.6, with the same two patterns in the live probe, the crawl's
+      robots block and the inline-script scan; tests added. Offline rerun on the saved uisge run: 0 unknown
+      links, discovery-surface and outside-href figures unchanged (status probes not rerun). Awaiting
+      re-review.
 - [ ] Merged, and linked with `link-skill` from the master checkout.
 
 ## Run on uisgebeatha.co.uk
@@ -59,7 +65,7 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
 
 ## Builder
 
-Claude Opus 5.5, 2026-11-30. Round 4 fixes: Claude Sonnet 5.6, 2027-01-01.
+Claude Opus 5.5, 2026-11-30. Round 4 and 5 fixes: Claude Sonnet 5.6, 2027-01-01.
 
 Renumbered from 429 to 432 on 2027-01-01: 429 was also taken on master by the
 `--js` robots ticket. Earlier commit messages on this branch still say 429.
