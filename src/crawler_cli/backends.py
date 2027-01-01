@@ -1257,6 +1257,10 @@ class CurlCffiBackend(FetchBackend):
                 await response.aclose()
             self._report_proxy(request_proxy, ok=True)
             current_url = urljoin(current_url, location)
+            # As in the pinned aiohttp path, an out-of-scope hop is refused
+            # before it is requested (ticket 148).
+            if self.config.scope_predicate is not None:
+                self.config.scope_predicate.require(current_url, purpose="redirect")
         else:
             from curl_cffi.requests.exceptions import TooManyRedirects
 

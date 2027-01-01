@@ -3108,6 +3108,8 @@ _OBSERVATION_PROBE_FLAGS = (
     "render_trace",
     "mobile_render",
 )
+# Every observations flag that makes a request; the rest read stored data and files.
+_LIVE_PROBE_FLAGS = ("ai_governance", "probe_accept_language", *_OBSERVATION_PROBE_FLAGS)
 
 
 def _load_observation_probe_inputs(args: argparse.Namespace) -> dict[str, Any]:
@@ -3133,6 +3135,22 @@ def _load_observation_probe_inputs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+async def _authorise_live_probes(args: argparse.Namespace, run_id: str, predicate: object) -> None:
+    """Refuse every live probe of a run crawled under an authorization scope unless a manifest is given.
+
+    One check for every flag in ``_LIVE_PROBE_FLAGS``, made before any probe starts.
+    """
+    if predicate is not None or not any(getattr(args, name, None) for name in _LIVE_PROBE_FLAGS):
+        return
+    store = _store_from_args(args)
+    try:
+        run_context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+    finally:
+        await store.close()
+    if run_context.get("authorization_scope_active") is True:
+        raise ValueError("this crawl run used an authorization scope; live probes require --scope-manifest")
+
+
 def _run_seed_origins(run_context: Mapping[str, object]) -> list[str]:
     """The run's own seed origins, scheme and port included."""
     seeds = run_context.get("seed_origins")
@@ -3153,8 +3171,6 @@ async def _collect_probe_observations(
 
     run_context = await reports.technical_audit_context()
     predicate = inputs["predicate"]
-    if run_context.get("authorization_scope_active") is True and predicate is None:
-        raise ValueError("this crawl run used an authorization scope; live probes require --scope-manifest")
     raw_seeds = run_context.get("seed_hosts")
     seed_hosts = [str(host).lower() for host in raw_seeds if host] if isinstance(raw_seeds, list) else []
     raw_allowed = run_context.get("declared_allowed_hosts")
@@ -3294,9 +3310,15 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
 
-    if args.html_signals:
-        import asyncpg
+    import asyncpg
 
+    try:
+        await _authorise_live_probes(args, run_id, probe_inputs["predicate"])
+    except (OSError, ValueError, asyncpg.PostgresError) as exc:
+        print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    if args.html_signals:
         store = _store_from_args(args)
         try:
             reports = CrawlReports(store, run_id=run_id)
@@ -3318,8 +3340,6 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
         or getattr(args, "probe_accept_language", False)
         or getattr(args, "tls_probe", False)
     ):
-        import asyncpg
-
         from .audit_observation_adapters import (
             llms_txt_probe_by_host,
             locale_probe_records,
@@ -3471,8 +3491,6 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
             await store.close()
 
     if any(getattr(args, name, None) for name in _OBSERVATION_PROBE_FLAGS):
-        import asyncpg
-
         store = _store_from_args(args)
         try:
             reports = CrawlReports(store, run_id=run_id)
@@ -5467,8 +5485,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Request the manifest-authorised external links found in stored HTML (external-link-recheck).",
     )
     live.add_argument("--external-links-max", type=int, default=25, help="Most external targets to request (max 25).")
-    live.add_argument("--render-trace", action="store_true", help="Desktop Playwright render of sampled pages.")
-    live.add_argument("--mobile-render", action="store_true", help="Mobile Playwright render of sampled pages.")
+    live.add_argument(
+        "--render-trace",
+        action="store_true",
+        help="Desktop Playwright render of sampled pages. "
+        "A scope manifest governs the pages navigated to, including top-level redirects and script "
+        "navigations, not the subresources or iframes they load (as with crawl --js); the destination "
+        "guard applies to all of them.",
+    )
+    live.add_argument(
+        "--mobile-render",
+        action="store_true",
+        help="Mobile Playwright render of sampled pages. "
+        "A scope manifest governs the pages navigated to, including top-level redirects and script "
+        "navigations, not the subresources or iframes they load (as with crawl --js); the destination "
+        "guard applies to all of them.",
+    )
     live.add_argument("--render-per-template", type=int, default=3, help="Pages rendered per template.")
     live.add_argument("--render-max-pages", type=int, default=10, help="Most pages rendered per render kind (max 50).")
     live.add_argument("--playwright-executable-path", help="Chromium binary for the render probes.")

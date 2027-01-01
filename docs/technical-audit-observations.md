@@ -84,7 +84,7 @@ render probes stay on the run's seed and declared hosts.
 | `--render-trace`, `--mobile-render` | `render-trace`, `mobile-render` | saved 200 HTML pages, round-robin by template; mobile is a 390x844 touch viewport | `--render-per-template` 3; `--render-max-pages` 10, 50 |
 
 A link is reported broken only when it and one retry both return a 4xx other
-than 401 or 403. A working retry clears it; a blocked, untested or failed retry
+than 401, 403, 408 or 429. A working retry clears it; a blocked, untested or failed retry
 leaves it `inconclusive`. Live probes of the run's own site use its recorded
 seed origins, scheme and port included.
 
@@ -120,9 +120,13 @@ top-level page.
 - A document replaced without a request (`about:blank`, `blob:`, `javascript:`,
   `document.open`) is `inconclusive` (`document_replaced`). A form POST is
   `redirect_refused`. Popups are blocked.
-- Iframes, subresources, workers and speculative loads (prefetch, prerender) are
-  rendering dependencies: they need no manifest entry and are not checked against
-  robots.txt.
+- Settled decision: a scope manifest governs the pages a render navigates to,
+  including top-level redirects and script navigations, and not the subresources
+  or iframes those pages load. That matches ordinary `--js` crawls, and the render
+  trace exists to measure those resources. Iframes, subresources, workers and
+  speculative loads (prefetch, prerender) therefore need no manifest entry and
+  are not checked against robots.txt. The destination guard applies to all of
+  them.
 - Every connection the browser opens goes through a loopback proxy that refuses a
   private or otherwise denied address and connects to the address it checked.
   This includes each server redirect hop of an iframe or subresource. WebRTC and

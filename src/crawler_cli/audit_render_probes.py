@@ -154,6 +154,11 @@ class PageProbe:
     or script navigation is held back and not followed, because a second page
     would not keep the first one's state.
 
+    Settled decision: a scope manifest governs the pages a render navigates to,
+    top-level redirects and script navigations included, not the subresources or
+    iframes they load. That matches ordinary ``--js`` crawls, and the render
+    trace exists to measure those resources. The destination guard applies to all.
+
     Every connection goes through a :class:`DestinationProxy`. Configured
     credentials are added here, only for their own origin, and never carried
     over a redirect.
