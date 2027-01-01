@@ -42,19 +42,12 @@ import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 
 UA = "url-discovery-controls/1 (+crawler_cli)"
-KNOWN_SCHEMAS = ("crawler-cli/crawl-artifact/8", "crawler-cli/crawl-artifact/9")
-BOT_PREFIXES = (
-    "baiduspider",
-    "bingbot",
-    "duckduckbot",
-    "googlebot",
-    "googlebot-image",
-    "googlebot-news",
-    "googlebot-video",
-    "slurp",
-    "yandex",
-)
 SM_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+KNOWN_SCHEMAS = ("crawler-cli/crawl-artifact/8", "crawler-cli/crawl-artifact/9")
+# X-Robots-Tag directives that take a value. Any other leading "token:" names a user agent.
+VALUED_DIRECTIVES = ("max-snippet", "max-image-preview", "max-video-preview", "unavailable_after")
+AGENT_TOKEN = re.compile(r"[a-z*][\w.*/-]*")
+GOOGLE_AGENTS = ("*", "robots", "googlebot")
 
 
 # ---------------------------------------------------------------- helpers
@@ -119,54 +112,61 @@ def module_of(xpath: str | None) -> str:
     return x
 
 
-def directive_tokens(value: object):
-    """Robots directives in a meta content or X-Robots-Tag value, user-agent prefix removed."""
-    for token in str(value or "").lower().split(","):
-        head, sep, rest = token.partition(":")
-        yield rest.strip() if sep and head.strip() in BOT_PREFIXES else token.strip()
+def header_directives(value: object, agent: str = "*", joined: bool = False):
+    """Yield (directive, certain) for what an X-Robots-Tag value may say to Google.
+
+    An agent prefix owns the rest of its line. With joined=True the value may be several
+    header lines joined by commas: a directive after another agent's first one is then
+    ambiguous (certain=False). agent is the one whose prefix was already stripped.
+    """
+    for index, segment in enumerate(str(value or "").lower().split(",")):
+        head, sep, rest = segment.partition(":")
+        head = head.strip()
+        attached = index == 0
+        if sep and head not in VALUED_DIRECTIVES and AGENT_TOKEN.fullmatch(head):
+            agent, segment, attached = head, rest, True
+        if agent in GOOGLE_AGENTS:
+            yield segment.strip(), True
+        elif joined and not attached:
+            yield segment.strip(), False
 
 
 def has_directive(values, name: str) -> bool:
-    """True if any value carries the directive or "none". "max-image-preview:none" is neither."""
-    for v in values or []:
-        raw = v.get("raw", v) if isinstance(v, dict) else v
-        if any(token in (name, "none") for token in directive_tokens(raw)):
-            return True
-    return False
+    """True if any value gives Google the directive or "none". "max-image-preview:none" is neither."""
+    return any(d in (name, "none") for v in values or [] for d, certain in header_directives(v) if certain)
 
 
 def is_noindex(values) -> bool:
     return has_directive(values, "noindex")
 
 
-def google_robots_values(extracted: dict) -> tuple[list, bool]:
-    """Robots values that apply to Google, and whether they could be scoped to it.
+def google_robots(extracted: dict) -> tuple[list[tuple[str, bool]], bool]:
+    """(directive, certain) pairs that may apply to Google, and whether they are per-bot.
 
-    With directive evidence, only generic and googlebot declarations count (the most
-    restrictive wins). Older artifacts only have the flattened fields, which mix in
-    other bots' directives.
+    Header values are re-parsed here: the artifact's user_agent grouping only knows some
+    bot names, and its values are comma-joined. Artifacts without directive evidence only
+    have the flattened fields, whose meta values mix in other bots'.
     """
+    pairs: list[tuple[str, bool]] = []
     if "robots_directive_evidence" in extracted:
-        evidence = extracted["robots_directive_evidence"] or []
-        return [e.get("raw_value") for e in evidence if e.get("user_agent") in ("*", "googlebot")], True
-    return (extracted.get("meta_robots") or []) + (extracted.get("x_robots_tag") or []), False
+        for item in extracted["robots_directive_evidence"] or []:
+            agent = item.get("user_agent") or "*"
+            if item.get("channel") == "http_header":
+                pairs += header_directives(item.get("raw_value"), agent, joined=True)
+            elif agent in GOOGLE_AGENTS:
+                pairs += header_directives(item.get("raw_value"))
+        return pairs, True
+    for value in extracted.get("meta_robots") or []:
+        pairs += header_directives(value)
+    header = ", ".join(str(v) for v in extracted.get("x_robots_tag") or [])
+    pairs += header_directives(header, joined=True)
+    return pairs, False
 
 
-def page_nofollow(extracted: dict) -> bool:
-    """Page-level nofollow that applies to Google: robots/googlebot meta or X-Robots-Tag."""
-    return has_directive(google_robots_values(extracted)[0], "nofollow")
-
-
-def google_header_values(headers: list[str]):
-    """Parts of X-Robots-Tag header lines addressed to every bot or to googlebot."""
-    for header in headers:
-        agent = "*"
-        for segment in str(header).split(","):
-            prefix, sep, rest = segment.partition(":")
-            if sep and prefix.strip().lower() in BOT_PREFIXES:
-                agent, segment = prefix.strip().lower(), rest
-            if agent in ("*", "googlebot"):
-                yield segment.strip()
+def google_directive(extracted: dict, name: str) -> bool | None:
+    """Whether Google is given the directive on this page; None when that is ambiguous."""
+    found = {certain for d, certain in google_robots(extracted)[0] if d in (name, "none")}
+    return True if True in found else None if found else False
 
 
 class _AnchorRel(HTMLParser):
@@ -195,14 +195,18 @@ def link_follow_states(doc: dict, base: str):
 
     The crawl artifact's discovered_links carry no rel, so it is read back from raw_html.
     A target is followed if any anchor to it lacks nofollow. Where the saved HTML cannot
-    show that, the state is "link-unknown", never assumed followed.
+    show that, the state is "link-unknown", never assumed followed. raw_html is the
+    rendered DOM for a browser crawl; an HTTP crawl that also rendered the page saved only
+    the HTML from before rendering, so a nofollow anchor there settles nothing.
     """
-    if page_nofollow(doc.get("extracted") or {}):
+    page = google_directive(doc.get("extracted") or {}, "nofollow")
+    if page:
         return lambda target: "link-nofollow"
     raw = doc.get("raw_html")
     if not raw:
         return lambda target: "link-unknown"
     truncated = bool(doc.get("body_truncated"))
+    rendered_unsaved = bool(doc.get("render_discovery_attempted")) and doc.get("fetch_backend") != "playwright"
     # Always parse: only the anchors show whether a link is in the saved HTML at all (a script
     # may have added it) and what its entity-decoded rel says.
     parser = _AnchorRel()
@@ -216,9 +220,10 @@ def link_follow_states(doc: dict, base: str):
 
     def state(target: str) -> str:
         if followed.get(target):
-            return "link"
-        # a truncated body may have lost a later, followed anchor
-        return "link-nofollow" if target in followed and not truncated else "link-unknown"
+            return "link-unknown" if page is None else "link"
+        # a truncated or pre-render body may lack a followed anchor
+        complete = not truncated and not rendered_unsaved
+        return "link-nofollow" if target in followed and complete else "link-unknown"
 
     return state
 
@@ -488,7 +493,7 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
             with opener.open(req, timeout=30) as r:
                 body = r.read(PROBE_BYTES)
                 text = body.decode("utf-8", "replace")
-                xrt = list(google_header_values(r.headers.get_all("X-Robots-Tag") or []))
+                xrt = r.headers.get_all("X-Robots-Tag") or []
                 head = parse_head(text)
                 ni = is_noindex(head.robots) or is_noindex(xrt)
                 # a truncated body without </head> cannot prove the absence of a meta noindex
@@ -534,8 +539,9 @@ def status_label(pr: dict, classify) -> str:
         return "200-unverified" if pr.get("uncertain") else "200-not-linked"
     if st in (301, 302, 303, 307, 308):
         loc = norm(pr.get("location") or "", pr.get("url"))
-        ok = classify(loc)[0] if loc else None
-        return f"{st}->" + ("indexable" if ok else "non-indexable" if ok is False else "uncrawled-target")
+        ok, reason = classify(loc) if loc else (None, "not-crawled")
+        unknown = "uncrawled-target" if reason == "not-crawled" else "unverified-target"
+        return f"{st}->" + ("indexable" if ok else "non-indexable" if ok is False else unknown)
     return str(st) if st else f"error:{pr.get('error')}"
 
 
@@ -591,14 +597,16 @@ def cmd_analyse(a):
     external_targets = collections.Counter()
     n_html = 0
     unscoped_robots = 0
+    ambiguous_robots = 0
     processed_docs = set()
     deferred_aliases = []  # documents reached through a redirect; used only if never fetched directly
 
     def process_doc(d, fin, st, ex):
-        nonlocal n_html, unscoped_robots
+        nonlocal n_html, unscoped_robots, ambiguous_robots
         processed_docs.add(fin)
         n_html += 1
-        unscoped_robots += not google_robots_values(ex)[1]
+        unscoped_robots += not google_robots(ex)[1]
+        ambiguous_robots += None in (google_directive(ex, "noindex"), google_directive(ex, "nofollow"))
         follow_state = link_follow_states(d, fin)
         for lk in d.get("discovered_links") or []:
             t = norm(lk.get("href"), fin)
@@ -645,7 +653,7 @@ def cmd_analyse(a):
                 "final": fin,
                 "ctype": ctype,
                 "chain_len": len(chain),
-                "noindex": is_noindex(google_robots_values(ex)[0]),
+                "noindex": google_directive(ex, "noindex"),
                 "canonical": norm(ex.get("canonical") or ex.get("x_canonical"), fin),
                 "crawl_blocked": crawl_robots is False,
                 "skip": d.get("skip_reason"),
@@ -724,6 +732,8 @@ def cmd_analyse(a):
             return False, "noindex"
         if st["canonical"] and st["canonical"] != u:
             return False, "canonicalised"
+        if st["noindex"] is None:
+            return None, "noindex-unknown"
         return True, "indexable"
 
     states = {u: classify(u) for u in pages}
@@ -802,9 +812,10 @@ def cmd_analyse(a):
     for t in set(inl) | set(unknown_inl):
         srcs = inl.get(t, set())
         ok_t = (states.get(t) or classify(t))[1] == "indexable"
-        if not ok_t or any((states.get(x) or classify(x))[0] is not False for x in srcs):
+        source_states = [(states.get(x) or classify(x))[0] for x in srcs]
+        if not ok_t or any(source_states):
             continue
-        if t in unknown_inl:
+        if t in unknown_inl or None in source_states:
             undetermined += 1
         else:
             only_via_nonidx.append((t, len(srcs), t in sitemap_urls, sorted(srcs)[0]))
@@ -983,6 +994,7 @@ def cmd_analyse(a):
         "robots_crawl_vs_snapshot_disagreements": robots_disagree,
         "inputs": {
             "pages_without_scoped_robots_evidence": unscoped_robots,
+            "pages_with_ambiguous_robots_directives": ambiguous_robots,
             "robots_snapshot": have_robots,
             "robots_status": robots_status,
             "sitemap_snapshot": os.path.exists(sm_path),
@@ -1045,6 +1057,12 @@ def write_report(
             f"**{i['pages_without_scoped_robots_evidence']} HTML pages have no per-bot robots evidence in the artifact.** "
             "Their noindex and nofollow come from the flattened fields, which include other bots' directives.\n"
         )
+    if i["pages_with_ambiguous_robots_directives"]:
+        p(
+            f"**{i['pages_with_ambiguous_robots_directives']} HTML pages have an ambiguous X-Robots-Tag.** A comma-joined "
+            "value names another bot, so a later noindex or nofollow may or may not apply to Google. Such a noindex "
+            "shows as `noindex-unknown` (not counted either way) and such a nofollow makes links unknown.\n"
+        )
     if not s["crawl_artifact_schema_known"]:
         p(f"**Unknown crawl artifact schema `{s['crawl_artifact_schema']}`: check these results.**\n")
     if s["crawl_status"] != "complete":
@@ -1071,7 +1089,7 @@ def write_report(
     unknown = s["unique_unknown_follow_link_pairs"]
     if unknown:
         p(
-            f"**Follow state is unknown for {unknown} link pairs** (no usable saved HTML for the anchor). They are not "
+            f"**Follow state is unknown for {unknown} link pairs** (the saved HTML or robots header cannot settle them). They are not "
             "counted as followed; see `link-unknown-to-nonindexable.csv`. "
             f"{s['indexable_inlinks_undetermined_by_unknown_follow_state']} indexable pages cannot be judged in the "
             "next paragraph because of them.\n"

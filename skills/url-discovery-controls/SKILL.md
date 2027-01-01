@@ -68,10 +68,15 @@ reads it back from the saved HTML, together with page-level `nofollow` in the
 robots meta tag or `X-Robots-Tag`. A link is followed if any anchor to that
 target lacks `nofollow`. Where the saved HTML cannot show this (none saved,
 truncated, or the anchor is not in it, as with a link added by JavaScript) the
-link is reported as follow state unknown, not as followed.
+link is reported as follow state unknown, not as followed. A `--js` crawl saves
+the rendered HTML. An HTTP crawl that also rendered a page saved only the HTML
+from before rendering, so a `nofollow` anchor there is reported as unknown.
 
-Robots directives count only when addressed to every bot or to `googlebot`. An
-artifact without per-bot evidence falls back to its flattened fields, and the
+Robots directives count only when addressed to every bot or to `googlebot`. In
+`X-Robots-Tag`, any leading `name:` that is not a valued directive names a bot,
+which owns the rest of that line. The artifact joins header lines with commas, so
+a later `noindex` or `nofollow` after another bot's name is reported as unknown.
+An artifact without per-bot evidence falls back to its flattened fields, and the
 report says so.
 
 The probe requests each URL that Google knows about but the crawl never

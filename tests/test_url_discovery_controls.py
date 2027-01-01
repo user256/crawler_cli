@@ -211,3 +211,83 @@ def test_leak_scan_reads_inline_script_with_a_data_src_attribute():
     raw = '<script data-src="lazy">go("/hidden")</script><script src="/app.js">go("/external")</script>'
     found = dc.leaked_urls(raw, ORIGIN + "/", {"example.test"})
     assert [url for url, where in found if where.startswith("script:")] == [ORIGIN + "/hidden"]
+
+
+def _header_page(path, raw_value, user_agent="*", **kwargs):
+    page = _page(path, **kwargs)
+    page["extracted"]["robots_directive_evidence"] = [
+        {"channel": "http_header", "user_agent": user_agent, "raw_value": raw_value}
+    ]
+    return page
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "agent", "state"),
+    [
+        ("applebot: noindex", "*", "indexable"),
+        ("applebot: noindex, nofollow", "*", "indexable"),
+        ("applebot: nofollow, noindex", "*", "noindex-unknown"),
+        ("index, applebot: noindex", "googlebot", "indexable"),
+        ("applebot: index, googlebot: noindex", "*", "noindex"),
+        ("max-snippet: -1, noindex", "*", "noindex"),
+        ("unavailable_after: Friday, 25-Jun-2030 15:00:00 GMT, noindex", "*", "noindex"),
+    ],
+)
+def test_header_agents_are_scoped_by_syntax(tmp_path, raw_value, agent, state):
+    summary, _ = _analyse(tmp_path, [_header_page("/", raw_value, agent)])
+    assert summary["page_states"] == {state: 1}
+
+
+def test_ambiguous_header_nofollow_makes_links_unknown(tmp_path):
+    source = _header_page("/", "applebot: noindex, nofollow", links=["/a"], html='<a href="/a">a</a>')
+    summary, out = _analyse(tmp_path, [source, _page("/a")])
+    assert summary["unique_followed_link_pairs"] == 0
+    assert summary["unique_unknown_follow_link_pairs"] == 1
+    assert summary["inputs"]["pages_with_ambiguous_robots_directives"] == 1
+    assert "1 HTML pages have an ambiguous X-Robots-Tag" in (out / "report.md").read_text()
+
+
+def test_flattened_header_tokens_of_an_unlisted_bot_are_not_generic(tmp_path):
+    page = _page("/", x_robots=["applebot: nofollow", "noindex"])
+    summary, _ = _analyse(tmp_path, [page])
+    assert summary["page_states"] == {"noindex-unknown": 1}
+
+
+@pytest.mark.parametrize(
+    ("backend", "rendered", "mechanism"),
+    [("aiohttp", True, "link-unknown"), ("aiohttp", False, "link-nofollow"), ("playwright", True, "link-nofollow")],
+)
+def test_nofollow_in_pre_render_html_does_not_settle_a_rendered_page(tmp_path, backend, rendered, mechanism):
+    source = _page(
+        "/",
+        links=["/a"],
+        html='<a href="/a" rel="nofollow">a</a>',
+        fetch_backend=backend,
+        render_discovery_attempted=rendered,
+    )
+    _, out = _analyse(tmp_path, [source, _page("/a", meta=["noindex"])])
+    assert _targets(out, mechanism) == {"/a"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "noindex"),
+    [
+        (["applebot: noindex, nofollow"], False),
+        (["applebot: noindex", "noindex"], True),
+        (["otherbot: index, noindex"], False),
+    ],
+)
+def test_probe_scopes_unlisted_agents_per_header_line(tmp_path, monkeypatch, headers, noindex):
+    test_probe_reads_decoded_google_directives(tmp_path, monkeypatch, headers, "", noindex)
+
+
+def test_snapshot_follows_a_sitemap_index(tmp_path, monkeypatch):
+    ns = 'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"'
+    bodies = {
+        "/robots.txt": f"Sitemap: {ORIGIN}/index.xml\n",
+        "/index.xml": f"<sitemapindex {ns}><sitemap><loc>{ORIGIN}/s.xml</loc></sitemap></sitemapindex>",
+        "/s.xml": f"<urlset {ns}><url><loc>{ORIGIN}/a</loc></url></urlset>",
+    }
+    monkeypatch.setattr(dc, "http_get", lambda url: (200, bodies[url.removeprefix(ORIGIN)].encode(), url))
+    dc.cmd_snapshot(argparse.Namespace(origin=ORIGIN, run_dir=str(tmp_path)))
+    assert f"{ORIGIN}/a\t{ORIGIN}/s.xml" in (tmp_path / "sitemap-urls.tsv").read_text()
