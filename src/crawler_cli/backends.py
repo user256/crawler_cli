@@ -458,6 +458,15 @@ def _merge_header_cookie(header: str, cookies: str) -> str:
     return _merge_cookie_header("; ".join(by_name.values()), cookies)
 
 
+def _browser_auth_headers(auth: Any) -> dict[str, str]:
+    """*auth*'s headers, Basic included, for requests whose headers are written by hand."""
+    headers = auth.auth_headers()
+    basic = auth.basic_credentials()
+    if basic:
+        headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode("ascii")
+    return headers
+
+
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
     """Headers for a request to *url*; *chain* is given when it belongs to a redirect chain."""
     headers = _user_agent_headers(config, url)
@@ -1480,6 +1489,10 @@ class CurlCffiBackend(FetchBackend):
             self._report_proxy(request_proxy, ok=True)
             current_url = urljoin(current_url, location)
             chain.visit(current_url)
+            # As in the pinned aiohttp path, an out-of-scope hop is refused
+            # before it is requested (ticket 148).
+            if self.config.scope_predicate is not None:
+                self.config.scope_predicate.require(current_url, purpose="redirect")
         else:
             from curl_cffi.requests.exceptions import TooManyRedirects
 
@@ -1613,6 +1626,8 @@ class PlaywrightBackend(FetchBackend):
         self._tracked_browser_pids: set[int] = set()
         self._managed_obscura_proc: asyncio.subprocess.Process | None = None
         self._obscura_stderr: list[str] = []
+        # Optional per-navigation measurement hook (audit_render_probes.PageProbe).
+        self.page_probe: Any = None
 
     @staticmethod
     def _timeout_ms(seconds: float) -> int:
@@ -1640,11 +1655,7 @@ class PlaywrightBackend(FetchBackend):
         auth_netloc, auth_headers = "", {}
         if auth:
             auth_netloc = (auth.domain or urlparse(url).netloc).lower()
-            auth_headers = auth.auth_headers()
-            basic = auth.basic_credentials()
-            if basic:
-                encoded = base64.b64encode(":".join(basic).encode()).decode("ascii")
-                auth_headers["Authorization"] = f"Basic {encoded}"
+            auth_headers = _browser_auth_headers(auth)
 
         session = await context.new_cdp_session(page)
         chains: dict[str, tuple[_RedirectChain, dict[str, str], list[Cookie]]] = {}
@@ -1777,6 +1788,8 @@ class PlaywrightBackend(FetchBackend):
             proxy_setting = self._playwright_proxy_setting()
             if proxy_setting is not None:
                 context_kwargs["proxy"] = proxy_setting
+        if self.page_probe is not None:
+            context_kwargs.update(self.page_probe.context_options)
         # Auth and custom headers are applied per request by
         # _scope_browser_headers so they can be scoped (ticket 129).
         return context_kwargs
@@ -2034,6 +2047,8 @@ class PlaywrightBackend(FetchBackend):
                     launch_kwargs["channel"] = self.config.playwright_browser_channel
                 if self.config.playwright_executable_path:
                     launch_kwargs["executable_path"] = self.config.playwright_executable_path
+                if self.page_probe is not None:
+                    launch_kwargs["args"] = list(self.page_probe.launch_args)
                 self._browser = await self._playwright.chromium.launch(**launch_kwargs)
                 self._cdp_connected = False
                 self._persistent_context = False
@@ -2078,6 +2093,8 @@ class PlaywrightBackend(FetchBackend):
         page = None
         try:
             page = await context.new_page()
+            if self.page_probe is not None:
+                await self.page_probe.attach(page)
             observed: dict[tuple[str, str, str], BrowserRequestObservation] = {}
             request_keys: dict[int, tuple[str, str, str]] = {}
             if self.config.discover_render_urls:
@@ -2126,7 +2143,9 @@ class PlaywrightBackend(FetchBackend):
                 page.on("requestfinished", _on_request_finished)
                 page.on("requestfailed", _on_request_failed)
 
-            await self._scope_browser_headers(context, page, url)
+            # A probe re-navigates for each redirect hop; scope stays with its first URL.
+            first_url = (self.page_probe.first_url if self.page_probe is not None else None) or url
+            await self._scope_browser_headers(context, page, first_url)
 
             # Per-domain User-Agent override (ticket 080). The context carries the
             # default UA; a per-page extra header swaps the sent User-Agent for
@@ -2177,6 +2196,8 @@ class PlaywrightBackend(FetchBackend):
                     )
                 except Exception:
                     render_settled = False
+            if self.page_probe is not None:
+                await self.page_probe.collect(page)
             html = await asyncio.wait_for(page.content(), timeout=self.config.timeout_seconds + 1.0)
             raw_text = None
             raw_text_truncated = False

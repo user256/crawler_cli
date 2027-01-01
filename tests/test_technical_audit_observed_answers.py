@@ -225,7 +225,7 @@ CASES: dict[str, tuple[str, list[dict[str, object]], list[dict[str, object]]]] =
     "Q29": (
         "render-trace",
         [{**TRACE, "lcp_ms": 4000, "cls": 0.02, "inp_ms": 100}],
-        [{**TRACE, "lcp_ms": 1200, "cls": 0.02, "inp_ms": 100}],
+        [{**TRACE, "lcp_ms": 1200, "cls": 0.02, "inp_ms": 100, "images_total": 0}],
     ),
     "Q64": (
         "render-trace",

@@ -940,7 +940,9 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
     )
 
 
-def _probe_engine_config(args: argparse.Namespace, seed_origins: list[str], allowed_hosts: set[str]) -> CrawlConfig:
+def _probe_engine_config(
+    args: argparse.Namespace, seed_origins: list[str], allowed_hosts: set[str], scope_delegate: Any = None
+) -> CrawlConfig:
     """Guarded engine config for the live observation probes (ticket 427).
 
     Takes the same transport and identity options as ``crawl`` (``--http-backend``,
@@ -985,7 +987,7 @@ def _probe_engine_config(args: argparse.Namespace, seed_origins: list[str], allo
         max_response_bytes=MAX_RESPONSE_BYTES_DEFAULT,
         destination_guard="pinned" if backend == "aiohttp" else "resolver",
         challenge_escalate_to_browser=False,
-        scope_predicate=cast(Any, build_site_file_scope(seed_origins, allowed_hosts, None)),
+        scope_predicate=cast(Any, build_site_file_scope(seed_origins, allowed_hosts, scope_delegate)),
     )
 
 
@@ -3116,6 +3118,170 @@ def _run_technical_audit_questions(args: argparse.Namespace) -> int:
     return EXIT_SUCCESS
 
 
+_OBSERVATION_PROBE_FLAGS = (
+    "probe_hosts",
+    "probe_utility_paths",
+    "recheck_external_links",
+    "render_trace",
+    "mobile_render",
+)
+# Every observations flag that makes a request; the rest read stored data and files.
+_LIVE_PROBE_FLAGS = ("ai_governance", "probe_accept_language", *_OBSERVATION_PROBE_FLAGS)
+
+
+def _load_observation_probe_inputs(args: argparse.Namespace) -> dict[str, Any]:
+    """Read and check every operator input of the live probes before any store or network use."""
+    from .audit_probes import load_utility_policy, profile_hosts
+    from .authorisation import compile_scope_predicate, load_scope_manifest
+
+    manifest_path = getattr(args, "scope_manifest", None)
+    predicate = compile_scope_predicate(load_scope_manifest(manifest_path)) if manifest_path else None
+    profile_path = getattr(args, "site_profile", None)
+    profile = json.loads(Path(profile_path).read_text(encoding="utf-8")) if profile_path else None
+    if profile is not None and not isinstance(profile, dict):
+        raise ValueError("site profile must be a JSON object")
+    for name, flag in (("probe_hosts", "--probe-hosts"), ("recheck_external_links", "--recheck-external-links")):
+        if getattr(args, name, False) and predicate is None:
+            raise ValueError(f"{flag} requires --scope-manifest")
+    policy_path = getattr(args, "probe_utility_paths", None)
+    return {
+        "predicate": predicate,
+        "profile": profile,
+        "hosts": profile_hosts(profile) if getattr(args, "probe_hosts", False) else [],
+        "utility_policy": load_utility_policy(policy_path) if policy_path else [],
+    }
+
+
+async def _authorise_live_probes(args: argparse.Namespace, run_id: str, predicate: object) -> None:
+    """Refuse every live probe of a run crawled under an authorization scope unless a manifest is given.
+
+    One check for every flag in ``_LIVE_PROBE_FLAGS``, made before any probe starts.
+    """
+    if predicate is not None or not any(getattr(args, name, None) for name in _LIVE_PROBE_FLAGS):
+        return
+    store = _store_from_args(args)
+    try:
+        run_context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+    finally:
+        await store.close()
+    if run_context.get("authorization_scope_active") is True:
+        raise ValueError("this crawl run used an authorization scope; live probes require --scope-manifest")
+
+
+def _run_seed_origins(run_context: Mapping[str, object]) -> list[str]:
+    """The run's own seed origins, scheme and port included."""
+    seeds = run_context.get("seed_origins")
+    return [str(origin) for origin in seeds if origin] if isinstance(seeds, list) else []
+
+
+async def _collect_probe_observations(
+    args: argparse.Namespace,
+    store: Any,
+    reports: CrawlReports,
+    run_id: str,
+    inputs: dict[str, Any],
+) -> list[dict[str, object]]:
+    """Run the requested host, utility-path, external-link and browser probes (ticket 409)."""
+    import dataclasses
+
+    from . import audit_probes, audit_render_probes
+
+    run_context = await reports.technical_audit_context()
+    predicate = inputs["predicate"]
+    raw_seeds = run_context.get("seed_hosts")
+    seed_hosts = [str(host).lower() for host in raw_seeds if host] if isinstance(raw_seeds, list) else []
+    raw_allowed = run_context.get("declared_allowed_hosts")
+    allowed_hosts = {str(host).lower() for host in (raw_allowed if isinstance(raw_allowed, list) else []) if host}
+    allowed_hosts |= set(seed_hosts)
+    seed_origins = _run_seed_origins(run_context)
+    if not seed_origins:
+        raise ValueError("the run records no seed origins, so live probes have no origin to target")
+    # Seed-host probes keep the run's host boundary; the manifest can only narrow it.
+    config = _probe_engine_config(args, seed_origins, allowed_hosts, predicate)
+    collections: list[dict[str, object]] = []
+
+    async def with_engine(engine_config: CrawlConfig, collect: Any) -> None:
+        engine = CrawlEngine(engine_config)
+        try:
+            collections.append(await collect(engine))
+        finally:
+            await engine.close()
+
+    def scoped(hosts: list[str]) -> CrawlConfig:
+        # Off-site probes: the authorisation manifest is the boundary.
+        return dataclasses.replace(
+            config, same_host_only=False, allowed_hosts=hosts, scope_predicate=cast(Any, predicate)
+        )
+
+    if args.probe_hosts:
+        profile_canonical = str((inputs["profile"] or {}).get("canonical_host") or "")
+        main_host = urlsplit(profile_canonical).hostname or urlsplit(seed_origins[0]).hostname or ""
+        await with_engine(
+            scoped(list(inputs["hosts"])),
+            lambda engine: audit_probes.collect_host_probes(
+                engine, inputs["hosts"], main_host=main_host, predicate=predicate, max_hosts=args.probe_hosts_max
+            ),
+        )
+    if args.probe_utility_paths:
+        await with_engine(
+            config,
+            lambda engine: audit_probes.collect_utility_path_probes(
+                engine, inputs["utility_policy"], seed_origins=seed_origins, max_urls=args.utility_paths_max
+            ),
+        )
+    if args.recheck_external_links:
+        links = audit_probes.ExternalLinks({})
+        async for url, html in store.iter_run_html(run_id=run_id):
+            links.add_page(url, html, site_hosts=[*allowed_hosts, *(args.site_host or ())])
+        coverage = run_context.get("coverage")
+        counts = coverage if isinstance(coverage, dict) else {}
+        successful = int(counts.get("successful_html_count") or 0)
+        hosts = sorted({(urlsplit(origin).hostname or "") for origin in predicate.manifest.allowed_origins})
+        await with_engine(
+            scoped(hosts),
+            lambda engine: audit_probes.collect_external_link_rechecks(
+                engine,
+                links,
+                predicate=predicate,
+                max_targets=args.external_links_max,
+                pages_without_html=max(0, successful - links.page_count),
+            ),
+        )
+    if args.render_trace or args.mobile_render:
+        pages, eligible = audit_render_probes.select_render_pages(
+            await reports.current_site_join_inventory(),
+            inputs["profile"],
+            per_template=args.render_per_template,
+            max_pages=args.render_max_pages,
+        )
+        for mobile, wanted in ((False, args.render_trace), (True, args.mobile_render)):
+            if not wanted:
+                continue
+            probe = audit_render_probes.PageProbe(mobile=mobile)
+            width, height = audit_render_probes.MOBILE_VIEWPORT if mobile else (1366, 768)
+            browser_config = dataclasses.replace(
+                config,
+                backend="playwright",
+                user_agent=config.user_agent or "canonicalbot/0.1",
+                curl_impersonate="",
+                destination_guard="resolver",
+                max_concurrency=1,
+                capture_render_baseline=True,
+                collect_web_vitals=True,
+                playwright_viewport_width=width,
+                playwright_viewport_height=height,
+                playwright_network_idle_timeout_seconds=10.0,
+                playwright_executable_path=args.playwright_executable_path or "",
+            )
+            await with_engine(
+                browser_config,
+                lambda engine, probe=probe: audit_render_probes.collect_render_observations(
+                    engine, probe, pages, eligible_count=eligible, max_pages=args.render_max_pages
+                ),
+            )
+    return collections
+
+
 async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
     """Write a run-scoped observation bundle from stored HTML and other crawler_cli artifacts."""
     from .audit_html_signals import HTML_SIGNALS_VERSION, page_html_signals
@@ -3130,6 +3296,11 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
 
     run_id = args.crawl_run_id
     collections: list[dict[str, object]] = []
+    try:
+        probe_inputs = _load_observation_probe_inputs(args)
+    except (OSError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_VALIDATION
     try:
         for path in args.render_comparison or []:
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -3156,9 +3327,15 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_VALIDATION
 
-    if args.html_signals:
-        import asyncpg
+    import asyncpg
 
+    try:
+        await _authorise_live_probes(args, run_id, probe_inputs["predicate"])
+    except (OSError, ValueError, asyncpg.PostgresError) as exc:
+        print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+        return EXIT_VALIDATION
+
+    if args.html_signals:
         store = _store_from_args(args)
         try:
             reports = CrawlReports(store, run_id=run_id)
@@ -3180,8 +3357,6 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
         or getattr(args, "probe_accept_language", False)
         or getattr(args, "tls_probe", False)
     ):
-        import asyncpg
-
         from .audit_observation_adapters import (
             llms_txt_probe_by_host,
             locale_probe_records,
@@ -3204,14 +3379,18 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                 str(host).lower() for host in (raw_allowed if isinstance(raw_allowed, list) else []) if host
             }
             allowed_hosts |= {host.lower() for host in seed_hosts}
-            seed_origins = [f"https://{host}/" for host in seed_hosts]
+            seed_origins = _run_seed_origins(run_context)
             if (
                 getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False)
             ) and not seed_origins:
-                print("Error: the run records no seed hosts, so live probes have no origin to target", file=sys.stderr)
+                print(
+                    "Error: the run records no seed origins, so live probes have no origin to target", file=sys.stderr
+                )
                 return EXIT_VALIDATION
             if getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False):
-                probe_engine = CrawlEngine(_probe_engine_config(args, seed_origins, allowed_hosts))
+                probe_engine = CrawlEngine(
+                    _probe_engine_config(args, seed_origins, allowed_hosts, probe_inputs["predicate"])
+                )
             if getattr(args, "ai_governance", False):
                 assert probe_engine is not None
                 # Ticket 411: the cap selects a sample of the eligible seed
@@ -3326,6 +3505,18 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
         finally:
             if probe_engine is not None:
                 await probe_engine.close()
+            await store.close()
+
+    if any(getattr(args, name, None) for name in _OBSERVATION_PROBE_FLAGS):
+        store = _store_from_args(args)
+        try:
+            reports = CrawlReports(store, run_id=run_id)
+            run_id = await reports._run_id()
+            collections.extend(await _collect_probe_observations(args, store, reports, run_id, probe_inputs))
+        except (OSError, ValueError, asyncpg.PostgresError) as exc:
+            print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+            return EXIT_VALIDATION
+        finally:
             await store.close()
 
     if not collections:
@@ -5265,7 +5456,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--accept-language-max-hops", type=int, default=5, help="Redirect hops followed per Accept-Language probe."
     )
     probe_transport = observations_parser.add_argument_group(
-        "Live probe transport (--ai-governance, --probe-accept-language)",
+        "Live probe transport (all live probes; the browser probes use the User-Agent and delay only)",
         "Same transport and identity options as crawl, so a protected site is probed the way it was crawled.",
     )
     probe_transport.add_argument("--http-backend", choices=["aiohttp", "curl_cffi"], help="HTTP backend for probes")
@@ -5298,6 +5489,54 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="Minimum gap between probe requests (default 1.0; 0 disables the limiter).",
     )
+    live = observations_parser.add_argument_group(
+        "Host, path, link and browser probes",
+        "Each is opt-in and capped. Anything not answered is recorded as such and never counts as clean.",
+    )
+    live.add_argument(
+        "--scope-manifest",
+        help="crawler-cli/scope-manifest/1 authorisation. Required by --probe-hosts and "
+        "--recheck-external-links, and by any live probe when the crawl used one.",
+    )
+    live.add_argument("--site-profile", help="Site profile JSON (nonproduction_hosts, templates, canonical_host).")
+    live.add_argument(
+        "--probe-hosts",
+        action="store_true",
+        help="Request / on the site profile's nonproduction_hosts that the manifest authorises (host-probe).",
+    )
+    live.add_argument("--probe-hosts-max", type=int, default=10, help="Most profile hosts to probe (max 25).")
+    live.add_argument(
+        "--probe-utility-paths",
+        metavar="POLICY_JSON",
+        help='Approved path classes, {"protected": [...], "public-utility": [...]}, requested without '
+        "authentication (utility-path-probe).",
+    )
+    live.add_argument("--utility-paths-max", type=int, default=20, help="Most utility URLs to probe (max 100).")
+    live.add_argument(
+        "--recheck-external-links",
+        action="store_true",
+        help="Request the manifest-authorised external links found in stored HTML (external-link-recheck).",
+    )
+    live.add_argument("--external-links-max", type=int, default=25, help="Most external targets to request (max 25).")
+    live.add_argument(
+        "--render-trace",
+        action="store_true",
+        help="Desktop Playwright render of sampled pages. "
+        "A scope manifest governs the pages navigated to, including top-level redirects and script "
+        "navigations, not the subresources or iframes they load (as with crawl --js); the destination "
+        "guard applies to all of them.",
+    )
+    live.add_argument(
+        "--mobile-render",
+        action="store_true",
+        help="Mobile Playwright render of sampled pages. "
+        "A scope manifest governs the pages navigated to, including top-level redirects and script "
+        "navigations, not the subresources or iframes they load (as with crawl --js); the destination "
+        "guard applies to all of them.",
+    )
+    live.add_argument("--render-per-template", type=int, default=3, help="Pages rendered per template.")
+    live.add_argument("--render-max-pages", type=int, default=10, help="Most pages rendered per render kind (max 50).")
+    live.add_argument("--playwright-executable-path", help="Chromium binary for the render probes.")
     observations_parser.add_argument(
         "--tls-probe",
         action="store_true",
