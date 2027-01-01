@@ -20,6 +20,7 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.compare_renders import compare_rendered_result
 from crawler_cli.cookies import Cookie
 from crawler_cli.engine import CrawlEngine
+from crawler_cli.extract import extract_page_data
 from test_audit_probe_redirects import paths, scope, server
 
 
@@ -726,6 +727,63 @@ async def test_render_that_loses_a_resource_to_a_proxy_limit_is_untested(monkeyp
     assert (record["state"], record.get("reason")) == ("capped", "proxy_limit:body_size"), record
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [(), ("header",), ("cookie",), ("header", "cookie"), ("auth",)])
+async def test_playwright_keeps_repeated_header_lines(unused_tcp_port: int, options: tuple[str, ...]) -> None:
+    # Each option turns on the request interception of ticket 434 (ticket 433).
+    seen: dict[str, str] = {}
+
+    async def page(request: web.Request) -> web.Response:
+        seen.update({name.lower(): value for name, value in request.headers.items()})
+        response = web.Response(text="<html><body>x</body></html>", content_type="text/html")
+        response.headers.add("X-Robots-Tag", "foobot: index, noindex")
+        response.headers.add("X-Robots-Tag", "nofollow")
+        response.headers.add("Link", '<https://example.com/c>; rel="canonical"')
+        response.headers.add("Link", '<https://example.com/fr>; rel="alternate"; hreflang="fr"')
+        response.headers.add("Set-Cookie", "a=1")
+        response.headers.add("Set-Cookie", "b=2")
+        return response
+
+    app = web.Application()
+    app.router.add_get("/", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", unused_tcp_port).start()
+    config = CrawlConfig(
+        destination_guard="off",  # loopback fixture server
+        auth=AuthConfig(username="u", password="p", auth_type="basic", domain=f"127.0.0.1:{unused_tcp_port}")
+        if "auth" in options
+        else None,
+        request_headers={"X-Test": "1"} if "header" in options else {},
+        cookies={"k": "v"} if "cookie" in options else {},
+        playwright_executable_path=os.environ.get("CRAWLER_CLI_TEST_CHROMIUM_EXECUTABLE", ""),
+    )
+    backend = PlaywrightBackend(config)
+    try:
+        response = await backend.fetch(f"http://127.0.0.1:{unused_tcp_port}/")
+        jar = {cookie["name"]: cookie["value"] for cookie in await backend._context.cookies()}
+    finally:
+        await backend.close()
+        await runner.cleanup()
+
+    extracted = extract_page_data(response.text, response.url, response.headers)
+    assert {item.user_agent: item.directives for item in extracted.robots_directive_evidence} == {
+        "foobot": ["index", "noindex"],
+        "*": ["nofollow"],
+    }
+    assert extracted.canonical_evidence[0]["href"] == "https://example.com/c"
+    assert [link.hreflang for link in extracted.hreflang_links] == ["fr"]
+    assert response.headers["x-robots-tag"] == "foobot: index, noindex, nofollow"
+    assert "set-cookie" not in response.headers
+    # The intercepted request carried the options, and the response's cookies reached the jar.
+    assert (jar.get("a"), jar.get("b")) == ("1", "2")
+    assert ("x-test" in seen, "k=v" in seen.get("cookie", ""), "authorization" in seen) == (
+        "header" in options,
+        "cookie" in options,
+        "auth" in options,
+    )
+
+
 @pytest_asyncio.fixture
 async def redirect_site():
     """``/old`` -> ``/dir/new`` (setting a cookie) and ``/away`` -> another host."""
@@ -1223,3 +1281,30 @@ async def test_render_scopes_headers_and_cookies_like_a_js_crawl(
         assert seen[key]["user-agent"] == ("Seed/1" if key in follows else "Custom/1"), key
         assert not {"x-api-key", "authorization"} & set(seen[key]), key
         assert "flat" not in seen[key].get("cookie", ""), key
+
+
+@pytest.mark.asyncio
+async def test_render_follows_the_first_of_repeated_location_lines() -> None:
+    """Ticket 433: a repeated field reaching the probe is never read as one joined value."""
+    seen: list[str] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        seen.append(request.path)
+        if request.path != "/":
+            return web.Response(text="<main>landed</main>", content_type="text/html")
+        response = web.Response(status=302)
+        response.headers.add("Location", "/first")
+        response.headers.add("Location", "/second")
+        return response
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    try:
+        record = await _render_one(_render_engine(), f"http://127.0.0.1:{runner.addresses[0][1]}/", mobile=False)
+    finally:
+        await runner.cleanup()
+    assert record["state"] == "answered", record
+    assert "/first" in seen and "/second" not in seen and "/first, /second" not in seen

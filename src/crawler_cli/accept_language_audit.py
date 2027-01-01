@@ -26,6 +26,7 @@ from bs4 import BeautifulSoup
 from .challenge import detect_challenge
 from .hashing import simhash64
 from .redaction import redact_url_without_digest
+from .response_headers import header_lines
 
 
 # ``None`` means the header is omitted entirely, which is how search crawlers
@@ -335,7 +336,9 @@ def _hop_record(url: str, result: Any, location: str | None) -> dict[str, object
         "location": location,
         "vary": _header(result.headers, "vary"),
         "content_language": _header(result.headers, "content-language"),
-        "set_cookies": _set_cookie_summary(_header(result.headers, "set-cookie")),
+        "set_cookies": [
+            cookie for line in header_lines(result.headers, "set-cookie") for cookie in _set_cookie_summary(line)
+        ],
         "skip_reason": result.skip_reason,
         "challenge": _challenge_vendor(result),
         "retry_after": _header(result.headers, "retry-after"),
@@ -357,7 +360,7 @@ def _challenge_vendor(result: Any) -> str | None:
         return "cloudflare"
     status = result.status
     if status in _CHALLENGE_STATUSES:
-        return detect_challenge(status, dict(result.headers), getattr(result, "raw_html", None))
+        return detect_challenge(status, result.headers, getattr(result, "raw_html", None))
     return None
 
 

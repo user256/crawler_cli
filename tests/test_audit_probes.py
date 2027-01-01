@@ -27,13 +27,14 @@ from crawler_cli.audit_observations import (
     load_observation_bundle,
     new_bundle,
 )
-from crawler_cli import audit_render_probes
+from crawler_cli import audit_probes, audit_render_probes
 from crawler_cli.audit_probes import ExternalLinks, ProbeInputError
 from crawler_cli.audit_render_probes import PageProbe, select_render_pages
 from crawler_cli.backends import PlaywrightBackend
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.models import FetchResponse
+from crawler_cli.response_headers import ResponseHeaders
 from crawler_cli.technical_audit import build_technical_audit
 from crawler_cli.technical_audit_questions import answer_questions, load_question_registry
 from test_technical_audit_observed_answers import _context
@@ -743,3 +744,36 @@ def test_every_render_that_reaches_a_proxy_limit_is_capped() -> None:
         for _ in range(2):
             outcome = asyncio.run(audit_render_probes._render(None, probe, "https://example.com/"))
             assert outcome[:2] == ("capped", "proxy_limit:connections")
+
+
+@pytest.mark.parametrize(
+    ("lines", "noindex"),
+    [
+        (["foobot: noindex"], False),
+        (["foobot: none", "nofollow"], False),
+        (["foobot: nofollow", "noindex"], True),
+        (["googlebot: noindex"], True),
+        (["unavailable_after: Fri, 31-Dec-99 23:59:59 GMT", "none"], True),
+    ],
+)
+def test_repeated_x_robots_tag_lines_are_read_one_by_one(lines: list[str], noindex: bool) -> None:
+    result = SimpleNamespace(
+        headers=ResponseHeaders([("X-Robots-Tag", line) for line in lines]),
+        final_url="https://example.com/",
+        extracted=None,
+        content_type="application/pdf",
+        body_truncated=False,
+    )
+    assert audit_probes._noindex(result) is noindex
+
+
+def test_repeated_cache_control_lines_still_mark_an_api_response_uncacheable() -> None:
+    probe = audit_render_probes.PageProbe(mobile=False)
+    probe.on_response(
+        SimpleNamespace(
+            request=SimpleNamespace(resource_type="fetch"),
+            headers={"cache-control": "public, max-age=60\nno-store"},
+            url="https://example.com/api",
+        )
+    )
+    assert list(probe._uncacheable) == ["https://example.com/api"]

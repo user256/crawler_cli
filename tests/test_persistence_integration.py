@@ -34,6 +34,7 @@ from crawler_cli.intent_overlap import compute_exclusion
 from crawler_cli.persistence import AsyncpgStore, CRAWL_TABLES, SCHEMA_STATEMENTS
 from crawler_cli.reports import SNAPSHOT_OPTIONAL_COLUMNS, CrawlReports
 from crawler_cli.technical_audit_evidence import HEADING_LINK_XPATH_PATTERN
+from crawler_cli.transport_security import transport_security_report
 
 
 _DSN = os.environ.get("CRAWLER_CLI_TEST_DSN", "")
@@ -2540,6 +2541,81 @@ async def test_page_reports_skip_non_html_and_redirect_sources(store: AsyncpgSto
     assert await reports.pages_missing_analytics(vendor="ga4") == bare
     assert await reports.pages_missing_expected_id("G-ABC123") == bare
     assert "https://mixed.example/agents.md" not in {row["url"] for row in await reports.orphan_pages()}
+
+
+@pytest.mark.asyncio
+async def test_technical_audit_reads_comma_joined_headers_from_older_runs(store: AsyncpgStore) -> None:
+    """Ticket 433: curl_cffi runs stored a repeated header as one comma-joined value."""
+    run_id = "joined"
+    base = "https://joined.example"
+    await store.create_crawl_run(run_id, seed_urls=[f"{base}/"], config_hash="joined", config={})
+    responses = [
+        ("twice", {"content-type": "text/html, text/html"}),
+        ("mixed", {"content-type": "application/json, text/html; charset=utf-8"}),
+        ("empty", {"content-length": "0, 0"}),
+        ("json", {"content-type": "application/json, application/json"}),
+        ("conflicting-length", {"content-length": "0, 12"}),
+    ]
+    for path, headers in responses:
+        await store.persist(
+            CrawlResult(
+                requested_url=f"{base}/{path}",
+                final_url=f"{base}/{path}",
+                status=200,
+                headers=headers,
+                content_type=None,
+                fetch_backend="test",
+                extracted=None,
+                raw_html=None,
+            )
+        )
+    await store.update_crawl_run_status(run_id, "complete")
+
+    context = await CrawlReports(store, run_id=run_id).technical_audit_context()
+
+    assert context["unparsed_html_count"] == 3  # twice, mixed and conflicting-length
+
+
+@pytest.mark.asyncio
+async def test_repeated_headers_survive_the_persistence_round_trip(store: AsyncpgStore) -> None:
+    """Ticket 433: stored HSTS instances stay countable and conflicting headers stay visible."""
+    from crawler_cli.response_headers import ResponseHeaders
+
+    url = "https://repeat.example/"
+    headers = ResponseHeaders(
+        [
+            ("content-type", "text/html"),
+            ("content-length", "0"),
+            ("content-length", "12"),
+            ("strict-transport-security", "max-age=31536000"),
+            ("strict-transport-security", "max-age=0"),
+            ("link", f'<{url}>; rel="canonical"'),
+            ("link", f'<{url}other>; rel="canonical"'),
+        ]
+    )
+    await store.create_crawl_run("repeat", seed_urls=[url], config_hash="repeat", config={})
+    await store.persist(
+        CrawlResult(
+            requested_url=url,
+            final_url=url,
+            status=200,
+            headers=headers,
+            content_type="text/html",
+            fetch_backend="test",
+            extracted=extract_page_data("<html></html>", url, headers),
+            raw_html="<html></html>",
+        )
+    )
+    await store.update_crawl_run_status("repeat", "complete")
+
+    rows = await CrawlReports(store, run_id="repeat").https_response_headers()
+    host = transport_security_report(rows)[1]
+    assert (host["hsts"]["header_instances"], host["hsts"]["max_age"]) == (2, 31536000)
+    assert "multiple_sts_header_instances_first_used" in host["warnings"]
+    async with store.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT headers_json, canonical_evidence_json FROM page_run_snapshots")
+    assert json.loads(row["headers_json"])["content-length"] == "0, 12"
+    assert [item["href"] for item in json.loads(row["canonical_evidence_json"])] == [url, f"{url}other"]
 
 
 @pytest.mark.asyncio

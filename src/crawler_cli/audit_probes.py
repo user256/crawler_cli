@@ -33,7 +33,7 @@ from .destination_policy import (
     resolve_destination,
     select_permitted_address,
 )
-from .extract import extract_links
+from .extract import extract_links, extract_page_data
 from .redaction import redact_url_without_digest
 from .technical_audit_evidence import _profile_value
 
@@ -226,8 +226,8 @@ async def probe_same_host(engine: Any, url: str) -> Fetch:
 
 def _noindex(result: Any) -> bool | None:
     """Whether the response says noindex; None when that could not be read."""
-    header = (_header(result.headers, "x-robots-tag") or "").casefold()
-    if "noindex" in header or "none" in [part.strip() for part in header.split(",")]:
+    # Read as the crawler does: line by line, generic and Googlebot rules only (ticket 433).
+    if extract_page_data("", result.final_url, result.headers).x_robots_tag.noindex:
         return True
     extracted = result.extracted
     if extracted is not None:

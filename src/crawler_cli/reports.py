@@ -59,6 +59,9 @@ HTML_RESPONSE_SQL = (
 # outranks a missing answer from another.  Page content is persisted only on the
 # final URL's row (persistence.py, content_url_id), so a redirect row has no
 # evidence of its own to prefer.
+# Older curl_cffi runs stored a repeated header comma-joined (ticket 433), so any
+# HTML ``Content-Type`` value makes the body HTML, and ``Content-Length`` declares
+# it empty only if every value is 0.
 # OFFSET 0 stops PostgreSQL pulling a LATERAL subquery up into the outer query,
 # which re-parsed the headers at every use (51 s against 4.4 s at 300,000 URLs).
 EXTRACTION_ELIGIBILITY_SQL = """
@@ -74,15 +77,15 @@ EXTRACTION_ELIGIBILITY_SQL = """
                response.page AND s.final_status_code BETWEEN 200 AND 299 AS successful
         FROM page_run_snapshots s
         CROSS JOIN LATERAL (
-            SELECT lower(btrim(split_part(COALESCE((
+            SELECT lower(COALESCE((
                        SELECT h.value FROM jsonb_each_text(
                            CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
                        ) h WHERE lower(h.key) = 'content-type' LIMIT 1
-                   ), ''), ';', 1))) AS media_type,
+                   ), '')) AS content_type,
                    EXISTS (
                        SELECT 1 FROM jsonb_each_text(
                            CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
-                       ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
+                       ) h WHERE lower(h.key) = 'content-length' AND h.value ~ '^ *0( *, *0)* *$'
                    ) AS declared_empty
             OFFSET 0
         ) served
@@ -96,9 +99,9 @@ EXTRACTION_ELIGIBILITY_SQL = """
                    AND COALESCE(s.final_status_code, 0) NOT IN (204, 205)
                    AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
                    AND (
-                       served.media_type IN ('text/html', 'application/xhtml+xml')
+                       served.content_type ~ '(^|,) *(text/html|application/xhtml[+]xml) *($|;|,)'
                        OR (
-                           served.media_type = '' AND NOT served.declared_empty
+                           btrim(split_part(served.content_type, ';', 1)) = '' AND NOT served.declared_empty
                            AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
                        )
                    ) AS page

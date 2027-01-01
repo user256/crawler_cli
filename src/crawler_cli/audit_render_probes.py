@@ -48,6 +48,7 @@ from .audit_probes import (
 )
 from .hashing import main_content_text
 from .redaction import redact_url_without_digest
+from .response_headers import ResponseHeaders
 from .technical_audit_observed_answers import _path_family, _template_name
 
 MAX_RENDER_PAGES = 50
@@ -333,7 +334,8 @@ class PageProbe:
             except Exception:
                 await route.abort("failed")
                 return
-            location = response.headers.get("location")
+            # ``APIResponse.headers`` joins a repeated field, which is no URL to follow.
+            location = ResponseHeaders((item["name"], item["value"]) for item in response.headers_array).get("location")
             if response.status in _REDIRECTS and location:
                 # The browser would follow a 3xx without calling this handler again.
                 self.next_url = urljoin(str(request.url), location)

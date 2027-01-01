@@ -30,6 +30,7 @@ from .cookies import Cookie, build_scoped_cookie_header
 from .javascript_urls import _normalise_http_url
 from .models import BodyTruncationReason, BrowserRequestObservation, FetchResponse
 from .proxy_pool import ProxyPool
+from .response_headers import ResponseHeaders
 from .exposure_inventory import registrable_domain
 from .destination_policy import (
     DefaultDestinationPolicy,
@@ -865,6 +866,22 @@ async def _read_budgeted_body(
     return b"".join(chunks), wire_total, decoded_total, truncated, stop_reason
 
 
+_COOKIE_HEADERS = frozenset({"cookie", "set-cookie", "set-cookie2"})
+
+
+async def _playwright_response_headers(response: Any) -> ResponseHeaders:
+    """Headers with repeated fields intact and, like ``response.headers``, no cookies.
+
+    ``response.headers`` joins repeated ``Link`` fields with a newline and
+    loses ``X-Robots-Tag`` line boundaries; ``headers_array`` keeps both.
+    """
+    try:
+        pairs = [(item["name"], item["value"]) for item in await response.headers_array()]
+    except Exception:
+        pairs = list(response.headers.items())
+    return ResponseHeaders((name.lower(), value) for name, value in pairs if name.lower() not in _COOKIE_HEADERS)
+
+
 async def _playwright_redirect_chain(response: object) -> list[dict[str, object]]:
     """Reconstruct the redirect chain for a Playwright navigation (ticket 122).
 
@@ -1126,7 +1143,7 @@ class AiohttpBackend(FetchBackend):
             # Response headers are available here, before the body is read,
             # so this is a good proxy for time-to-first-byte.
             ttfb = time.monotonic() - started
-            header_map = dict(response.headers)
+            header_map = ResponseHeaders(response.headers.items())
             ct = header_map.get("Content-Type")
             cap = _response_cap(self.config)
             sniff = _sniffs(ct, cap)
@@ -1260,7 +1277,7 @@ class AiohttpBackend(FetchBackend):
                     else _basic_auth(self.config, url),
                 ) as response:
                     ttfb = time.monotonic() - started
-                    header_map = dict(response.headers)
+                    header_map = ResponseHeaders(response.headers.items())
                     ct = header_map.get("Content-Type")
                     body, wire_bytes, decoded_bytes, truncated, truncation_reason = await _read_budgeted_body(
                         response,
@@ -1460,7 +1477,7 @@ class CurlCffiBackend(FetchBackend):
         for _ in range(self._MAX_REDIRECTS + 1):
             response, request_proxy = await self._open(session, current_url, chain)
             location = (
-                next((str(v) for k, v in response.headers.items() if str(k).lower() == "location"), None)
+                ResponseHeaders(getattr(response.headers, "multi_items", response.headers.items)()).get("location")
                 if self.config.follow_redirects
                 else None
             )
@@ -1481,9 +1498,12 @@ class CurlCffiBackend(FetchBackend):
 
             raise TooManyRedirects(f"Too many redirects while fetching {url!r}")
         try:
-            header_map = dict(response.headers)
-            # curl_cffi lowercases header names.
-            ct = next((value for name, value in header_map.items() if name.lower() == "content-type"), None)
+            # ``multi_items`` keeps each field line; names are lowercased as ``dict()`` did.
+            raw = response.headers
+            header_map = ResponseHeaders(
+                ((k.lower(), v or "") for k, v in raw.multi_items()) if hasattr(raw, "multi_items") else raw.items()
+            )
+            ct = header_map.get("Content-Type")
             ttfb: float | None = None
             truncated = False
             chunks: list[bytes] = []
@@ -2264,7 +2284,7 @@ class PlaywrightBackend(FetchBackend):
                     render_image_capture["state"] = "partial"
                     render_image_capture["reason"] = "render_not_settled"
             elapsed = time.monotonic() - started
-            header_map = dict(response.headers) if response else {}
+            header_map = await _playwright_response_headers(response) if response else {}
             body = html.encode("utf-8")[: self.config.max_response_bytes]
             redirect_chain = await _playwright_redirect_chain(response)
             return FetchResponse(

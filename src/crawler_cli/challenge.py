@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+from .response_headers import header_lines
+
 ChallengeKind = Literal["cloudflare", "datadome", "perimeterx", "akamai", "imperva"]
 
 
@@ -33,6 +35,8 @@ def detect_challenge(
     legitimate forbidden) or a vendor cookie on an otherwise-real page.
     """
     h = _headers_lower(headers)
+    # Vendor cookies may be on any Set-Cookie line, not just the one in the dict.
+    h["set-cookie"] = "\n".join(header_lines(headers, "set-cookie"))
     text = body or ""
     lowered = text.lower()
 
