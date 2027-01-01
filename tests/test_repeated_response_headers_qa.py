@@ -105,7 +105,6 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/hop":
             self.send_response(301)
             self.send_header("location", "/page")
-            self.send_header("location", "/elsewhere")
             self.end_headers()
             return
         binary = self.path != "/page"
@@ -156,3 +155,36 @@ async def test_curl_cffi_still_reads_a_gzipped_sitemap_whole(site: str) -> None:
     finally:
         await backend.close()
     assert len(response.body) == 200_000
+
+
+class _Redirect:
+    """A curl_cffi response; newer libcurl refuses two ``Location`` lines on the wire."""
+
+    def __init__(self, status: int, headers: list[tuple[str, str]], url: str) -> None:
+        self.status_code, self.url = status, url
+        self.headers = dict(headers) if status == 200 else _Multi(headers)
+
+    async def aiter_content(self):
+        yield b""
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _Multi:
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        self.multi_items = lambda: pairs
+        self.items = lambda: [("location", ", ".join(value for _, value in pairs))]
+
+
+@pytest.mark.asyncio
+async def test_curl_cffi_follows_the_first_of_repeated_locations() -> None:
+    class _Session:
+        async def get(self, url: str, **kwargs: object) -> _Redirect:
+            if url.endswith("/hop"):
+                return _Redirect(301, [("location", "/page"), ("location", "/elsewhere")], url)
+            return _Redirect(200, [("content-type", "text/html")], url)
+
+    backend = CurlCffiBackend(CrawlConfig(backend="curl_cffi"))
+    backend._session = _Session()
+    assert (await backend.fetch(f"{_URL}hop")).url == f"{_URL}page"
