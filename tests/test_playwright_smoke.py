@@ -614,3 +614,51 @@ async def test_browser_configured_cookie_wins_over_the_sites_set_cookie(redirect
 
     assert seen["127.0.0.1", "/old"]["cookie"] == "hop=secret"
     assert seen["127.0.0.1", "/dir/new"]["cookie"] == "hop=secret"
+
+
+@pytest.mark.asyncio
+async def test_browser_sends_one_cookie_for_overlapping_scopes(redirect_site):
+    base, seen = redirect_site
+    await _browser_fetch(
+        f"{base}/dir/new",
+        scoped_cookies=[
+            Cookie(name="session", value="root", domain="127.0.0.1"),
+            Cookie(name="session", value="deep", domain="127.0.0.1", path="/dir"),
+        ],
+    )
+
+    assert seen["127.0.0.1", "/dir/new"]["cookie"] == "session=deep"
+
+
+@pytest.mark.asyncio
+async def test_browser_applies_a_domain_cookie_to_a_chain_that_started_without_one(unused_tcp_port):
+    """A subresource from a third origin redirects into the cookie's domain."""
+    seen: dict[str, str | None] = {}
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen[request.path] = request.headers.get("Cookie")
+        if request.path == "/start":
+            raise web.HTTPFound(f"http://localhost:{unused_tcp_port}/set")
+        if request.path == "/set":
+            response = web.HTTPFound("/end")
+            response.set_cookie("session", "expired")
+            raise response
+        image = f"<img src='http://127.0.0.2:{unused_tcp_port}/start'>" if request.path == "/page" else ""
+        return web.Response(text=f"<html><body>{image}ok</body></html>", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    for host in ("127.0.0.1", "127.0.0.2"):
+        await web.TCPSite(runner, host, unused_tcp_port).start()
+    try:
+        await _browser_fetch(
+            f"http://127.0.0.1:{unused_tcp_port}/page",
+            scoped_cookies=[Cookie(name="session", value="secret", domain="localhost")],
+        )
+    finally:
+        await runner.cleanup()
+
+    assert seen["/start"] is None
+    assert (seen["/set"], seen["/end"]) == ("session=secret", "session=secret")

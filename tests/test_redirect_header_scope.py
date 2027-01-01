@@ -393,3 +393,52 @@ async def test_configured_cookie_wins_over_the_sites_set_cookie(backend_name, do
     finally:
         await backend.close()
         await runner.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("cookies", "url", "expected"),
+    [
+        # The longest matching path, whatever the order.
+        ([("a", "root", "", "/"), ("a", "account", "", "/account")], "http://x.test/account/1", "account"),
+        ([("a", "account", "", "/account"), ("a", "root", "", "/")], "http://x.test/account", "account"),
+        ([("a", "root", "", "/"), ("a", "account", "", "/account")], "http://x.test/other", "root"),
+        # Then the most specific domain, then host-only over a domain cookie.
+        ([("a", "www", "www.x.test", "/"), ("a", "apex", ".x.test", "/")], "http://www.x.test/", "www"),
+        ([("a", "host", "x.test", "/"), ("a", "dot", ".x.test", "/")], "http://x.test/", "host"),
+        ([("a", "dot", ".x.test", "/"), ("a", "cli", "", "/")], "http://x.test/", "dot"),
+        # Then the one configured last.
+        ([("a", "first", "", "/"), ("a", "last", "", "/")], "http://x.test/", "last"),
+    ],
+)
+def test_one_configured_cookie_is_sent_per_name(cookies, url, expected):
+    config = CrawlConfig(scoped_cookies=[Cookie(name=n, value=v, domain=d, path=p) for n, v, d, p in cookies])
+    assert _guarded_request_headers(config, url, minimal=False)["Cookie"] == f"a={expected}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+async def test_overlapping_cookie_scopes_are_sent_once(backend_name):
+    seen: list[str] = []
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen[:] = request.headers.getall("Cookie", [])
+        return web.Response(text="ok", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    url = f"http://127.0.0.1:{runner.addresses[0][1]}/account"
+    config = _cli_config(url, "--http-backend", backend_name)
+    config.scoped_cookies = [
+        Cookie(name="session", value="root"),
+        Cookie(name="session", value="deep", path="/account"),
+    ]
+    backend = (AiohttpBackend if backend_name == "aiohttp" else CurlCffiBackend)(config)
+    try:
+        await backend.fetch(url)
+    finally:
+        await backend.close()
+        await runner.cleanup()
+    assert seen == ["session=deep"]

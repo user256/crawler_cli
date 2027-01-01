@@ -455,8 +455,11 @@ def build_technical_audit(
 
     # Segmentation counts come from one population: the saved responses that are
     # HTML by content type (reports.EXTRACTION_ELIGIBLE_JOINS).
+    # ``testable`` is false where the run never got an answer for the document.
     eligible_rows = [row for row in rows["indexability"] if row.get("needs_extraction") is not False]
-    indexability_rows = [row for row in eligible_rows if row.get("content_extracted") is True]
+    indexability_rows = [
+        row for row in eligible_rows if row.get("content_extracted") is True and row.get("testable") is not False
+    ]
     indexability_conflicts, indexability_unknown = _indexability_conflicts(indexability_rows)
     # Unreadable, unparsed and pre-content_extracted snapshots were not tested.
     indexability_tested = len(indexability_rows) - indexability_unknown
@@ -970,7 +973,7 @@ def _record_parity_coverage(
         excluded_count=len(eligible_rows) - tested,
     )
     # Header/HTML findings come from the same population as their coverage.
-    eligible_urls = {row.get("url") for row in eligible_rows}
+    eligible_urls = {row.get("url") for row in eligible_rows if row.get("testable") is not False}
     canonical = by_id["canonical-declarations"]
     canonical["parity_evidence"] = [
         row
@@ -979,7 +982,9 @@ def _record_parity_coverage(
     ]
     if all("html_stored" in row for row in eligible_rows):
         canonical.update(
-            parity_checked_count=sum(row["html_stored"] is True for row in eligible_rows),
+            parity_checked_count=sum(
+                row["html_stored"] is True and row.get("testable") is not False for row in eligible_rows
+            ),
             parity_eligible_count=len(eligible_rows),
         )
 

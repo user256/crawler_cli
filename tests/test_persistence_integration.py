@@ -2393,8 +2393,9 @@ async def test_indexability_report_marks_which_responses_need_parsing(store):
         "https://e.test/page": True,
         "https://e.test/unlabelled": True,
         "https://e.test/blank": False,
-        "https://e.test/unchanged": False,
+        "https://e.test/unchanged": True,
     }
+    assert rows["https://e.test/unchanged"]["testable"] is False
     assert rows["https://e.test/page"]["html_stored"] is True
 
 
@@ -2438,3 +2439,65 @@ async def test_indexability_report_counts_each_final_document_once(store):
     assert "failed" not in eligible and len(eligible & {"to-failed", "also-to-failed"}) == 1
     assert "broken" not in eligible and "to-broken" in eligible
     assert len(eligible & {"one-of-two", "two-of-two"}) == 1
+
+
+@pytest.mark.asyncio
+async def test_indexability_eligibility_by_final_document(store):
+    """One row per document: (final status, content type, content length) of each source."""
+    html, pdf, none = "text/html", "application/pdf", None
+    # name -> sources in the order persisted, then the (eligible, testable) of the document.
+    cases = {
+        "ok": ([(200, html, none)], (1, True)),
+        "unlabelled-ok": ([(200, none, none)], (1, True)),
+        "xhtml": ([(200, "application/xhtml+xml", none)], (1, True)),
+        "labelled-404": ([(404, html, none)], (1, True)),
+        "labelled-403": ([(403, html, none)], (1, True)),
+        "no-status": ([(None, none, none)], (1, False)),
+        "timeout": ([(0, none, none)], (1, False)),
+        "not-modified": ([(304, html, none)], (1, False)),
+        "request-timeout": ([(408, none, none)], (1, False)),
+        "rate-limited": ([(429, html, none)], (1, False)),
+        "server-error": ([(500, html, none)], (1, False)),
+        "unavailable-text": ([(503, "text/plain", none)], (1, False)),
+        "pdf": ([(200, pdf, none)], (0, None)),
+        "no-content": ([(204, html, none)], (0, None)),
+        "reset-content": ([(205, none, none)], (0, None)),
+        "declared-empty": ([(200, none, "0")], (0, None)),
+        "unfollowed-redirect": ([(301, html, none)], (0, None)),
+        "unlabelled-401": ([(401, none, none)], (0, None)),
+        "unlabelled-403": ([(403, none, none)], (0, None)),
+        "unlabelled-404": ([(404, none, none)], (0, None)),
+        "unlabelled-410": ([(410, none, none)], (0, None)),
+        "three-sources": ([(200, html, none)] * 3, (1, True)),
+        "three-timeouts": ([(0, none, none)] * 3, (1, False)),
+        "two-pdf": ([(200, pdf, none)] * 2, (0, None)),
+        "one-answer-among-timeouts": ([(0, none, none), (200, html, none), (503, none, none)], (1, True)),
+    }
+    run_id = "eligibility-table-run"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    body = "<html><body>ok</body></html>"
+    for name, (sources, _expected) in cases.items():
+        final = f"https://e.test/{name}/final"
+        for index, (status, content_type, length) in enumerate(sources):
+            headers = {"content-type": content_type} if content_type else {}
+            if length:
+                headers["content-length"] = length
+            # Distinct source URLs that all resolve to one final, with no content of their own.
+            requested = final if len(sources) == 1 else f"https://e.test/{name}/{index}"
+            await store.persist(
+                CrawlResult(
+                    requested_url=requested,
+                    final_url=final,
+                    status=status,
+                    headers=headers,
+                    content_type=content_type,
+                    fetch_backend="test",
+                    extracted=None,
+                    raw_html=body,
+                )
+            )
+
+    rows = await CrawlReports(store, run_id=run_id).indexability_reasons()
+    for name, (_sources, expected) in cases.items():
+        eligible = [row for row in rows if f"/{name}/" in row["url"] and row["needs_extraction"]]
+        assert (len(eligible), eligible[0]["testable"] if eligible else None) == expected, name

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 import pytest
 
 from crawler_cli.extract import extract_page_data
-from crawler_cli.reports import CrawlReports
+from crawler_cli.reports import EXTRACTION_ELIGIBILITY_SQL, CrawlReports, _stored_html_rows
 from crawler_cli.technical_audit import (
     TECHNICAL_AUDIT_CHECK_CONTRACT,
     audit_sheet_tables,
@@ -569,3 +569,65 @@ def test_header_html_parity_takes_findings_from_the_eligible_population():
 
     assert [row["url"] for row in answer["rows"]] == ["https://e.test/new"]
     assert answer["coverage"] == _coverage(1, 1, 1)
+
+
+def test_a_document_without_an_answer_keeps_parity_partial():
+    """99 clean pages and one timeout is not a complete, Healthy run."""
+    page = {"content_extracted": True, "directive_evidence": CLEAN, "html_stored": True, "testable": True}
+    rows = [{**page, "url": f"https://e.test/{index}"} for index in range(99)]
+    rows.append(
+        {
+            "url": "https://e.test/timeout",
+            "content_extracted": False,
+            "directive_evidence": None,
+            "html_stored": False,
+            "needs_extraction": True,
+            "testable": False,
+        }
+    )
+    # A labelled 503 page was parsed, but it is not the document.
+    rows.append({**page, "url": "https://e.test/unavailable", "testable": False})
+    audit = build_technical_audit(
+        crawl_run_id="run-1",
+        reports={
+            "indexability": rows,
+            "stored-html": [{"url": "https://e.test/unavailable", "kind": "html-header-canonical-mismatch"}],
+        },
+        run_context={"completion_state": "complete", "parsed_html_count": 100, "stored_html_count": 100},
+    )
+    answer, _tickets = _parity(audit)
+
+    assert (answer["answer"], answer["status"], answer["affected_count"]) == ("No (partial)", "Needs validation", 0)
+    assert answer["coverage"] == _coverage(99, 99, 101)
+    assert _segmentation(audit)["coverage_state"] == "partial"
+
+
+@pytest.mark.parametrize(
+    ("html_href", "header", "base", "mismatched"),
+    [
+        # Resolved against the source /old/a, this would look like a mismatch.
+        ("page", "https://e.test/new/page", "", False),
+        # Resolved against the source, this real mismatch would be hidden.
+        ("page", "https://e.test/old/page", "", True),
+        # A relative Link header is relative to the response too.
+        ("https://e.test/new/page", "page", "", False),
+        ("page", "https://e.test/base/page", '<base href="/base/">', False),
+        ("page", "https://e.test/new/page", '<base href="/base/">', True),
+    ],
+    ids=["false-mismatch", "hidden-mismatch", "relative-header", "base-href", "base-href-mismatch"],
+)
+def test_canonicals_resolve_against_the_url_that_answered(html_href, header, base, mismatched):
+    html = f'<html lang="en"><head>{base}<link rel="canonical" href="{html_href}"></head></html>'
+    state = {
+        "final_url": "https://e.test/new/b",
+        "headers_json": json.dumps({"link": f'<{header}>; rel="canonical"'}),
+    }
+    rows = _stored_html_rows("https://e.test/old/a", html, state)
+    assert ("html-header-canonical-mismatch" in {row["kind"] for row in rows}) is mismatched
+
+
+def test_eligibility_subqueries_are_not_pulled_up():
+    """Each LATERAL subquery ends in OFFSET 0, or PostgreSQL re-parses headers per use."""
+    names = re.findall(r"OFFSET 0\s*\)\s*(\w+)", EXTRACTION_ELIGIBILITY_SQL)
+    assert names == ["served", "outcome", "response"]
+    assert EXTRACTION_ELIGIBILITY_SQL.count("CROSS JOIN LATERAL") == len(names)

@@ -216,6 +216,22 @@ def build_cookie_header(cookies: dict[str, str]) -> str:
     return "; ".join(f"{name}={value}" for name, value in cookies.items())
 
 
+def _specificity(cookie: Cookie) -> tuple[int, int, bool]:
+    """Longest path, then longest domain, then host-only (no leading dot) over a domain cookie."""
+    domain = cookie.domain.lstrip(".")
+    return len(cookie.path or "/"), len(domain), bool(domain) and not cookie.domain.startswith(".")
+
+
+def select_cookies(cookies: list[Cookie], url: str) -> list[Cookie]:
+    """One matching cookie per name: the most specific, else the last configured."""
+    chosen: dict[str, Cookie] = {}
+    for cookie in cookies_for_url(cookies, url):
+        held = chosen.get(cookie.name)
+        if held is None or _specificity(cookie) >= _specificity(held):
+            chosen[cookie.name] = cookie
+    return list(chosen.values())
+
+
 def build_scoped_cookie_header(cookies: list[Cookie], url: str) -> str:
     """Render the ``Cookie`` header for *url* from scoped cookies."""
-    return "; ".join(f"{c.name}={c.value}" for c in cookies_for_url(cookies, url))
+    return "; ".join(f"{c.name}={c.value}" for c in select_cookies(cookies, url))

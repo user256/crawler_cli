@@ -43,19 +43,28 @@ HTML_RESPONSE_SQL = (
     "NOT EXISTS (SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{}'::jsonb)) header "
     "WHERE lower(header.key) = 'content-type' AND header.value !~* 'html')"
 )
-# Which snapshots of run $1 are HTML documents that need parsing, by response
-# content type (the definition of ticket 430's crawl-coverage counts).  Join on
-# url_id.  Each final document counts once: its own snapshot when that holds a
-# 2xx HTML response, else a redirected row that does.
+# Which snapshots of run $1 are the HTML documents the run set out to parse,
+# judged by response content type.  Join on url_id.  Snapshots are grouped by
+# final document, and each document is counted at most once:
+#   * with a 2xx HTML response: once, through its best row;
+#   * else with no answer at all (no status, 304, 408, 429, 5xx): once, and
+#     ``testable`` is false, so coverage stays partial;
+#   * else once for a labelled HTML error page, and not at all for a definite
+#     answer that is not a page (other type, 204/205, redirect, declared empty,
+#     unlabelled 401/403/404/410).
+# OFFSET 0 stops PostgreSQL pulling a LATERAL subquery up into the outer query,
+# which re-parsed the headers at every use (51 s against 4.4 s at 300,000 URLs).
 EXTRACTION_ELIGIBILITY_SQL = """
     SELECT url_id,
-           html AND ROW_NUMBER() OVER (
+           (page OR NOT answered) AND ROW_NUMBER() OVER (
                PARTITION BY document_id
-               ORDER BY html DESC, successful DESC, (url_id = document_id) DESC, url_id
-           ) = 1 AS needs_extraction
+               ORDER BY successful DESC, page DESC, answered DESC, (url_id = document_id) DESC, url_id
+           ) = 1 AS needs_extraction,
+           page AS testable
     FROM (
-        SELECT s.url_id, COALESCE(s.final_url_id, s.url_id) AS document_id, response.html,
-               response.html AND s.final_status_code BETWEEN 200 AND 299 AS successful
+        SELECT s.url_id, COALESCE(s.final_url_id, s.url_id) AS document_id,
+               outcome.answered, response.page,
+               response.page AND s.final_status_code BETWEEN 200 AND 299 AS successful
         FROM page_run_snapshots s
         CROSS JOIN LATERAL (
             SELECT lower(btrim(split_part(COALESCE((
@@ -68,11 +77,18 @@ EXTRACTION_ELIGIBILITY_SQL = """
                            CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
                        ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
                    ) AS declared_empty
+            OFFSET 0
         ) served
-        -- An unlabelled body may be HTML unless its status is an answer in itself.
         CROSS JOIN LATERAL (
             SELECT COALESCE(s.final_status_code, 0) >= 200
-                   AND s.final_status_code NOT IN (204, 205, 304)
+                   AND COALESCE(s.final_status_code, 0) NOT IN (304, 408, 429)
+                   AND COALESCE(s.final_status_code, 0) NOT BETWEEN 500 AND 599 AS answered
+            OFFSET 0
+        ) outcome
+        -- An unlabelled body may be HTML unless its status is an answer in itself.
+        CROSS JOIN LATERAL (
+            SELECT outcome.answered
+                   AND COALESCE(s.final_status_code, 0) NOT IN (204, 205)
                    AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
                    AND (
                        served.media_type IN ('text/html', 'application/xhtml+xml')
@@ -80,7 +96,8 @@ EXTRACTION_ELIGIBILITY_SQL = """
                            served.media_type = '' AND NOT served.declared_empty
                            AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
                        )
-                   ) AS html
+                   ) AS page
+            OFFSET 0
         ) response
         WHERE s.run_id = $1
     ) candidate
@@ -200,7 +217,9 @@ def _is_homepage_variant(url: str, homepage: str) -> bool:
 
 def _stored_html_rows(url: str, html: str, state: dict[str, object]) -> list[dict[str, object]]:
     headers = _header_map(state.get("headers_json"))
-    header_canonicals = [urljoin(url, target) for target in _link_canonicals(headers)]
+    # A relative canonical is relative to the response that carried it.
+    response_url = str(state.get("final_url") or url)
+    header_canonicals = [urljoin(response_url, target) for target in _link_canonicals(headers)]
     context = {"overall_indexable": state.get("overall_indexable"), "final_status_code": state.get("final_status_code")}
     rows: list[dict[str, object]] = []
     for finding in inspect_stored_html(url, html):
@@ -208,10 +227,10 @@ def _stored_html_rows(url: str, html: str, state: dict[str, object]) -> list[dic
         if finding["kind"] == "missing-canonical" and header_canonicals:
             continue
         rows.append({**finding, **context})
-    html_canonicals = canonical_targets(url, html)
-    parsed = urlparse(url)
+    html_canonicals = canonical_targets(response_url, html)
+    parsed = urlparse(response_url)
     homepage = f"{parsed.scheme}://{parsed.netloc}/"
-    if not _is_homepage_variant(url, homepage):
+    if not _is_homepage_variant(response_url, homepage):
         for canonical in dict.fromkeys([*html_canonicals, *header_canonicals]):
             if urls_match(canonical, homepage):
                 rows.append({"url": url, "kind": "canonical-to-homepage", "canonical": canonical, **context})
@@ -813,13 +832,13 @@ class CrawlReports:
             SELECT u.url, s.html_meta_allows, s.http_header_allows, s.overall_indexable,
                    {extraction_field} AS content_extracted,
                    {evidence_field} AS directive_evidence,
-                   parse.needs_extraction, s.html_compressed IS NOT NULL AS html_stored
+                   parse.needs_extraction, parse.testable, s.html_compressed IS NOT NULL AS html_stored
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             JOIN ({EXTRACTION_ELIGIBILITY_SQL}) parse ON parse.url_id = s.url_id
             WHERE s.run_id = $1
               -- Indexability is a page question: leave images and other
-              -- non-HTML responses out (B5).
-              AND {HTML_RESPONSE_SQL}
+              -- non-HTML responses out (B5), unless the run still owes an answer.
+              AND ({HTML_RESPONSE_SQL} OR parse.needs_extraction)
             ORDER BY u.url
             """,
             run_id,

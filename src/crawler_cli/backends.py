@@ -1578,32 +1578,34 @@ class PlaywrightBackend(FetchBackend):
                 auth_headers["Authorization"] = f"Basic {encoded}"
 
         session = await context.new_cdp_session(page)
-        chains: dict[str, tuple[_RedirectChain, dict[str, str], list[Cookie]] | None] = {}
+        chains: dict[str, tuple[_RedirectChain, dict[str, str], list[Cookie]]] = {}
         policy = self._destination_policy()
 
         def decide(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             request = event["request"]
             target = request["url"]
             previous = event.get("redirectedRequestId")
-            if previous:
-                entry = chains.get(previous)
-                if entry:
-                    entry[0].visit(target)
+            entry = chains.get(previous) if previous else None
+            if entry:
+                entry[0].visit(target)
             else:
                 crawled = _origin(target) == _origin(url)
                 send = dict(configured) if crawled else {}
                 if auth and urlparse(target).netloc.lower() == auth_netloc:
                     _override_headers(send, auth_headers)
-                cookies = configured_cookies if crawled else domain_cookies
-                wanted = send or (crawled and cookies) or any(cookie.matches(target) for cookie in cookies)
-                entry = (_RedirectChain(target), send, cookies) if wanted else None
+                # Cookies with a domain are matched again at every hop, so a
+                # chain that starts elsewhere still gets them; domainless ones
+                # only start from the crawled origin.
+                entry = (_RedirectChain(target), send, configured_cookies if crawled else domain_cookies)
             chains[event["requestId"]] = entry
             params: dict[str, Any] = {"requestId": event["requestId"]}
             # The guard's context route never sees a redirect hop; this does.
             if policy is not None and _browser_request_denied(target, policy):
                 return "Fetch.failRequest", {**params, "errorReason": "BlockedByClient"}
-            if entry:
-                chain, send, cookies = entry
+            chain, send, cookies = entry
+            allowed_cookies = [cookie for cookie in cookies if cookie.domain or chain.custom_allowed]
+            cookie_header = build_scoped_cookie_header(allowed_cookies, target)
+            if send or cookie_header:
                 replaced = {name.lower() for name in send} - {"cookie"}
                 headers = _without_headers(request["headers"], replaced)
                 extra = []
@@ -1621,8 +1623,7 @@ class PlaywrightBackend(FetchBackend):
                         extra.append(value)
                     else:
                         _override_headers(headers, {name: value})
-                allowed_cookies = [cookie for cookie in cookies if cookie.domain or chain.custom_allowed]
-                extra.append(build_scoped_cookie_header(allowed_cookies, target))
+                extra.append(cookie_header)
                 # An overridden Cookie replaces the jar's, so keep what Chromium put there.
                 jar = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
                 merged = _merge_cookie_header(jar, "; ".join(filter(None, extra)))
