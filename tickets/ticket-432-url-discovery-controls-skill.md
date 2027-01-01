@@ -63,7 +63,8 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
       syntax (comma-joined values that cannot be settled are reported unknown; the package parser is ticket
       433), and pre-render `nofollow` on an HTTP crawl's rendered page is unknown. Tests added. Offline rerun
       on the saved uisge run: no figure changed. Awaiting re-review.
-- [ ] Merged, and linked with `link-skill` from the master checkout.
+- [x] Round 7, Codex (GPT): PASS WITH NITS. The nit was fixed before merge.
+- [x] Merged in [PR #121](https://github.com/user256/crawler_cli/pull/121), and linked with `link-skill` from the master checkout.
 
 ## Run on uisgebeatha.co.uk
 

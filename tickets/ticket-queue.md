@@ -6,7 +6,7 @@ Ticket files remain the source of truth for scope and DoD.
 
 ### Ticket numbers (reconciled 2027-01-01 against `origin/master` `304e085`)
 
-**Next free ticket number: 437.** Do not reuse 110.
+**Next free ticket number: 438.** Do not reuse 110.
 
 These numbers name two different tickets. Files are not renamed or renumbered,
 because commits, code comments and docs refer to them; cite the file name.
@@ -822,11 +822,12 @@ reuses either range. Both sets of duplicate-numbered files are kept (see the tab
 
 ### Skills (2026-11-30)
 
-- `432` `done` [URL discovery controls skill](./ticket-432-url-discovery-controls-skill.md) — **P2.** Merged in [PR #121](https://github.com/user256/crawler_cli/pull/121). The ticket records no passing QA round after round 6.
+- `432` `done` [URL discovery controls skill](./ticket-432-url-discovery-controls-skill.md) — **P2.** Merged in [PR #121](https://github.com/user256/crawler_cli/pull/121). Round 7 (Codex): PASS WITH NITS; the nit was fixed before merge.
 
 ### Release 0.4.0 preparation (2027-01-01)
 
 - `433` `done` [Repeated response headers lose values](./ticket-433-repeated-response-headers.md) — **P1.** Merged in [PR #141](https://github.com/user256/crawler_cli/pull/141).
 - `434` `proposed` [compare-urls and sitemap generation ignore HTTP Link rel=canonical](./ticket-434-link-header-canonical-ignored.md) — **P2.**
-- `435` `proposed` [Destination guard gaps: curl_cffi and browser redirect hops](./ticket-435-destination-guard-gaps.md) — **P2 (security).**
+- `435` `proposed` [Redirect-time address and scope checks are incomplete](./ticket-435-destination-guard-gaps.md) — **P2 (security).**
 - `436` `proposed` [Small request-identity gaps](./ticket-436-request-identity-gaps.md) — **P3.**
+- `437` `proposed` [robots.txt requests carry custom headers, cookies and credentials](./ticket-437-robots-requests-carry-credentials.md) — **P1 (security).**
