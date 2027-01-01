@@ -197,7 +197,9 @@ class _LocalPolicy:
 @pytest.mark.parametrize("target", ["www.site.test", "other.test"])
 async def test_guarded_redirect_keeps_library_credentials_on_the_exact_origin(server, target):
     port, seen = server
-    config = CrawlConfig(portal_connection_policy=_LocalPolicy(), request_headers=dict(CREDENTIALS))
+    config = CrawlConfig(
+        portal_connection_policy=_LocalPolicy(), challenge_escalate_to_browser=False, request_headers=dict(CREDENTIALS)
+    )
     await AiohttpBackend(config).fetch_for_purpose(f"http://site.test:{port}/?to={target}", "page")
     assert set(CREDENTIALS) <= set(seen.raw["site.test"])
     assert not set(CREDENTIALS) & set(seen.raw[target])
