@@ -55,7 +55,9 @@ def test_parse_sitemap_txt():
     ]
 
 
-@pytest.mark.parametrize("body", [b"<html><body>challenge</body></html>", b"<urlset><url><loc>https://example.com/</loc></url></urlset>"])
+@pytest.mark.parametrize(
+    "body", [b"<html><body>challenge</body></html>", b"<urlset><url><loc>https://example.com/</loc></url></urlset>"]
+)
 def test_xml_sitemap_rejects_unrecognized_roots_and_namespaces(body):
     with pytest.raises(ValueError):
         SitemapParser().parse("https://example.com/sitemap.xml", body, "text/xml")
@@ -66,11 +68,14 @@ def test_text_sitemap_rejects_unrecognized_lines():
         SitemapParser().parse("https://example.com/sitemap.txt", b"<html>interstitial</html>", "text/plain")
 
 
-@pytest.mark.parametrize("body", [
-    b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url/></urlset>',
-    b'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap/></sitemapindex>',
-    b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><unexpected/></urlset>',
-])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url/></urlset>',
+        b'<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><sitemap/></sitemapindex>',
+        b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><unexpected/></urlset>',
+    ],
+)
 def test_xml_sitemap_rejects_entries_without_locations(body):
     with pytest.raises(ValueError):
         SitemapParser().parse("https://example.com/sitemap.xml", body, "application/xml")

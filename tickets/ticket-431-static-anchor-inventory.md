@@ -26,3 +26,13 @@ independent approval is claimed. The `/3` artifact is incompatible with the
 currently pinned `/2` Portal worker until explicitly adapted and released.
 Trusted run provenance, current-master integration, worker compatibility and
 end-to-end acceptance remain outstanding.
+
+2026-12-10: Claude found that URL resolution can erase a bare empty query that
+Portal identity treats as distinct. The draft marks ambiguous anchors, document
+URLs and base URLs partial, including control-character variants, instead of
+claiming a complete inventory. Claude static re-review passed after fixes. A
+local real-CLI crawl produced an actual /3 artifact that the staged Portal
+translator kept partial; the existing /2 worker rejected that same artifact,
+and the crawler exited nonzero. This cross-repository test is opt-in via
+MM_PORTAL_WORKTREE; it is not a released producer, worker integration, trusted
+seal or readiness-signing test. Main-branch reconciliation and final QA remain.
