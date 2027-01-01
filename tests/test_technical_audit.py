@@ -351,7 +351,7 @@ def test_boolean_only_rows_without_an_extraction_flag_are_unavailable(extracted)
 
 
 def test_agent_specific_contradiction_is_scoped_in_the_check_ticket_and_answer():
-    evidence = _declared('<meta name="googlebot" content="index, noindex">')
+    evidence = _declared('<meta name="googlebot" content="index">', "googlebot: noindex")
     audit = _indexability_audit(evidence)
     audit["source_coverage"]["stored-html"]["available"] = True
     assert _segmentation(audit)["evidence"][0]["crawler_scope"] == "googlebot only"
@@ -371,6 +371,51 @@ def test_agent_specific_contradiction_is_scoped_in_the_check_ticket_and_answer()
     assert "googlebot only: 1" in " ".join(answers[0]["notes"])
     [row] = question_ticket_rows(audit, registry, answers, language)
     assert "Crawlers affected (pages): googlebot only: 1." in row["Description"]
+
+
+def _header_html_answer(audit):
+    audit["source_coverage"]["stored-html"]["available"] = True
+    registry = load_question_registry()
+    question = next(item for item in registry["questions"] if item["id"] == "Q94")
+    return answer_questions(audit, {**registry, "questions": [question]})[0]
+
+
+def test_header_versus_html_question_ignores_same_channel_contradictions():
+    same_meta = _declared('<meta name="robots" content="index, noindex">')
+    same_header = _declared("<html></html>", "index, noindex")
+    audit = _indexability_audit(same_meta, same_header)
+    assert _segmentation(audit)["row_count"] == 2
+    assert _header_html_answer(audit)["affected_count"] == 0
+
+    mixed = _declared('<meta name="robots" content="index, noindex">', "noindex")
+    [row] = _header_html_answer(_indexability_audit(mixed))["rows"]
+    assert [conflict["channels"] for conflict in row["conflicts"]] == [["html_meta", "http_header"]]
+
+
+@pytest.mark.parametrize(
+    ("agent", "engines", "google"),
+    [("bingbot", "Bing", False), ("googlebot", "Google", True), ("robots", "search engines", True)],
+)
+def test_conflict_ticket_warns_only_about_the_affected_engines(agent, engines, google):
+    audit = _indexability_audit(_declared(f'<meta name="{agent}" content="index, noindex">'))
+    [ticket] = [
+        row
+        for row in build_ticket_register(audit, load_ticket_language())
+        if row["Label"] == "Conflicting indexability directives"
+    ]
+    assert f"silently excluded by {engines}." in ticket["Description"]
+    assert ("google" in json.dumps(ticket).lower()) is google
+
+
+def test_bingbot_only_header_versus_html_ticket_does_not_mention_google():
+    audit = _indexability_audit(_declared('<meta name="bingbot" content="index">', "bingbot: noindex"))
+    audit["source_coverage"]["stored-html"]["available"] = True
+    registry = load_question_registry()
+    question = next(item for item in registry["questions"] if item["id"] == "Q94")
+    selected = {**registry, "questions": [question]}
+    rows = question_ticket_rows(audit, selected, answer_questions(audit, selected), load_ticket_language())
+    assert len(rows) == 1
+    assert "google" not in json.dumps(rows).lower()
 
 
 def test_a_conflict_beside_unknown_pages_is_reported_as_partial_coverage():

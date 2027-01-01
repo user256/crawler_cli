@@ -452,6 +452,22 @@ def _missing_indexable_canonical(audit: Json, question: Json, profile: Json | No
     return _within_indexable_pages(audit, evidence)
 
 
+def _cross_channel_rows(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Keep only contradictions between the HTTP header and the HTML meta tag."""
+    kept: list[dict[str, object]] = []
+    for row in rows:
+        found = row.get("conflicts")
+        conflicts = [
+            conflict
+            for conflict in (found if isinstance(found, list) else [])
+            if {"html_meta", "http_header"} <= set(conflict["channels"])
+        ]
+        if conflicts:
+            scopes = sorted({str(conflict["crawler_scope"]) for conflict in conflicts})
+            kept.append({**row, "crawler_scope": ", ".join(scopes), "conflicts": conflicts})
+    return kept
+
+
 def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Evidence:
     """Robots header/meta conflicts plus Link-header/HTML canonical conflicts."""
     coverage = audit.get("source_coverage")
@@ -466,9 +482,12 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
     canonical = _check_kinds("canonical-declarations", "html-header-canonical-mismatch")(audit, question, profile)
     if not robots.available or not canonical.available:
         return Evidence(available=False, note=robots.note or canonical.note)
-    scopes = crawler_scope_summary(robots.rows)
+    # This question is header versus HTML; contradictions within one channel
+    # stay in the segmentation check.
+    robots_rows = _cross_channel_rows(robots.rows)
+    scopes = crawler_scope_summary(robots_rows)
     return Evidence(
-        rows=[*robots.rows, *canonical.rows],
+        rows=[*robots_rows, *canonical.rows],
         note=f"Robots conflicts by crawler scope (pages): {scopes}." if scopes else "",
         denominator=robots.denominator,
         coverage_complete=robots.coverage_complete and canonical.coverage_complete,

@@ -160,9 +160,36 @@ def _placeholders(audit: Mapping[str, object], check: Mapping[str, object], evid
         "unit": _unit_for(check),
         "sample_urls": "\n".join(_sample_urls(evidence)),
         "crawler_scope": crawler_scope_summary(evidence),
+        **_conflict_consequence(evidence),
         "evidence_tab": str(check.get("detail_sheet", "Evidence")),
         "missing_evidence": str(check.get("required_evidence", "")),
         "qualification": str(check.get("qualification") or ""),
+    }
+
+
+_ENGINE_NAMES = {"googlebot": "Google", "bingbot": "Bing"}
+
+
+def _conflict_consequence(evidence: object) -> dict[str, str]:
+    """Name only the search engines the affected declarations apply to."""
+    rows = evidence if isinstance(evidence, list) else []
+    scopes = {
+        scope
+        for row in rows
+        if isinstance(row, Mapping)
+        for scope in str(row.get("crawler_scope") or "").split(", ")
+        if scope
+    }
+    agents = sorted(scope.removesuffix(" only") for scope in scopes if scope != "all crawlers")
+    if "all crawlers" in scopes or not agents:
+        engines, google = "search engines", True
+    else:
+        engines = " and ".join(dict.fromkeys(_ENGINE_NAMES.get(agent.split("-")[0], agent) for agent in agents))
+        google = any(agent.startswith("googlebot") for agent in agents)
+    reference = "https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag"
+    return {
+        "affected_engines": engines,
+        "robots_reference": f"Reference: {reference}" if google else "",
     }
 
 

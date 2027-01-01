@@ -261,11 +261,11 @@
       "classification": "Error",
       "priority": "High",
       "label": "Conflicting indexability directives",
-      "description": "{affected_count} of {denominator} pages in run {run_id} send contradictory indexing signals: their HTML meta robots and/or X-Robots-Tag declarations say both index and noindex. Crawlers affected (pages): {crawler_scope}. Google resolves conflicts by taking the most restrictive directive, so pages the team expects to rank may be silently excluded.\n\nSee the {evidence_tab} tab for each URL with both directives and the indexability outcome.\n\nExamples:\n{sample_urls}",
-      "suggested_solution": "Decide the intended state for each affected template and set it in exactly one place (HTML meta robots or HTTP header, not both). Remove noindex from pages that should rank; remove noindexed pages from sitemaps and hreflang sets if the noindex is intentional.",
+      "description": "{affected_count} of {denominator} pages in run {run_id} send contradictory indexing signals: their HTML meta robots and/or X-Robots-Tag declarations say both index and noindex. Crawlers affected (pages): {crawler_scope}. The most restrictive directive applies, so pages the team expects to rank may be silently excluded by {affected_engines}.\n\nSee the {evidence_tab} tab for each URL with both directives and the indexability outcome.\n\nExamples:\n{sample_urls}",
+      "suggested_solution": "Decide the intended state for each affected template and declare it once for each crawler (one HTML meta robots tag or one X-Robots-Tag header value). Remove noindex from pages that should rank; remove noindexed pages from sitemaps and hreflang sets if the noindex is intentional.",
       "acceptance_criteria": "- No crawled page declares both index and noindex for the same crawler.\n- Every sitemap URL is indexable.\n- Each affected template renders its intended directive on a live fetch.",
       "how_to_replicate": "{replicate_prefix} Confirm with `curl -sI <url> | grep -i x-robots` and view-source for the meta tag.",
-      "notes": "Reference: https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag"
+      "notes": "{robots_reference}"
     },
     "crawl-waste-url-families": {
       "unit": "URLs",
