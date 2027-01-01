@@ -17,7 +17,7 @@ class AuthConfig:
     token: str = ""
     domain: str = ""
     """An explicit ``host[:port]`` for everything here.  Without one, the
-    credentials go to the seeds' sites (``CrawlConfig.seed_sites``)."""
+    credentials go to the sites of the run's seeds (``backends.seed_scope``)."""
     custom_headers: dict[str, str] = field(default_factory=dict)
     headers_domain: str = ""
     """The one ``host[:port]`` for ``custom_headers`` alone (``--header``)."""

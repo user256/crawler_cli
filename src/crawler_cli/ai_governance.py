@@ -29,6 +29,7 @@ import re
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
+from .backends import seed_scope
 from .probes import SOFT_404_ERROR_PHRASE
 from .redaction import redact_url_without_digest
 
@@ -370,6 +371,16 @@ async def collect_ai_governance(
     A robots-disallowed context file is recorded, never requested. At most
     one robots fetch and three GETs are made per origin.
     """
+    with seed_scope(seed_origins):
+        return await _collect_ai_governance(engine, seed_origins=seed_origins, max_origins=max_origins)
+
+
+async def _collect_ai_governance(
+    engine: Any,
+    *,
+    seed_origins: Sequence[str],
+    max_origins: int = 10,
+) -> dict[str, object]:
     if max_origins < 1:
         raise ValueError("AI governance collection requires a positive origin budget")
     origins = sorted({_origin(value) for value in seed_origins if urlsplit(value).netloc})

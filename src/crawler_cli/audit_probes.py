@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from .technical_audit_run_checks import _untested_status
+from .backends import seed_scope
 from .accept_language_audit import _challenge_vendor
 from .audit_observations import collection
 from .destination_policy import (
@@ -186,6 +187,11 @@ async def probe_redirects(engine: Any, url: str) -> Fetch:
 
     A hop the run may not request ends the chain as ``redirect_refused``.
     """
+    with seed_scope([url]):
+        return await _probe_redirects(engine, url)
+
+
+async def _probe_redirects(engine: Any, url: str) -> Fetch:
     fetch = await probe_url(engine, url)
     for _ in range(MAX_REDIRECT_HOPS):
         if not (fetch.answered and fetch.location):
@@ -208,6 +214,11 @@ async def probe_same_host(engine: Any, url: str) -> Fetch:
     A redirect to a login URL is returned, not followed: it is the access
     control itself, and the login page behind it says nothing about the URL.
     """
+    with seed_scope([url]):
+        return await _probe_same_host(engine, url)
+
+
+async def _probe_same_host(engine: Any, url: str) -> Fetch:
     host = urlsplit(url).netloc.lower()
     fetch = await probe_url(engine, url)
     for _ in range(MAX_SAME_HOST_HOPS):

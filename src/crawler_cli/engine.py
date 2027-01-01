@@ -32,7 +32,7 @@ from .backends import (
     RateLimiter,
     build_backend,
     fetch_purpose,
-    limit_to_seed_sites,
+    seed_scope,
 )
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
@@ -467,7 +467,7 @@ class CrawlEngine:
             logger.warning("Render URL discovery failed for %s: %s", page_url, type(exc).__name__)
             return [], False, f"render_error:{type(exc).__name__}"
 
-    async def _handle_challenge(self, url: str, response):
+    async def _handle_challenge(self, url: str, response, *, escalate: bool = True):
         """Detect a bot-challenge interstitial and, if configured, escalate the
         fetch to the browser backend through a fresh IP (ticket 074).
 
@@ -485,6 +485,7 @@ class CrawlEngine:
             self.config.portal_connection_policy is not None
             or self._is_browser_backend(self.backend)
             or not self.config.challenge_escalate_to_browser
+            or not escalate
         ):
             logger.warning("Bot challenge (%s) on %s — recorded as blocked", kind, url)
             return response, kind
@@ -943,7 +944,11 @@ class CrawlEngine:
         job.budget_stop_reason = snapshot.stop_reason
 
     async def crawl(self, url: str, *, purpose: ScopePurpose = "discovered") -> CrawlResult:
-        limit_to_seed_sites(self.config, [url])
+        """Crawl one URL: outside a run it is its own seed, unless a redirect led to it."""
+        with seed_scope([] if purpose == "redirect" else [url]):
+            return await self._crawl(url, purpose=purpose)
+
+    async def _crawl(self, url: str, *, purpose: ScopePurpose) -> CrawlResult:
         async with self._semaphore:
             try:
                 admission_reason = self.config.url_admission_reason(url, purpose=purpose)
@@ -1305,7 +1310,10 @@ class CrawlEngine:
         The worker limit shrinks under memory pressure via _current_worker_limit().
         """
         url_list = list(urls)
-        limit_to_seed_sites(self.config, url_list)
+        with seed_scope(url_list):
+            return await self._crawl_many(url_list, save_to=save_to)
+
+    async def _crawl_many(self, url_list: list[str], *, save_to: str | None) -> list[CrawlResult]:
         if not url_list:
             return []
         await self._calibrate_adaptive_rate(url_list)
@@ -1418,7 +1426,10 @@ class CrawlEngine:
         self, urls: Iterable[str], *, save_to: str | None = None, run_id: str | None = None
     ) -> CrawlJobResult:
         seed_urls = list(dict.fromkeys(normalize_empty_path(url) for url in urls))
-        limit_to_seed_sites(self.config, seed_urls)
+        with seed_scope(seed_urls):
+            return await self._crawl_list(seed_urls, save_to=save_to, run_id=run_id)
+
+    async def _crawl_list(self, seed_urls: list[str], *, save_to: str | None, run_id: str | None) -> CrawlJobResult:
         self._log_browser_runtime()
         list_run_id = await self._register_list_run(seed_urls, run_id)
         try:
@@ -1521,7 +1532,9 @@ class CrawlEngine:
         # local path flags do not apply to them — but the scope manifest does.
         return self.config.scope_denial_reason(url, purpose="sitemap")
 
-    async def _bounded_fetch_response(self, url: str, on_skip: Callable[[str], None] | None = None):
+    async def _bounded_fetch_response(
+        self, url: str, on_skip: Callable[[str], None] | None = None, *, purpose: ConnectionPurpose = "sitemap"
+    ):
         """Fetch *url* under the same politeness controls as page crawls.
 
         Honours global concurrency, crawl-delay, rate limiting, per-host
@@ -1554,14 +1567,15 @@ class CrawlEngine:
                 if host_sem is not None:
                     await host_sem.acquire()
                 try:
-                    response = await self._fetch_for_purpose(url, "sitemap")
+                    response = await self._fetch_for_purpose(url, purpose)
                 finally:
                     if host_sem is not None:
                         host_sem.release()
 
                 challenge_kind = None
                 if self.config.detect_challenges:
-                    response, challenge_kind = await self._handle_challenge(url, response)
+                    # The browser would re-read robots.txt as a page, cookies and all.
+                    response, challenge_kind = await self._handle_challenge(url, response, escalate=purpose != "robots")
                 if challenge_kind is not None:
                     logger.warning(
                         "Skipping sitemap fetch for %s: bot challenge (%s)",
@@ -1699,7 +1713,8 @@ class CrawlEngine:
 
     async def _fetch_unscoped(self, url: str, purpose: ConnectionPurpose):
         """Perform the backend fetch itself, after admission has been decided."""
-        with fetch_purpose(purpose):
+        # Outside a run there are no seeds, so nothing unscoped is sent.
+        with fetch_purpose(purpose), seed_scope(()):
             return await self._fetch_from_backend(url, purpose)
 
     async def _fetch_from_backend(self, url: str, purpose: ConnectionPurpose):
@@ -2041,10 +2056,37 @@ class CrawlEngine:
         else:
             logger.info("Open crawl limit: unlimited (0)")
         seeds = list(seed_urls)
-        archive_seed_urls: list[str] = []
         if self.config.csv_urls and self.config.csv_seed_mode:
             seeds = list(dict.fromkeys([*self.config.csv_urls, *seeds]))
-        limit_to_seed_sites(self.config, seeds)
+        scope_seeds = seeds
+        if resume and run_id:
+            # A resumed run keeps the scope it started with, whatever is passed now.
+            get_run = getattr(self.store, "get_crawl_run", None)
+            stored = await get_run(run_id) if get_run is not None else None
+            if stored is not None:
+                scope_seeds = list(stored.get("seed_urls") or [])
+        with seed_scope(scope_seeds):
+            return await self._crawl_open(
+                seeds,
+                limit=limit,
+                save_to=save_to,
+                run_id=run_id,
+                resume=resume,
+                allow_run_config_mismatch=allow_run_config_mismatch,
+            )
+
+    async def _crawl_open(
+        self,
+        seeds: list[str],
+        *,
+        limit: int,
+        save_to: str | None,
+        run_id: str | None,
+        resume: bool,
+        allow_run_config_mismatch: bool,
+    ) -> CrawlJobResult:
+        assert self.store is not None
+        archive_seed_urls: list[str] = []
         if self.config.seed_from_archive:
             archive_candidates: list[str] = []
             archive_targets = list(

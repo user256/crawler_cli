@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 from urllib.parse import urldefrag, parse_qsl, urlsplit, urlunsplit
 
 from .extract import extract_page_data
+from .backends import seed_scope
 from .authorisation import ScopeDecision, ScopeManifestDenied
 from .redaction import redact_url_without_digest
 from .robots import _path_with_query
@@ -67,6 +68,30 @@ async def collect_current_site_files(
     Robots-disallowed sitemap documents and page samples are recorded as
     unavailable with the matching rule, and are never requested.
     """
+    with seed_scope(seed_origins):
+        return await _collect_current_site_files(
+            engine,
+            seed_origins=seed_origins,
+            allowed_hosts=allowed_hosts,
+            historical_pages=historical_pages,
+            max_sitemaps=max_sitemaps,
+            max_urls=max_urls,
+            max_live_samples=max_live_samples,
+            max_depth=max_depth,
+        )
+
+
+async def _collect_current_site_files(
+    engine: CrawlEngine,
+    *,
+    seed_origins: Sequence[str],
+    allowed_hosts: set[str],
+    historical_pages: Mapping[str, Mapping[str, object]],
+    max_sitemaps: int = 100,
+    max_urls: int = 100_000,
+    max_live_samples: int = 25,
+    max_depth: int = 3,
+) -> dict[str, object]:
     if not seed_origins or max_sitemaps < 1 or max_urls < 1 or max_live_samples < 0 or max_depth < 0:
         raise ValueError("site-file collection requires origins and positive bounded budgets")
     parser = SitemapParser()

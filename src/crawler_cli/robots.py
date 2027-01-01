@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from .authorisation import ScopeManifestDenied
 from .backends import (
     _GUARDED_ACCEPT_ENCODING,
     _decode_body,
@@ -484,6 +485,16 @@ class RobotsPolicyCache:
                     guarded_response.headers,
                     guarded_response.status,
                 )
+            except ScopeManifestDenied as exc:
+                # A redirect left the manifest: unreachable, as for any failure.
+                logger.warning(
+                    "robots.txt at %s: scope_manifest_denied:%s on redirect to %s, which was not requested",
+                    robots_url,
+                    exc.reason,
+                    exc.url,
+                    extra={"event": "scope_manifest_denied", "url": exc.url, "reason": exc.reason},
+                )
+                return None, {}, 0
             except Exception as exc:
                 _log_robots_fetch_failure(robots_url, exc)
                 return None, {}, 0

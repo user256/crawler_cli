@@ -393,16 +393,6 @@ class CrawlConfig:
     this single predicate, and the engine calls it again at the redirect
     boundary. Nothing else re-derives origin or path scope."""
 
-    seed_sites: dict[str, bool] | None = None
-    """Registrable domains (or hosts) of the seeds, each with whether one was https.
-
-    Cookies without a domain, and credentials without one, go only to these, and
-    not over http to a site seeded over https.  ``None`` leaves them unlimited,
-    for direct backend use; the engine sets it from the first seeds it is given."""
-
-    seed_ports: set[tuple[str, int]] = field(default_factory=set)
-    """(site, port) for seeds that named a port of their own; see ``seed_sites``."""
-
     def __post_init__(self) -> None:
         # Every configured header enters here, so each name is held once.
         self.request_headers = _unique_headers(self.request_headers)

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from .backends import seed_scope
+
 
 VariantKind = Literal[
     "trailing_slash",
@@ -121,6 +123,11 @@ def generate_variants(url: str, *, kinds: set[VariantKind] | None = None) -> lis
 
 async def probe_variant(engine, canonical_url: str, variant: UrlVariant) -> VariantProbeResult:
     """Probe a variant URL and classify the result."""
+    with seed_scope([canonical_url]):
+        return await _probe_variant(engine, canonical_url, variant)
+
+
+async def _probe_variant(engine, canonical_url: str, variant: UrlVariant) -> VariantProbeResult:
     # Request with redirects disabled
     original_follow = engine.config.follow_redirects
     engine.config.follow_redirects = False

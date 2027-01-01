@@ -3,11 +3,15 @@ the seeds' sites, and a scope manifest stops a redirect before it is requested."
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import socket
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -16,9 +20,10 @@ from aiohttp import web
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 
+from crawler_cli import __main__ as cli
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.auth import AuthConfig
-from crawler_cli.backends import _RedirectChain, _request_headers, limit_to_seed_sites
+from crawler_cli.backends import _RedirectChain, _request_headers, seed_scope
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.persistence import MemoryStore
@@ -359,10 +364,12 @@ async def test_auth_credentials_stay_with_the_seeds_site(site, monkeypatch, back
         site.routes[f"{seed_host}/to-{other}"] = (302, {"Location": f"http://{other}:{{port}}/landed"}, "")
     engine = await _engine_for(config, site.port, monkeypatch)
     try:
-        await engine.crawl(seed)
-        for other in others:
-            await engine.crawl(site.url("/direct", other))
-            await engine.crawl(site.url(f"/to-{other}", seed_host))
+        # One run seeded with *seed*; on its own each crawl would be its own seed.
+        with seed_scope([seed]):
+            await engine.crawl(seed)
+            for other in others:
+                await engine.crawl(site.url("/direct", other))
+                await engine.crawl(site.url(f"/to-{other}", seed_host))
     finally:
         await engine.close()
 
@@ -394,18 +401,17 @@ async def test_auth_credentials_stay_with_the_seeds_site(site, monkeypatch, back
 )
 def test_unscoped_credentials_and_cookies_follow_one_rule(seeds, url, allowed):
     config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"), cookies={"sid": "fake-cookie"})
-    limit_to_seed_sites(config, seeds)
-    headers = _request_headers(config, url)
+    with seed_scope(seeds):
+        headers = _request_headers(config, url)
 
-    assert ("Authorization" in headers, "Cookie" in headers) == (allowed, allowed)
+        assert ("Authorization" in headers, "Cookie" in headers) == (allowed, allowed)
 
 
 def test_an_explicit_auth_domain_keeps_its_own_matching():
     config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer", domain="other.test"))
-    limit_to_seed_sites(config, ["https://site.test/"])
-
-    assert "Authorization" in _request_headers(config, "http://other.test/x")
-    assert "Authorization" not in _request_headers(config, "https://site.test/x")
+    with seed_scope(["https://site.test/"]):
+        assert "Authorization" in _request_headers(config, "http://other.test/x")
+        assert "Authorization" not in _request_headers(config, "https://site.test/x")
 
 
 @pytest.mark.parametrize(
@@ -420,11 +426,11 @@ def test_an_explicit_auth_domain_keeps_its_own_matching():
 )
 def test_auth_credentials_across_a_redirect(first, hop, kept):
     config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"))
-    limit_to_seed_sites(config, [first])
-    chain = _RedirectChain(first)
-    chain.visit(hop)
+    with seed_scope([first]):
+        chain = _RedirectChain(first)
+        chain.visit(hop)
 
-    assert ("Authorization" in _request_headers(config, hop, chain)) is kept
+        assert ("Authorization" in _request_headers(config, hop, chain)) is kept
 
 
 @pytest.mark.parametrize(
@@ -438,8 +444,264 @@ def test_auth_credentials_across_a_redirect(first, hop, kept):
 )
 def test_auth_credentials_keep_to_the_seeds_ports(url, allowed):
     config = CrawlConfig(auth=AuthConfig(auth_type="bearer", token="fake-bearer"), cookies={"sid": "fake-cookie"})
-    limit_to_seed_sites(config, ["http://site.test:3000/"])
-    headers = _request_headers(config, url)
+    with seed_scope(["http://site.test:3000/"]):
+        headers = _request_headers(config, url)
 
-    # A cookie ignores ports, as it does in a browser.
-    assert ("Authorization" in headers, "Cookie" in headers) == (allowed, True)
+        # A cookie ignores ports, as it does in a browser.
+        assert ("Authorization" in headers, "Cookie" in headers) == (allowed, True)
+
+
+def _seen(site, host: str, path: str) -> tuple[bool, bool]:
+    """Whether the last such request carried the cookie and the credentials."""
+    headers = site.received(path, host)[-1]
+    return "sid=fake-cookie" in headers.get("Cookie", ""), headers.get("Authorization") == "Bearer fake-bearer"
+
+
+def _run_config(site, backend: str, host: str = "site.test"):
+    options, guard = BACKENDS[backend]
+    seed = site.url("/", host)
+    config = _config(seed, *options, "--cookie", "sid=fake-cookie", *AUTH["bearer"], guard=guard)
+    config.respect_robots_txt = False
+    return config
+
+
+def _redirects(site, source: str, path: str, target: str) -> None:
+    site.routes[f"{source}{path}"] = (302, {"Location": f"http://{target}:{{port}}/landed"}, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright", "off"))
+@pytest.mark.parametrize("new_engine", [False, True], ids=["same-engine", "same-config"])
+async def test_each_run_takes_its_sites_from_its_own_seeds(site, monkeypatch, backend, new_engine):
+    config = _run_config(site, backend)
+    _redirects(site, "other.test", "/to-first", "site.test")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        await engine.crawl_list([site.url("/", "site.test")])
+        if new_engine:
+            await engine.close()
+            engine = CrawlEngine(config)
+        await engine.crawl_list([site.url("/", "other.test"), site.url("/to-first", "other.test")])
+    finally:
+        await engine.close()
+
+    assert _seen(site, "site.test", "/") == (True, True)
+    assert _seen(site, "other.test", "/") == (True, True)
+    # The first run's site is not one of the second's.
+    assert _seen(site, "site.test", "/landed") == (False, False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright"))
+async def test_a_run_with_other_seeds_does_not_reuse_the_cookie_jar(site, monkeypatch, backend):
+    config = _run_config(site, backend)
+    site.routes["site.test/"] = (200, {"Set-Cookie": "session=fake-jar; Path=/"}, "ok")
+    _redirects(site, "other.test", "/to-first", "site.test")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        await engine.crawl(site.url("/", "site.test"))
+        await engine.crawl(site.url("/to-first", "other.test"))
+    finally:
+        await engine.close()
+
+    assert "fake-jar" not in site.received("/landed", "site.test")[0].get("Cookie", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", _backends("aiohttp", "curl_cffi", "playwright", "off"))
+async def test_concurrent_runs_on_one_engine_keep_their_own_sites(site, monkeypatch, backend):
+    config = _run_config(site, backend)
+    _redirects(site, "site.test", "/to-other", "other.test")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        await asyncio.gather(
+            engine.crawl_list([site.url("/to-other", "site.test"), site.url("/a", "site.test")]),
+            engine.crawl_list([site.url("/b", "other.test"), site.url("/c", "other.test")]),
+        )
+    finally:
+        await engine.close()
+
+    assert _seen(site, "site.test", "/a") == (True, True)
+    assert _seen(site, "other.test", "/b") == (True, True)
+    assert _seen(site, "other.test", "/c") == (True, True)
+    assert _seen(site, "other.test", "/landed") == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_run_keeps_the_original_runs_seeds(site, monkeypatch):
+    config = _run_config(site, "aiohttp")
+    config.same_host_only = False
+    store = MemoryStore()
+    engine = await _engine_for(config, site.port, monkeypatch)
+    engine.store = store
+    try:
+        await engine.crawl_open([site.url("/", "site.test")], max_urls=1, run_id="run-1")
+        # Left queued, as by a run that stopped early.
+        await store.enqueue_frontier([(site.url("/later", "site.test"), 1, None)], run_id="run-1")
+        # Resumed as by another process: a new engine and a new config.
+        await engine.close()
+        config = _run_config(site, "aiohttp")
+        config.same_host_only = False
+        engine = await _engine_for(config, site.port, monkeypatch)
+        engine.store = store
+        await engine.crawl_open(
+            [site.url("/added", "other.test")],
+            max_urls=10,
+            run_id="run-1",
+            resume=True,
+            allow_run_config_mismatch=True,
+        )
+    finally:
+        await engine.close()
+
+    assert _seen(site, "site.test", "/later") == (True, True)
+    for headers in site.received("/added", "other.test"):
+        assert "Authorization" not in headers and "Cookie" not in headers
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_outside_any_run_sends_nothing_unscoped(site, monkeypatch):
+    engine = await _engine_for(_run_config(site, "aiohttp"), site.port, monkeypatch)
+    try:
+        await engine._bounded_fetch_response(site.url("/loose", "site.test"))
+        # A redirect hop followed by the caller is not a seed either.
+        await engine.crawl(site.url("/hop", "other.test"), purpose="redirect")
+    finally:
+        await engine.close()
+
+    assert _seen(site, "site.test", "/loose") == (False, False)
+    assert _seen(site, "other.test", "/hop") == (False, False)
+
+
+@pytest.mark.playwright_smoke
+@pytest.mark.asyncio
+async def test_browser_sends_domainless_cookies_across_the_seeds_site_only(site, monkeypatch):
+    config = _run_config(site, "playwright")
+
+    def script(url: str) -> str:
+        # Synchronous, so the request is made before the page counts as loaded.
+        return f"try {{ const x = new XMLHttpRequest(); x.open('GET', '{url}', false); x.send(); }} catch (e) {{}}"
+
+    site.routes["site.test/"] = (
+        200,
+        {},
+        '<img src="http://www.site.test:{port}/image"><img src="http://other.test:{port}/image">'
+        '<img src="http://www.site.test:{port}/away">'
+        f"<script>{script('http://www.site.test:{port}/data')}</script>",
+    )
+    site.routes["www.site.test/away"] = (302, {"Location": "http://other.test:{port}/via"}, "")
+    site.routes["other.test/via"] = (302, {"Location": "http://www.site.test:{port}/back"}, "")
+    engine = await _engine_for(config, site.port, monkeypatch)
+    try:
+        await engine.crawl(site.url("/", "site.test"))
+    finally:
+        await engine.close()
+
+    for path in ("/image", "/data", "/away"):
+        assert "sid=fake-cookie" in site.received(path, "www.site.test")[0].get("Cookie", ""), path
+    assert "Cookie" not in site.received("/image", "other.test")[0]
+    assert "Cookie" not in site.received("/via", "other.test")[0]
+    # Dropped when the chain left the site, and not restored on the way back.
+    assert "Cookie" not in site.received("/back", "www.site.test")[0]
+
+
+def test_a_dropped_domainless_cookie_is_not_restored():
+    config = CrawlConfig(cookies={"sid": "fake-cookie"})
+    with seed_scope(["https://site.test/", "http://site.test/old"]):
+        chain = _RedirectChain("http://site.test/old")
+        sent = []
+        for hop in ("http://site.test/old", "https://site.test/new"):
+            chain.visit(hop)
+            sent.append("Cookie" in _request_headers(config, hop, chain))
+
+    assert sent == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_ai_governance_reads_robots_txt_as_robots_txt(site, monkeypatch, tmp_path):
+    # A name, not an address: aiohttp keeps no cookie for an address.
+    origin = site.url("", "localhost")
+    # A cookie the site set earlier in the probe must not come back with robots.txt.
+    site.routes["/llms.txt"] = (200, {"Set-Cookie": "session=fake-jar; Path=/"}, "hello")
+    site.routes["/llms-full.txt"] = (200, {}, "hello")
+    reports = SimpleNamespace(
+        _run_id=AsyncMock(return_value="qa"),
+        technical_audit_context=AsyncMock(
+            return_value={"seed_hosts": [f"localhost:{site.port}"], "seed_origins": [origin]}
+        ),
+        https_response_headers=AsyncMock(return_value=[]),
+    )
+    original = cli._probe_engine_config
+
+    def local_config(*args):
+        config = original(*args)
+        config.allow_private_network = True
+        config.allow_network_cidrs = ["127.0.0.0/8", "::1/128"]
+        return config
+
+    monkeypatch.setattr(cli, "_probe_engine_config", local_config)
+    monkeypatch.setattr(cli, "_store_from_args", lambda args: SimpleNamespace(close=AsyncMock()))
+    monkeypatch.setattr(cli, "CrawlReports", lambda *_, **__: reports)
+    args = cli._build_parser().parse_args(
+        [
+            "technical-audit-observations",
+            "--crawl-run-id",
+            "qa",
+            "--out",
+            str(tmp_path / "out.json"),
+            "--ai-governance",
+            # aiohttp's pinned guard keeps no jar between requests; this client does.
+            "--http-backend",
+            "curl_cffi",
+            "--probe-delay",
+            "0",
+        ]
+    )
+
+    assert await cli._run_technical_audit_observations(args) == cli.EXIT_SUCCESS
+    assert len(site.received("/robots.txt")) == 2
+    for headers in site.received("/robots.txt"):
+        _assert_clean(headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["aiohttp", "curl_cffi", "pinned"])
+async def test_a_robots_redirect_refused_by_the_manifest_is_named(site, tmp_path, caplog, backend):
+    options, guard = BACKENDS[backend]
+    seed = site.url("/page")
+    config = _config(seed, *options, "--scope-manifest", _manifest(tmp_path, site.url("")), guard=guard)
+    site.routes["/robots.txt"] = (302, {"Location": "/private/robots.txt"}, "")
+    engine = CrawlEngine(config)
+    try:
+        with caplog.at_level(logging.WARNING):
+            result = await engine.crawl(seed)
+    finally:
+        await engine.close()
+
+    # Unreachable robots.txt still disallows the host, and nothing outside the manifest is asked.
+    assert result.skip_reason == "robots_txt_disallow"
+    assert not site.received("/private/robots.txt") and not site.received("/page")
+    denied = [record for record in caplog.records if getattr(record, "event", "") == "scope_manifest_denied"]
+    assert denied and f"scope_manifest_denied:{denied[0].reason}" in denied[0].getMessage()
+    assert "robots.txt fetch failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_challenged_robots_txt_read_is_not_retried_in_a_browser(site, monkeypatch):
+    config = _config(site.url("/"), "--cookie", "sid=fake-cookie")
+    config.challenge_escalate_to_browser = True
+    config.respect_robots_txt = False
+    site.routes["/robots.txt"] = (403, {"cf-mitigated": "challenge"}, "Just a moment...")
+    engine = CrawlEngine(config)
+    escalate = AsyncMock(side_effect=AssertionError("the browser would send cookies"))
+    monkeypatch.setattr(CrawlEngine, "_get_challenge_backend", escalate)
+    reasons: list[str] = []
+    try:
+        response = await engine._bounded_fetch_response(
+            site.url("/robots.txt"), on_skip=reasons.append, purpose="robots"
+        )
+    finally:
+        await engine.close()
+
+    assert response is None and reasons[0].startswith("challenge:")
+    assert not escalate.await_count

@@ -23,6 +23,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from .backends import seed_scope
 from .challenge import detect_challenge
 from .hashing import simhash64
 from .redaction import redact_url_without_digest
@@ -236,6 +237,17 @@ async def collect_accept_language_evidence(
 
 
 async def _probe(
+    engine: Any,
+    target: str,
+    label: str,
+    header_value: str | None,
+    max_redirect_hops: int,
+) -> dict[str, object]:
+    with seed_scope([target]):
+        return await _probe_hops(engine, target, label, header_value, max_redirect_hops)
+
+
+async def _probe_hops(
     engine: Any,
     target: str,
     label: str,

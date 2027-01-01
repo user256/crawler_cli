@@ -4,6 +4,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from .backends import seed_scope
 from .hashing import simhash64
 
 # Error-page copy shared by every soft-404 heuristic (synthetic 404 probes,
@@ -47,6 +48,11 @@ async def soft_404_fingerprint(engine, base_url: str) -> SoftFourOhFourFingerpri
     One request, one invented path. Callers that need a different probe URL
     should pass their own base; this never retries with further paths.
     """
+    with seed_scope([base_url]):
+        return await _soft_404_fingerprint(engine, base_url)
+
+
+async def _soft_404_fingerprint(engine, base_url: str) -> SoftFourOhFourFingerprint:
     # A stable invalid route makes evidence replayable and avoids consuming a
     # different crawl path every time the same run is audited.
     suffix = hashlib.sha256(base_url.encode("utf-8")).hexdigest()[:12]

@@ -24,11 +24,15 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 from .audit_observations import collection
 from .backends import (
     _CREDENTIAL_HEADERS,
+    _SEED_SCOPE,
+    SeedScope,
+    _holding_scope,
     _merge_cookie_header,
     _override_headers,
     _RedirectChain,
     _request_headers,
     _without_headers,
+    seed_scope,
 )
 from .destination_policy import DestinationPolicy
 from .destination_proxy import CHECK_URL, PRIME_URL, USERNAME, DestinationProxy
@@ -182,6 +186,7 @@ class PageProbe:
         self.launch_args = _LAUNCH_ARGS
         self.first_url: str | None = None
         self.chain: _RedirectChain | None = None
+        self._scope: SeedScope | None = None
         self._config: Any = None
         self._proxy: DestinationProxy | None = None
         self._page: Any = None
@@ -279,6 +284,8 @@ class PageProbe:
     async def attach(self, page: Any) -> None:
         self.reset()
         self._page = page
+        # Route handlers do not run in the fetch's context.
+        self._scope = _SEED_SCOPE.get()
         # Context level, so a popup's first request is seen as well.
         await page.context.unroute("**/*", self.route)
         if self._proxy is not None:
@@ -347,7 +354,8 @@ class PageProbe:
         not see it; the same header rules are applied here.
         """
         config, url = self._config, str(request.url)
-        scoped = _request_headers(config, url, self.chain)
+        with _holding_scope(self._scope):
+            scoped = _request_headers(config, url, self.chain)
         auth = config.auth
         # Drop whatever the interception already wrote for this hop.
         configured = {name.lower() for name in config.request_headers} | _CREDENTIAL_HEADERS
@@ -436,6 +444,11 @@ def select_render_pages(
 
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
+    with seed_scope([url]):
+        return await _render_hops(engine, probe, url)
+
+
+async def _render_hops(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     probe.first_url, probe.chain = url, _RedirectChain(url)
     current = url
     limits_before = probe.limit_counts

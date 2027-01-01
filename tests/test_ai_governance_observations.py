@@ -54,7 +54,7 @@ async def _run(tmp_path: Path, hosts: list[str], outcomes: dict[str, object], *,
     fake reports through ``on_skip`` before returning None, as the engine does.
     """
 
-    async def fetch(url: str, on_skip=None):
+    async def fetch(url: str, on_skip=None, purpose="sitemap"):
         host = url.split("/")[2]
         outcome = outcomes[host]
         if isinstance(outcome, str):
@@ -288,7 +288,7 @@ async def _run_llms(tmp_path: Path, llms_outcome: object) -> tuple[int, str, dic
         "/llms-full.txt": _llms_response("/llms-full.txt", 404),
     }
 
-    async def fetch(url: str, on_skip=None):
+    async def fetch(url: str, on_skip=None, purpose="sitemap"):
         outcome = outcomes[urlsplit(url).path]
         if isinstance(outcome, str):
             if on_skip is not None:
@@ -486,7 +486,7 @@ async def test_bounded_fetch_reports_the_skip_reason(fetch, challenge, expected)
     try:
         with (
             patch.object(engine, "_fetch_for_purpose", fetch),
-            patch.object(engine, "_handle_challenge", AsyncMock(side_effect=lambda url, r: (r, challenge))),
+            patch.object(engine, "_handle_challenge", AsyncMock(side_effect=lambda url, r, **_: (r, challenge))),
         ):
             assert (
                 await engine._bounded_fetch_response("https://one.example/robots.txt", on_skip=reasons.append) is None
@@ -503,7 +503,7 @@ async def test_bounded_fetch_reports_nothing_on_success() -> None:
     try:
         with (
             patch.object(engine, "_fetch_for_purpose", AsyncMock(return_value=_response())),
-            patch.object(engine, "_handle_challenge", AsyncMock(side_effect=lambda url, r: (r, None))),
+            patch.object(engine, "_handle_challenge", AsyncMock(side_effect=lambda url, r, **_: (r, None))),
         ):
             response = await engine._bounded_fetch_response("https://one.example/robots.txt", on_skip=reasons.append)
     finally:
@@ -516,7 +516,7 @@ async def test_ai_governance_reads_the_runs_real_origin(tmp_path) -> None:
     """Scheme and port are the run's, not rebuilt from the host name."""
     fetched: list[str] = []
 
-    async def fetch(url: str, on_skip=None):
+    async def fetch(url: str, on_skip=None, purpose="sitemap"):
         fetched.append(url)
         return ALLOW_ALL
 
