@@ -125,6 +125,14 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
             problem(label, value, 0)
     count("parsed_html_count", "parsed HTML count")
     count("html_count", "HTML response count")
+    failed = count("error_response_count", "5xx, 408 or 429 response count")
+    if failed:
+        problem("5xx, 408 or 429 responses, so untested", failed, 0)
+        problems[-1]["examples"] = context.get("error_responses") or []
+    # One private URL is a valid answer; nothing but refusals means the site was never read.
+    refused = count("refused_count", "401/403 response count")
+    if refused and refused == snapshots:
+        problem("every stored response was refused (401/403)", refused, "at least one answered URL")
     unknown_state = count("extraction_state_unknown_html_count", "HTML parse state")
     if unknown_state:
         problem("HTML responses with unknown parse state", unknown_state, 0)
@@ -193,7 +201,7 @@ def _check_crawl_record(
     done: int | None,
     problem: Callable[[str, object, object], None],
 ) -> None:
-    counts = (*_RECORD_COUNTS, "skipped_count") if mode == "list" else _RECORD_COUNTS
+    counts = (*_RECORD_COUNTS, "unexplained_skip_count") if mode == "list" else _RECORD_COUNTS
     absent = [key for key in counts if _int(record.get(key)) is None]
     absent += [key for key in _RECORD_FLAGS if not isinstance(record.get(key), bool)]
     # A null budget stop reason means none; only an absent key is unknown.
@@ -224,7 +232,8 @@ def _check_crawl_record(
         ("truncated_body_count", "responses cut off by the size limit"),
     ]
     if mode == "list":
-        labels += [("blocked_count", "listed URLs blocked by robots.txt"), ("skipped_count", "listed URLs skipped")]
+        # URLs a readable robots.txt blocked are disclosed, not failed, as in open crawls.
+        labels += [("unexplained_skip_count", "listed URLs skipped for a reason other than robots.txt")]
     for key, label in labels:
         value = _int(record.get(key))
         if value:
@@ -430,6 +439,8 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
             add(sample.get("url"), "redirects live")
         elif sample.get("indexable_by_saved_directives") is False:
             add(sample.get("url"), "noindex live")
+        elif sample.get("body_truncated"):
+            unknown("live sample cut off by the size limit")
         elif sample.get("indexable_by_saved_directives") is not True:
             content_type = str(sample.get("content_type") or "").lower()
             if not content_type or "html" in content_type:

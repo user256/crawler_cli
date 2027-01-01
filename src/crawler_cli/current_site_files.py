@@ -540,7 +540,8 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
                 {
                     "http_status": response.status,
                     "final_url": _safe_url(response.url),
-                    "content_type": response.headers.get("Content-Type"),
+                    "content_type": _header(response.headers, "content-type"),
+                    "body_truncated": response.body_truncated,
                     "elapsed_seconds": response.elapsed_seconds,
                     "redirect_chain": [
                         {"url": _safe_url(str(hop.get("url") or "")), "status": hop.get("status")}
@@ -550,7 +551,12 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
                     "response_headers": _safe_headers(response.headers),
                 }
             )
-            if response.status == 200 and "html" in (response.headers.get("Content-Type") or "").lower():
+            is_html = "html" in (_header(response.headers, "content-type") or "").lower()
+            if response.status == 200 and not is_html:
+                # A header noindex applies to any file type.
+                if extract_page_data("", response.url, response.headers).x_robots_tag.noindex:
+                    sample["indexable_by_saved_directives"] = False
+            if response.status == 200 and is_html:
                 extracted = extract_page_data(response.text, response.url, response.headers)
                 sample.update(
                     {
@@ -566,6 +572,10 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
                 )
         samples.append(sample)
     return samples
+
+
+def _header(headers, name: str) -> str | None:
+    return next((value for key, value in headers.items() if key.lower() == name), None)
 
 
 def _canonical_state(url: str, value: object) -> str:

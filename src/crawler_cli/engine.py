@@ -1424,6 +1424,8 @@ class CrawlEngine:
         await self._apply_budget_summary(job)
         if list_run_id is not None:
             job.run_id = list_run_id
+            robots_blocked_urls = self._robots_blocked_urls(results)
+            explained = set(robots_blocked_urls)
             job.crawl_run_status = (
                 "interrupted"
                 if job.interrupted
@@ -1446,7 +1448,11 @@ class CrawlEngine:
                         "enqueue_error_count": 0,
                         "truncated_body_count": sum(result.body_truncated for result in results),
                         "skipped_count": sum(result.skip_reason is not None for result in results),
-                        "robots_blocked_urls": self._robots_blocked_urls(results),
+                        "unexplained_skip_count": sum(
+                            result.skip_reason is not None and result.requested_url not in explained
+                            for result in results
+                        ),
+                        "robots_blocked_urls": robots_blocked_urls,
                     },
                 )
         if job.persist_error_count:
