@@ -3133,6 +3133,12 @@ def _load_observation_probe_inputs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _run_seed_origins(run_context: Mapping[str, object]) -> list[str]:
+    """The run's own seed origins, scheme and port included."""
+    seeds = run_context.get("seed_origins")
+    return [str(origin) for origin in seeds if origin] if isinstance(seeds, list) else []
+
+
 async def _collect_probe_observations(
     args: argparse.Namespace,
     store: Any,
@@ -3151,12 +3157,12 @@ async def _collect_probe_observations(
         raise ValueError("this crawl run used an authorization scope; live probes require --scope-manifest")
     raw_seeds = run_context.get("seed_hosts")
     seed_hosts = [str(host).lower() for host in raw_seeds if host] if isinstance(raw_seeds, list) else []
-    if not seed_hosts:
-        raise ValueError("the run records no seed hosts, so live probes have no origin to target")
     raw_allowed = run_context.get("declared_allowed_hosts")
     allowed_hosts = {str(host).lower() for host in (raw_allowed if isinstance(raw_allowed, list) else []) if host}
     allowed_hosts |= set(seed_hosts)
-    seed_origins = [f"https://{host}/" for host in seed_hosts]
+    seed_origins = _run_seed_origins(run_context)
+    if not seed_origins:
+        raise ValueError("the run records no seed origins, so live probes have no origin to target")
     # Seed-host probes keep the run's host boundary; the manifest can only narrow it.
     config = _probe_engine_config(args, seed_origins, allowed_hosts, predicate)
     collections: list[dict[str, object]] = []
@@ -3336,11 +3342,13 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                 str(host).lower() for host in (raw_allowed if isinstance(raw_allowed, list) else []) if host
             }
             allowed_hosts |= {host.lower() for host in seed_hosts}
-            seed_origins = [f"https://{host}/" for host in seed_hosts]
+            seed_origins = _run_seed_origins(run_context)
             if (
                 getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False)
             ) and not seed_origins:
-                print("Error: the run records no seed hosts, so live probes have no origin to target", file=sys.stderr)
+                print(
+                    "Error: the run records no seed origins, so live probes have no origin to target", file=sys.stderr
+                )
                 return EXIT_VALIDATION
             if getattr(args, "ai_governance", False) or getattr(args, "probe_accept_language", False):
                 probe_engine = CrawlEngine(

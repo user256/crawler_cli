@@ -71,7 +71,7 @@ async def test_plain_request_is_forwarded_as_a_single_exchange_without_the_secre
     async with _guarded() as (proxy, address, port, log):
         head = f"GET http://127.0.0.1:{port}/a?b=1 HTTP/1.1\r\nHost: x\r\nProxy-Connection: keep-alive\r\n"
         response = await _exchange(address, head + _login(proxy.password) + "\r\n")
-        assert proxy.limit_hits == []
+        assert not proxy.limit_counts
     assert response.endswith(b"\r\n\r\nok") and b"Keep-Alive" not in response
     assert b"Connection: close" in response
     assert log[0].startswith(b"GET /a?b=1 HTTP/1.1\r\n")
@@ -136,7 +136,7 @@ async def test_denied_destination_receives_nothing(request_line: str) -> None:
     async with _guarded("127.0.0.2") as (proxy, address, port, log):
         head = request_line.format(port=port) + f" HTTP/1.1\r\n{_login(proxy.password)}\r\n"
         response = await _exchange(address, head)
-        assert proxy.limit_hits == []
+        assert not proxy.limit_counts
     assert response.startswith(b"HTTP/1.1 403")
     assert log == []
 
@@ -173,7 +173,7 @@ async def test_every_bound_is_recorded(
     monkeypatch.setattr(destination_proxy, bound, value)
     async with _guarded() as (proxy, address, port, _log):
         await _exchange(address, request_text.format(port=port, login=_login(proxy.password)))
-        assert proxy.limit_hits == [hit]
+        assert proxy.limit_counts == {hit: 1}
 
 
 @pytest.mark.asyncio
@@ -187,7 +187,7 @@ async def test_an_unanswered_request_times_out(monkeypatch: pytest.MonkeyPatch, 
         else:
             head = f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\n{login}\r\n"
         await _exchange(address, head)
-        assert proxy.limit_hits == ["idle_timeout"]
+        assert proxy.limit_counts == {"idle_timeout": 1}
 
 
 @pytest.mark.asyncio
@@ -212,7 +212,7 @@ async def test_a_quiet_tunnel_the_server_has_answered_is_closed_without_counting
         assert await asyncio.wait_for(reader.read(), 5) == b""
         writer.close()
         echo.close()
-        assert proxy.limit_hits == []
+        assert not proxy.limit_counts
 
 
 def test_a_tunnel_outlasts_every_wait_of_a_render() -> None:
@@ -228,7 +228,18 @@ async def test_an_unused_connection_is_closed_without_counting(monkeypatch: pyte
         reader, writer = await asyncio.open_connection(*address)
         assert await asyncio.wait_for(reader.read(), 5) == b""
         writer.close()
-        assert proxy.limit_hits == []
+        assert not proxy.limit_counts
+
+
+@pytest.mark.asyncio
+async def test_rejected_connections_are_counted_not_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(destination_proxy, "MAX_CONNECTIONS", 0)
+    async with _guarded() as (proxy, address, _port, _log):
+        for _ in range(200):
+            await _exchange(address, "")
+        assert proxy.limit_counts == {"connections": 200}
+        grown = [name for name, value in vars(proxy).items() if isinstance(value, (list, dict, set)) and len(value) > 8]
+        assert grown == []
 
 
 @pytest.mark.asyncio
@@ -242,7 +253,7 @@ async def test_connections_are_capped_and_close_leaves_no_task(monkeypatch: pyte
         await tunnel[0].readuntil(b"\r\n\r\n")
         held.append(tunnel)
         assert await _exchange(address, "GET http://x/ HTTP/1.1\r\n\r\n") == b""
-        assert proxy.limit_hits == ["connections"]
+        assert proxy.limit_counts == {"connections": 1}
         await asyncio.wait_for(proxy.close(), 5)
         for reader, writer in held:
             with contextlib.suppress(ConnectionError):

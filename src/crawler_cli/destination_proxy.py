@@ -7,7 +7,7 @@ processes, workers and WebSockets. Each connection goes to the address that was
 checked, so a name cannot resolve differently between the check and the connect.
 
 Only a client holding the per-run secret is served. Connections, sizes and
-waits are bounded; ``limit_hits`` names every bound that was reached, so a
+waits are bounded; ``limit_counts`` counts every time a bound was reached, so a
 render that lost something to one is not reported as measured.
 
 It checks destinations only; scope and robots admission stay with the caller.
@@ -19,6 +19,7 @@ import asyncio
 import base64
 import hmac
 import secrets
+from collections import Counter
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -117,7 +118,8 @@ class DestinationProxy:
         self.policy = policy
         self.password = secrets.token_urlsafe(32)
         self._authorization = b"Basic " + base64.b64encode(f"{USERNAME}:{self.password}".encode())
-        self.limit_hits: list[str] = []
+        # Counters only: a hostile page or local process can hit a bound endlessly.
+        self.limit_counts: Counter[str] = Counter()
         self.secret_offered: bool | None = None
         """Whether the login check saw the secret; ``None`` until it has run."""
         self._server: asyncio.Server | None = None
@@ -146,7 +148,7 @@ class DestinationProxy:
             writer.transport.abort()
             return
         if len(self._tasks) >= MAX_CONNECTIONS:
-            self.limit_hits.append("connections")
+            self.limit_counts["connections"] += 1
             writer.transport.abort()
             return
         task = asyncio.create_task(self._handle(reader, writer))
@@ -158,7 +160,7 @@ class DestinationProxy:
         try:
             await self._serve(reader, writer)
         except _LimitReached as exc:
-            self.limit_hits.append(str(exc))
+            self.limit_counts[str(exc)] += 1
             writer.transport.abort()
         except (OSError, ValueError, asyncio.IncompleteReadError):
             pass  # a broken or unusable exchange is simply closed
@@ -218,7 +220,7 @@ class DestinationProxy:
             await reply("403 Forbidden")
             return
         except TimeoutError:
-            self.limit_hits.append("connect_timeout")
+            self.limit_counts["connect_timeout"] += 1
             await reply("504 Gateway Timeout")
             return
         except OSError:
@@ -237,12 +239,12 @@ class DestinationProxy:
                 )
                 return
             if "transfer-encoding" in names:
-                self.limit_hits.append("chunked_request")
+                self.limit_counts["chunked_request"] += 1
                 await reply("501 Not Implemented")
                 return
             remaining = int(names.get("content-length") or 0)
             if remaining > MAX_REQUEST_BYTES:
-                self.limit_hits.append("body_size")
+                self.limit_counts["body_size"] += 1
                 await reply("413 Content Too Large")
                 return
             parts = urlsplit(target)

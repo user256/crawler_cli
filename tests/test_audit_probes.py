@@ -7,6 +7,8 @@ question runner.
 
 from __future__ import annotations
 
+import asyncio
+from collections import Counter
 import contextlib
 import dataclasses
 import io
@@ -43,6 +45,7 @@ CONTEXT = _context(
     html_count=1,
     parsed_html_count=1,
     seed_hosts=["example.com"],
+    seed_origins=["https://example.com"],
     coverage={"successful_html_count": 1},
 )
 PROFILE = {"canonical_host": "https://example.com", "nonproduction_hosts": ["staging.example.com"], "templates": {}}
@@ -336,7 +339,7 @@ async def test_intermittent_blocked_unauthorised_and_capped_links_are_untested(t
 
     def flaky(_engine, url):
         seen.append(url)
-        return page(url, 404 if len(seen) == 1 else 200)
+        return page(url, 404 if len(seen) == 1 else 503)
 
     requests: list[str] = []
     bundle = await link_run(
@@ -350,7 +353,7 @@ async def test_intermittent_blocked_unauthorised_and_capped_links_are_untested(t
     )
     states = {row["target_url"]: (row["state"], row["status"]) for row in only(bundle)["records"]}
     assert states == {
-        "https://other.test/a-flaky": ("intermittent", None),
+        "https://other.test/a-flaky": ("inconclusive", None),
         "https://other.test/b-blocked": ("blocked", None),
         "https://other.test/c-capped": ("capped", None),
         "https://unlisted.test/x": ("out_of_scope", None),
@@ -654,3 +657,92 @@ async def test_probes_record_untested_statuses_as_unread(tmp_path: Path, status:
     bundle = await host_run(tmp_path, {"https://staging.example.com/": page("u", status)})
     (record,) = only(bundle)["records"]
     assert (record["state"], record["status"]) == (state, None)
+
+
+_ATTEMPTS = {"broken": 404, "unauthorised": 401, "blocked": 403, "untested": 503, "working": 200, "timeout": None}
+_CONFIRMATIONS = [
+    ("broken", "broken", "answered", 404),
+    ("broken", "unauthorised", "inconclusive", None),
+    ("broken", "blocked", "inconclusive", None),
+    ("broken", "untested", "inconclusive", None),
+    ("broken", "timeout", "inconclusive", None),
+    ("broken", "working", "answered", 200),
+    # Only a broken status or a failed request is tried again.
+    ("unauthorised", "broken", "blocked", None),
+    ("blocked", "broken", "blocked", None),
+    ("untested", "broken", "server_error", None),
+    ("working", "broken", "answered", 200),
+    # A failed request proves nothing, so one broken answer after it is not enough.
+    ("timeout", "broken", "inconclusive", None),
+    ("timeout", "blocked", "blocked", None),
+    ("timeout", "untested", "server_error", None),
+    ("timeout", "timeout", "timeout", None),
+    ("timeout", "working", "answered", 200),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first,retry,state,status", _CONFIRMATIONS)
+async def test_a_link_is_broken_only_when_both_attempts_say_so(
+    tmp_path: Path, first: str, retry: str, state: str, status: int | None
+) -> None:
+    attempts = [first, retry]
+
+    def respond(_engine, url):
+        code = _ATTEMPTS[attempts.pop(0)]
+        if code is None:
+            raise TimeoutError
+        return page(url, code)
+
+    bundle = await link_run(tmp_path, '<a href="https://other.test/x">x</a>', {"https://other.test/x": respond})
+    (record,) = only(bundle)["records"]
+    assert (record["state"], record["status"]) == (state, status), record
+    confirmed = (first, retry) == ("broken", "broken")
+    assert (answers(bundle)["Q28"]["answer"] == "Yes") is confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authorised,requested",
+    [("http://example.com:8080", ["http://example.com:8080/admin/"]), ("https://example.com", [])],
+)
+async def test_utility_probes_use_the_runs_real_origin(tmp_path: Path, authorised: str, requested: list[str]) -> None:
+    target = tmp_path / "paths.json"
+    target.write_text(json.dumps({"protected": ["/admin/"]}))
+    requests: list[str] = []
+    with site({}, requests):
+        code, bundle, stderr = await observe(
+            tmp_path,
+            "--probe-utility-paths",
+            str(target),
+            "--scope-manifest",
+            manifest(tmp_path, authorised),
+            context={**CONTEXT, "seed_origins": ["http://example.com:8080"]},
+        )
+    assert code == 0, stderr
+    assert [url for url in requests if not url.endswith("/robots.txt")] == requested
+    (record,) = only(bundle)["records"]
+    assert record["url"] == "http://example.com:8080/admin/"
+
+
+@pytest.mark.asyncio
+async def test_live_probes_refuse_a_run_without_seed_origins(tmp_path: Path) -> None:
+    target = tmp_path / "paths.json"
+    target.write_text(json.dumps({"protected": ["/admin/"]}))
+    context = {key: value for key, value in CONTEXT.items() if key != "seed_origins"}
+    code, bundle, stderr = await observe(tmp_path, "--probe-utility-paths", str(target), context=context)
+    assert code != 0 and bundle is None and "seed origins" in stderr
+
+
+def test_every_render_that_reaches_a_proxy_limit_is_capped() -> None:
+    probe = PageProbe(mobile=False)
+    probe._proxy = SimpleNamespace(limit_counts=Counter({"connections": 5000}))
+
+    async def lossy(_engine, url):
+        probe._proxy.limit_counts["connections"] += 1
+        return SimpleNamespace()
+
+    with patch.object(audit_render_probes, "probe_url", lossy):
+        for _ in range(2):
+            outcome = asyncio.run(audit_render_probes._render(None, probe, "https://example.com/"))
+            assert outcome[:2] == ("capped", "proxy_limit:connections")

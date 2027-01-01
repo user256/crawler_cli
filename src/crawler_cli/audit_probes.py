@@ -481,6 +481,36 @@ def _qualified(rel: str | None) -> bool:
     return bool({"sponsored", "nofollow"} & set((rel or "").split()))
 
 
+def _link_verdict(fetch: Fetch) -> str:
+    """``broken``, ``working``, ``blocked`` or ``untested``: what one attempt shows."""
+    if fetch.state == "blocked" or fetch.status == 401:
+        return "blocked"
+    if fetch.status is not None and fetch.status >= 400:
+        return "broken"
+    if fetch.status is not None and fetch.status < 300:
+        return "working"
+    return "untested"
+
+
+async def _confirm_link(engine: Any, url: str) -> tuple[str, int | None, str | None]:
+    """The ``(state, status, reason)`` of one target.
+
+    A link is broken only when both attempts say so themselves. A working retry
+    clears it; anything else after a failure leaves it inconclusive.
+    """
+    first = await probe_redirects(engine, url)
+    verdict = _link_verdict(first)
+    if verdict != "broken" and first.state not in {"timeout", "transport_error"}:
+        return first.state, first.status, first.reason
+    second = await probe_redirects(engine, url)
+    again = _link_verdict(second)
+    if again == "working" or (again == "broken" and verdict == "broken"):
+        return second.state, second.status, second.reason
+    if verdict == "broken" or again == "broken":
+        return "inconclusive", None, f"first {first.status or first.state}, retry {second.status or second.state}"
+    return second.state, second.status, second.reason
+
+
 async def collect_external_link_rechecks(
     engine: Any,
     links: ExternalLinks,
@@ -491,8 +521,8 @@ async def collect_external_link_rechecks(
 ) -> dict[str, object]:
     """``external-link-recheck`` collection for a bounded, deterministic set of targets.
 
-    Only targets the scope manifest authorises are requested. A failing status
-    is repeated once and recorded only when both attempts fail.
+    Only targets the scope manifest authorises are requested. A broken status,
+    timeout or transport error is tried once more, see :func:`_confirm_link`.
     """
     if not 1 <= max_targets <= MAX_EXTERNAL_TARGETS:
         raise ProbeInputError(f"external link limit must be 1-{MAX_EXTERNAL_TARGETS}")
@@ -501,17 +531,7 @@ async def collect_external_link_rechecks(
     selected = allowed[:max_targets]
     outcomes: dict[str, tuple[str, int | None, str | None]] = {}
     for target in selected:
-        fetch = await probe_redirects(engine, target)
-        state, status, reason = fetch.state, fetch.status, fetch.reason
-        if state in {"timeout", "transport_error"} or (status is not None and status >= 400 and status != 401):
-            second = await probe_redirects(engine, target)
-            if status is not None:
-                if second.status is None or second.status < 400:
-                    state, status = "intermittent", None
-            else:
-                state, status, reason = second.state, second.status, second.reason
-                if second.answered:
-                    state, status = "intermittent", None
+        state, status, reason = await _confirm_link(engine, target)
         if status == 401:
             state, status = "blocked", None
         elif status is not None and 300 <= status < 400:

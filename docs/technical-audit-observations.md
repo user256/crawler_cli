@@ -83,6 +83,11 @@ render probes stay on the run's seed and declared hosts.
 | `--recheck-external-links` | `external-link-recheck` | external `<a href>` targets found in stored HTML whose origin the manifest lists | `--external-links-max` 25, 25; 10,000 link instances, 25 source pages per target |
 | `--render-trace`, `--mobile-render` | `render-trace`, `mobile-render` | saved 200 HTML pages, round-robin by template; mobile is a 390x844 touch viewport | `--render-per-template` 3; `--render-max-pages` 10, 50 |
 
+A link is reported broken only when it and one retry both return a 4xx other
+than 401 or 403. A working retry clears it; a blocked, untested or failed retry
+leaves it `inconclusive`. Live probes of the run's own site use its recorded
+seed origins, scheme and port included.
+
 The utility path policy is the operator's approved list:
 
 ```json
@@ -142,8 +147,9 @@ answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
 `server_error`, `http_error` (renders only), `redirect_refused`, `robots_disallowed`,
 `robots_unavailable`, `timeout` (including a render that never settled),
 `transport_error`, `destination_denied`, `out_of_scope`, `not_authorised`,
-`not_admitted`, `capped`, `intermittent` (a link that failed once),
-`inconclusive` (including a mobile render whose raw HTML was missing or
+`not_admitted`, `capped`,
+`inconclusive` (including a link that failed once and whose retry was not a
+second broken answer, and a mobile render whose raw HTML was missing or
 truncated or had no words, so the content ratio is unknown; see also the two
 reasons above) and `unavailable` (Playwright missing or unable to start; the
 record and collection scope carry the reason). Any of these, or a cap that left

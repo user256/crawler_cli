@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_network
 from typing import Any
@@ -203,8 +204,9 @@ class PageProbe:
         }
 
     @property
-    def limit_hits(self) -> list[str]:
-        return self._proxy.limit_hits if self._proxy is not None else []
+    def limit_counts(self) -> Counter[str]:
+        """How often each proxy bound has been reached in this run."""
+        return Counter(self._proxy.limit_counts) if self._proxy is not None else Counter()
 
     async def _authenticate(self, page: Any) -> None:
         """Let the browser authenticate to the proxy without offering the secret to any site.
@@ -430,15 +432,16 @@ async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | N
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
     probe.auth_origin = _auth_origin(probe.auth, url)
     current = url
-    limits_before = len(probe.limit_hits)
+    limits_before = probe.limit_counts
     probe.guard_error = None
     for hop in range(MAX_REDIRECT_HOPS + 1):
         probe.reset()
         fetch = await probe_url(engine, current)
         if probe.guard_error:
             return "unavailable", probe.guard_error, None
-        if len(probe.limit_hits) > limits_before:
-            return "capped", f"proxy_limit:{probe.limit_hits[limits_before]}", None
+        reached = probe.limit_counts - limits_before
+        if reached:
+            return "capped", f"proxy_limit:{next(iter(reached))}", None
         if probe.refused_navigation:
             return "redirect_refused", probe.refused_navigation, None
         if probe.client_navigation:
