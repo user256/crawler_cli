@@ -19,7 +19,7 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.current_site_files import collect_current_site_files, project_current_site_files
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.persistence import MemoryStore
-from crawler_cli.reports import CrawlReports
+from crawler_cli.reports import _CRAWL_END_FIELDS, CrawlReports
 from crawler_cli.robots import _RobotsRules
 from crawler_cli.sitemap import discover_sitemap_paths
 from crawler_cli.technical_audit import audit_sheet_tables, build_technical_audit
@@ -629,3 +629,7 @@ def test_the_engine_records_which_urls_robots_txt_blocked(monkeypatch, mode) -> 
         assert record["enqueue_error_count"] == 0
     # An unreadable robots.txt is a failure, not a rule, so down.example is not "blocked".
     assert record["robots_blocked_urls"] == [blocked]
+
+
+def test_the_context_reads_every_end_record_field_integrity_requires() -> None:
+    assert set(_LIST_RECORD) <= set(_CRAWL_END_FIELDS)

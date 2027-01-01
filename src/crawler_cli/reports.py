@@ -83,6 +83,7 @@ _CRAWL_END_FIELDS = (
     "enqueue_error_count",
     "truncated_body_count",
     "skipped_count",
+    "unexplained_skip_count",
 )
 # run_url_sources details the engine writes when it finishes a URL without fetching it on purpose.
 _EXCLUSION_DETAILS = (
