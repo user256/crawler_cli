@@ -34,6 +34,7 @@ from crawler_cli.intent_overlap import compute_exclusion
 from crawler_cli.persistence import AsyncpgStore, CRAWL_TABLES, SCHEMA_STATEMENTS
 from crawler_cli.reports import SNAPSHOT_OPTIONAL_COLUMNS, CrawlReports
 from crawler_cli.technical_audit_evidence import HEADING_LINK_XPATH_PATTERN
+from crawler_cli.transport_security import transport_security_report
 
 
 _DSN = os.environ.get("CRAWLER_CLI_TEST_DSN", "")
@@ -2552,3 +2553,45 @@ async def test_technical_audit_reads_comma_joined_headers_from_older_runs(store:
     context = await CrawlReports(store, run_id=run_id).technical_audit_context()
 
     assert context["unparsed_html_count"] == 3  # twice, mixed and conflicting-length
+
+
+@pytest.mark.asyncio
+async def test_repeated_headers_survive_the_persistence_round_trip(store: AsyncpgStore) -> None:
+    """Ticket 433: stored HSTS instances stay countable and conflicting headers stay visible."""
+    from crawler_cli.response_headers import ResponseHeaders
+
+    url = "https://repeat.example/"
+    headers = ResponseHeaders(
+        [
+            ("content-type", "text/html"),
+            ("content-length", "0"),
+            ("content-length", "12"),
+            ("strict-transport-security", "max-age=31536000"),
+            ("strict-transport-security", "max-age=0"),
+            ("x-canonical", url),
+            ("x-canonical", f"{url}other"),
+        ]
+    )
+    await store.create_crawl_run("repeat", seed_urls=[url], config_hash="repeat", config={})
+    await store.persist(
+        CrawlResult(
+            requested_url=url,
+            final_url=url,
+            status=200,
+            headers=headers,
+            content_type="text/html",
+            fetch_backend="test",
+            extracted=extract_page_data("<html></html>", url, headers),
+            raw_html="<html></html>",
+        )
+    )
+    await store.update_crawl_run_status("repeat", "complete")
+
+    rows = await CrawlReports(store, run_id="repeat").https_response_headers()
+    host = transport_security_report(rows)[1]
+    assert (host["hsts"]["header_instances"], host["hsts"]["max_age"]) == (2, 31536000)
+    assert "multiple_sts_header_instances_first_used" in host["warnings"]
+    async with store.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT headers_json, canonical_urls_json FROM page_run_snapshots")
+    assert json.loads(row["headers_json"])["content-length"] == "0, 12"
+    assert json.loads(row["canonical_urls_json"]) == [url, f"{url}other"]

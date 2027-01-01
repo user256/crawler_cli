@@ -12,12 +12,13 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 # Fields where a comma-joined value would be wrong or unreadable, so the dict
-# keeps the first one. ``set-cookie`` must never be comma-joined.
+# keeps the first one. ``set-cookie`` must never be comma-joined. A field that a
+# report counts or checks for conflicts does not belong here:
+# ``strict-transport-security`` and ``content-length`` stay joined.
 _FIRST_VALUE_ONLY = frozenset(
     {
         "age",
         "cf-mitigated",
-        "content-length",
         "content-location",
         "content-range",
         "content-type",
@@ -30,7 +31,6 @@ _FIRST_VALUE_ONLY = frozenset(
         "ratelimit-reset",
         "retry-after",
         "set-cookie",
-        "strict-transport-security",
         "x-canonical",
         "x-ratelimit-remaining",
         "x-ratelimit-reset",
@@ -38,7 +38,7 @@ _FIRST_VALUE_ONLY = frozenset(
 )
 
 # Fields whose line boundaries carry meaning for a parser.
-_LINES_KEPT = frozenset({"set-cookie", "x-robots-tag"})
+_LINES_KEPT = frozenset({"set-cookie", "x-canonical", "x-robots-tag"})
 
 
 class ResponseHeaders(dict[str, str]):

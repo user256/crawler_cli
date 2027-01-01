@@ -2721,6 +2721,12 @@ class AsyncpgStore:
         if extracted is not None:
             canonicals = [u for u in (extracted.canonical, extracted.x_canonical) if u]
             canonical_evidence = list(extracted.canonical_evidence)
+            # A repeated X-Canonical may disagree with the first; keep every target.
+            canonicals += [
+                str(item["href"])
+                for item in canonical_evidence
+                if item.get("source") == "http_header_x_canonical" and item["href"] not in canonicals
+            ]
             hreflang = [
                 {"href": link.href, "hreflang": link.hreflang, "source": link.source}
                 for link in extracted.hreflang_links

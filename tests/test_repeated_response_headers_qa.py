@@ -11,12 +11,13 @@ from threading import Thread
 import pytest
 
 from crawler_cli.__main__ import _load_saved_crawl
-from crawler_cli.backends import CurlCffiBackend
+from crawler_cli.backends import AiohttpBackend, CurlCffiBackend
 from crawler_cli.config import CrawlConfig
 from crawler_cli.extract import extract_page_data
 from crawler_cli.models import CrawlResult
 from crawler_cli.monitoring import extract_page
 from crawler_cli.serialization import serialize_crawl_result
+from crawler_cli.transport_security import transport_security_report
 
 _URL = "https://example.com/"
 _SCOPED = [("X-Robots-Tag", "bingbot: noindex"), ("X-Robots-Tag", "max-snippet:50")]
@@ -140,8 +141,6 @@ def site():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
 async def test_content_type_is_found_whatever_its_case(site: str, backend_name: str) -> None:
-    from crawler_cli.backends import AiohttpBackend
-
     backend_type = CurlCffiBackend if backend_name == "curl_cffi" else AiohttpBackend
     backend = backend_type(CrawlConfig(destination_guard="off"))
     try:
@@ -208,3 +207,60 @@ async def test_curl_cffi_follows_the_first_of_repeated_locations() -> None:
     backend = CurlCffiBackend(CrawlConfig(backend="curl_cffi"))
     backend._session = _Session()
     assert (await backend.fetch(f"{_URL}hop")).url == f"{_URL}page"
+
+
+_STS = [
+    "max-age=31536000; includeSubDomains; preload",
+    "max-age=0",
+]
+
+
+class _RepeatHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        for value in [_STS[0]] if self.path == "/quoted" else _STS:
+            suffix = '; ext="a, b"' if self.path == "/quoted" else ""
+            self.send_header("Strict-Transport-Security", value + suffix)
+        self.send_header("X-Canonical", "/first")
+        self.send_header("X-Canonical", "/second")
+        self.end_headers()
+        self.wfile.write(b"<html></html>")
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture(scope="module")
+def repeat_site():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RepeatHandler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def _hsts_row(headers: dict[str, str]) -> dict[str, object]:
+    """The transport-security host row for one stored response."""
+    stored = {"final_url": _URL, "final_status_code": 200, "headers_json": json.dumps(headers)}
+    return transport_security_report([stored])[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+@pytest.mark.parametrize("path", ["/repeated", "/quoted"])
+async def test_every_hsts_instance_and_x_canonical_is_kept(repeat_site: str, backend_name: str, path: str) -> None:
+    backend_type = CurlCffiBackend if backend_name == "curl_cffi" else AiohttpBackend
+    backend = backend_type(CrawlConfig(destination_guard="off"))
+    try:
+        response = await backend.fetch(f"{repeat_site}{path}")
+    finally:
+        await backend.close()
+
+    row = _hsts_row(response.headers)
+    instances = 1 if path == "/quoted" else 2
+    assert (row["hsts"]["header_instances"], row["hsts"]["max_age"]) == (instances, 31536000)
+    assert ("multiple_sts_header_instances_first_used" in row["warnings"]) is (instances == 2)
+    extracted = extract_page_data(response.text, response.url, response.headers)
+    assert [item["href"] for item in extracted.canonical_evidence] == [f"{repeat_site}/first", f"{repeat_site}/second"]
+    assert extracted.x_canonical == f"{repeat_site}/first"
