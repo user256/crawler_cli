@@ -20,7 +20,7 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
   - `snapshot`: robots.txt and recursive sitemap snapshot into the run folder;
   - `im-pull`: Index Monitor `/urls` export keeping `inspection_diagnostics`
     (referring URLs, sitemaps, Google canonical);
-  - `analyse`: joins a `crawl-artifact/8` NDJSON crawl, the snapshot and the
+  - `analyse`: joins a `crawl-artifact/9` NDJSON crawl (`/8` also read), the snapshot and the
     Index Monitor export; writes `report.md`, `summary.json`,
     `link-patterns.csv`, per-mechanism CSVs, `urls-outside-href.csv`,
     `google-join.csv`; status-probes (no redirect following, cached) the URLs
@@ -46,6 +46,11 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
       to the origin's scheme and host, 200 without a content type marked unverified, report and SKILL
       wording). That last commit was checked by the builder (uisge rerun, synthetic edge-case run), not
       re-reviewed.
+- [ ] Round 4, Codex (GPT), on `7d4f698`: FAIL. Nofollow links were never detected (the artifact has no
+      `rel`), the Index Monitor property ID was hard-coded and rows were not checked against the site, and the
+      documented artifact version was stale. Fixed by Claude Sonnet 5.6, with offline tests in
+      `tests/test_url_discovery_controls.py`; awaiting re-review. Offline rerun on the saved uisge run
+      (`--probe-limit 0`) left the discovery-surface figures unchanged.
 - [ ] Merged, and linked with `link-skill` from the master checkout.
 
 ## Run on uisgebeatha.co.uk
@@ -54,7 +59,7 @@ rendered HTML entirely (a `data-*` or `onclick` URL is not masked).
 
 ## Builder
 
-Claude Opus 5.5, 2026-11-30.
+Claude Opus 5.5, 2026-11-30. Round 4 fixes: Claude Sonnet 5.6, 2027-01-01.
 
 Renumbered from 429 to 432 on 2027-01-01: 429 was also taken on master by the
 `--js` robots ticket. Earlier commit messages on this branch still say 429.
