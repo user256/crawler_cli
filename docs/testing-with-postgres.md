@@ -1,8 +1,10 @@
 # Running the database-backed tests
 
 About 52 tests need a real PostgreSQL database. They skip unless
-`CRAWLER_CLI_TEST_DSN` is set. CI runs them on every push and pull request in
-the `integration` job, against a throwaway `postgres:16` service container.
+`CRAWLER_CLI_TEST_DSN` is set. CI runs them in the
+`integration` job, against a throwaway `postgres:16` service container, on every
+pull request, on pushes to `master` and `release/**`, and on manual
+(`workflow_dispatch`) runs.
 
 ## Safety rules
 
