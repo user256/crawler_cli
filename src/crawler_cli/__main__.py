@@ -2691,10 +2691,11 @@ async def _collect_run_current_site_files(
 ) -> dict[str, object] | None:
     """Fetch current robots.txt and sitemaps for a stored run's hosts through the guarded engine.
 
-    Network access happens only when the operator asks for it: shared by ``technical-audit --fetch-current-robots-sitemaps`` and
+    Network access happens only when the operator asks for it, through
+    ``technical-audit --fetch-current-robots-sitemaps`` or
     ``reconcile-sources --fetch-current-sitemaps``. Returns ``None`` after
-    printing the error when the run's authorization or connection policy
-    cannot be honoured.
+    printing the error when the run records no origins, or its authorization
+    or connection policy cannot be honoured.
     """
     if run_context.get("authorization_scope_active") is True and not args.scope_manifest:
         print(
