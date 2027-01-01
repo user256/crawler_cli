@@ -32,6 +32,7 @@ from .compare_renders import (
 )
 from .comparison import DEFAULT_SIMHASH_THRESHOLD, compare_deep, comparison_rows
 from .config import (
+    set_header,
     CB_ENABLED_DEFAULT,
     CB_RECOVERY_SECONDS_DEFAULT,
     CB_THRESHOLD_DEFAULT,
@@ -276,15 +277,15 @@ def _collect_request_headers(args: argparse.Namespace) -> dict[str, str]:
             ):
                 raise ValueError(f"--headers-file {file_path!r} must be a JSON object of string values")
             for name, value in loaded.items():
-                headers.update([_parse_header_line(f"{name}: {value}", source=f"--headers-file {file_path!r}")])
+                set_header(headers, *_parse_header_line(f"{name}: {value}", source=f"--headers-file {file_path!r}"))
         else:
             for raw in text.splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
-                headers.update([_parse_header_line(line, source=f"--headers-file {file_path!r}")])
+                set_header(headers, *_parse_header_line(line, source=f"--headers-file {file_path!r}"))
     for line in getattr(args, "request_header", None) or []:
-        headers.update([_parse_header_line(line, source="--header")])
+        set_header(headers, *_parse_header_line(line, source="--header"))
     return headers
 
 
@@ -335,7 +336,8 @@ def _build_auth(args: argparse.Namespace) -> AuthConfig | None:
         password = token
     # Static per-request headers (ticket: Shopify Web Bot Auth signatures and
     # similar pre-issued credentials). They ride on AuthConfig so the existing
-    # host scoping and redirect-stripping apply; they are never sent to robots.txt.
+    # host scoping and redirect-stripping apply; only a User-Agent among them is
+    # sent to robots.txt.
     custom_headers = _collect_request_headers(args)
     if not auth_type and not username and not token:
         if password_flag is not None:
@@ -1250,7 +1252,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         help="curl_cffi only: browser TLS/HTTP fingerprint to present (e.g. chrome, safari, "
         "firefox). Pass 'none' to disable. For authorised measurement of how a CDN or origin "
         "treats a browser-like client; not a bypass kit. When set, the User-Agent is not "
-        "overridden unless --custom-ua is also given.",
+        "overridden unless --custom-ua is also given, and robots.txt is matched against the "
+        "'*' group only; --custom-ua sets the token.",
     )
     parser.add_argument(
         "--custom-ua",
@@ -1697,7 +1700,12 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         dest="cookies",
         metavar="NAME=VALUE",
-        help="Session cookie to inject on every request. Repeatable; a single value may also contain ';'-joined pairs.",
+        help="Session cookie to send with every crawled URL. Repeatable; a single value may also contain "
+        "';'-joined pairs. A redirect keeps it only within the registrable domain first requested and "
+        "never from https to http. The configured value wins over a same-named cookie the site sets. "
+        "A --header Cookie is merged by name: both keep their own scope, --cookie wins a clash. Of "
+        "configured cookies with one name, the longest path wins, then the most specific domain (one "
+        "with no domain ranks last), then the last given.",
     )
     cookies.add_argument(
         "--cookies-file",
@@ -1709,7 +1717,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         "--no-cookie-scoping",
         action="store_true",
         help="Send all cookies to every host as one flat Cookie header, "
-        "ignoring their domain/path attributes (legacy ticket-028 behaviour).",
+        "ignoring their domain/path attributes (legacy ticket-028 behaviour). Redirects are scoped as "
+        "for --cookie.",
     )
     auth = parser.add_argument_group("HTTP authentication")
     auth.add_argument("--auth-type", choices=["basic", "bearer"], help="Authentication type")
@@ -1727,8 +1736,11 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="'Name: Value'",
         help="Extra request header to send on requests to the primary seed host (repeatable). "
-        "Not sent to robots.txt or to requests addressed to other hosts; like --custom-ua, it is "
-        "carried across a redirect hop by the HTTP client. Use for pre-issued crawler credentials "
+        "Only a User-Agent here is also sent to robots.txt and matched against its rules. Nothing here is "
+        "sent on requests addressed to other hosts; a redirect keeps it only "
+        "within the registrable domain first requested and never from https to http (User-Agent "
+        "is always kept). With --js, a User-Agent here is sent on requests only: "
+        "navigator.userAgent may differ from it. Use for pre-issued crawler credentials "
         "such as Shopify Web Bot Auth Signature, Signature-Input and Signature-Agent headers.",
     )
     auth.add_argument(
@@ -5259,7 +5271,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="TARGET",
         help="curl_cffi only: browser TLS/HTTP fingerprint for probes (e.g. firefox). Implies "
-        "--http-backend curl_cffi. Pass a matching --custom-ua: Cloudflare blocks a mismatched one.",
+        "--http-backend curl_cffi. Pass a matching --custom-ua: Cloudflare blocks a mismatched one. "
+        "Without it robots.txt is matched against the '*' group only; --custom-ua sets the token.",
     )
     probe_transport.add_argument(
         "--custom-ua",

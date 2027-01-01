@@ -46,6 +46,8 @@ class Evidence:
     # Plural noun for what the denominator counts (pages, hosts, host-agent
     # policies...).  It often differs from the question's finding unit.
     denominator_unit: str | None = None
+    # Coverage stated in words, for answers that join different populations.
+    coverage: str = ""
 
 
 @dataclass(frozen=True)

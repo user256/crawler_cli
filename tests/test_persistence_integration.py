@@ -230,6 +230,8 @@ async def test_technical_audit_counts_responses_by_what_was_served(store: Asyncp
         ("c304", 304, {}),
         ("c304html", 304, {"Content-Type": "text/html"}),
         ("c000", 0, {}),
+        # An HTML label on an unanswered response leaves nothing to parse.
+        ("busy-html", 503, {"Content-Type": "text/html"}),
     ]
     for path, status, headers in responses:
         await store.persist(
@@ -249,10 +251,11 @@ async def test_technical_audit_counts_responses_by_what_was_served(store: Asyncp
     context = await CrawlReports(store, run_id=run_id).technical_audit_context()
 
     assert context["unparsed_html_count"] == 3  # unparsed, xhtml and untyped
-    assert context["error_response_count"] == 7
+    assert context["error_response_count"] == 8
     assert context["error_responses"] == [
         {"url": f"{base}/{path}", "status": status}
         for path, status in (
+            ("busy-html", 503),
             ("c000", 0),
             ("c304", 304),
             ("c304html", 304),
@@ -2403,6 +2406,24 @@ async def test_list_crawl_persists_run_scoped_snapshots(store: AsyncpgStore) -> 
 
 
 @pytest.mark.asyncio
+async def test_indexability_report_returns_saved_directive_declarations(store: AsyncpgStore) -> None:
+    """Ticket 184: the audit decides conflicts from declarations, not the allow/deny booleans."""
+    url = "https://directives.example/"
+    pages = {url: "<html><head><meta name='robots' content='noindex'></head><body>a</body></html>"}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=False, respect_robots_txt=False, csv_urls=list(pages)),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open([], run_id="directive-run")
+    [row] = await CrawlReports(store, run_id="directive-run").indexability_reasons()
+    assert (row["html_meta_allows"], row["http_header_allows"]) == (False, True)
+    assert row["directive_evidence"] == [
+        {"channel": "html_meta", "user_agent": "*", "raw_value": "noindex", "directives": ["noindex"]}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_bare_host_seed_is_flagged_as_seed_in_orphans(store: AsyncpgStore) -> None:
     """QA P3: the run keeps ``https://host`` but the page is ``https://host/``; it is still the seed."""
     pages = {"https://seedflag.example/": "<html><body>alone</body></html>"}
@@ -2595,3 +2616,143 @@ async def test_repeated_headers_survive_the_persistence_round_trip(store: Asyncp
         row = await conn.fetchrow("SELECT headers_json, canonical_evidence_json FROM page_run_snapshots")
     assert json.loads(row["headers_json"])["content-length"] == "0, 12"
     assert [item["href"] for item in json.loads(row["canonical_evidence_json"])] == [url, f"{url}other"]
+
+
+@pytest.mark.asyncio
+async def test_indexability_report_marks_which_responses_need_parsing(store):
+    """Eligibility follows the response content type, not the URL kind."""
+    run_id = "eligibility-run"
+    html = "<html><body>ok</body></html>"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    for url, headers, status in (
+        ("https://e.test/page", {"content-type": "text/html; charset=utf-8"}, 200),
+        ("https://e.test/unlabelled", {}, 200),
+        ("https://e.test/blank", {}, 404),
+        ("https://e.test/unchanged", {"content-type": "text/html"}, 304),
+    ):
+        await store.persist(
+            CrawlResult(
+                requested_url=url,
+                final_url=url,
+                status=status,
+                headers=headers,
+                content_type=headers.get("content-type"),
+                fetch_backend="test",
+                extracted=extract_page_data(html, url, {}),
+                raw_html=html,
+            )
+        )
+
+    rows = {row["url"]: row for row in await CrawlReports(store, run_id=run_id).indexability_reasons()}
+    assert {url: row["needs_extraction"] for url, row in rows.items()} == {
+        "https://e.test/page": True,
+        "https://e.test/unlabelled": True,
+        "https://e.test/blank": False,
+        "https://e.test/unchanged": True,
+    }
+    assert rows["https://e.test/unchanged"]["testable"] is False
+    assert rows["https://e.test/page"]["html_stored"] is True
+
+
+@pytest.mark.asyncio
+async def test_indexability_report_counts_each_final_document_once(store):
+    """A redirect to a failed snapshot stays eligible; one to a 2xx HTML snapshot does not."""
+    run_id = "eligibility-redirect-run"
+    site = "https://e.test"
+    html = "<html><body>ok</body></html>"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    # In order: a redirect that carried content also writes the final URL's
+    # snapshot, which a later direct fetch of that URL overwrites.
+    for requested, final, status, extracted in (
+        ("new", "new", 200, True),
+        ("old", "new", 200, True),
+        ("to-failed", "failed", 200, True),
+        ("also-to-failed", "failed", 200, True),
+        ("failed", "failed", 304, False),
+        ("to-broken", "broken", 200, True),
+        ("broken", "broken", 500, False),
+        ("one-of-two", "unstored", 200, False),
+        ("two-of-two", "unstored", 200, False),
+    ):
+        await store.persist(
+            CrawlResult(
+                requested_url=f"{site}/{requested}",
+                final_url=f"{site}/{final}",
+                status=status,
+                headers={"content-type": "text/html"},
+                content_type="text/html",
+                fetch_backend="test",
+                extracted=extract_page_data(html, f"{site}/{final}", {}) if extracted else None,
+                raw_html=html,
+            )
+        )
+
+    rows = await CrawlReports(store, run_id=run_id).indexability_reasons()
+    eligible = {row["url"].removeprefix(f"{site}/") for row in rows if row["needs_extraction"]}
+    assert len(eligible) == 4
+    assert "new" in eligible and "old" not in eligible
+    assert "failed" not in eligible and len(eligible & {"to-failed", "also-to-failed"}) == 1
+    assert "broken" not in eligible and "to-broken" in eligible
+    assert len(eligible & {"one-of-two", "two-of-two"}) == 1
+
+
+@pytest.mark.asyncio
+async def test_indexability_eligibility_by_final_document(store):
+    """One row per document: (final status, content type, content length) of each source."""
+    html, pdf, none = "text/html", "application/pdf", None
+    # name -> sources in the order persisted, then the (eligible, testable) of the document.
+    cases = {
+        "ok": ([(200, html, none)], (1, True)),
+        "unlabelled-ok": ([(200, none, none)], (1, True)),
+        "xhtml": ([(200, "application/xhtml+xml", none)], (1, True)),
+        "labelled-404": ([(404, html, none)], (1, True)),
+        "labelled-403": ([(403, html, none)], (1, True)),
+        "no-status": ([(None, none, none)], (1, False)),
+        "timeout": ([(0, none, none)], (1, False)),
+        "not-modified": ([(304, html, none)], (1, False)),
+        "request-timeout": ([(408, none, none)], (1, False)),
+        "rate-limited": ([(429, html, none)], (1, False)),
+        "server-error": ([(500, html, none)], (1, False)),
+        "unavailable-text": ([(503, "text/plain", none)], (1, False)),
+        "pdf": ([(200, pdf, none)], (0, None)),
+        "no-content": ([(204, html, none)], (0, None)),
+        "reset-content": ([(205, none, none)], (0, None)),
+        "declared-empty": ([(200, none, "0")], (0, None)),
+        "unfollowed-redirect": ([(301, html, none)], (0, None)),
+        "unlabelled-401": ([(401, none, none)], (0, None)),
+        "unlabelled-403": ([(403, none, none)], (0, None)),
+        "unlabelled-404": ([(404, none, none)], (0, None)),
+        "unlabelled-410": ([(410, none, none)], (0, None)),
+        "three-sources": ([(200, html, none)] * 3, (1, True)),
+        "three-timeouts": ([(0, none, none)] * 3, (1, False)),
+        "two-pdf": ([(200, pdf, none)] * 2, (0, None)),
+        "one-answer-among-timeouts": ([(0, none, none), (200, html, none), (503, none, none)], (1, True)),
+    }
+    run_id = "eligibility-table-run"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    body = "<html><body>ok</body></html>"
+    for name, (sources, _expected) in cases.items():
+        final = f"https://e.test/{name}/final"
+        for index, (status, content_type, length) in enumerate(sources):
+            headers = {"content-type": content_type} if content_type else {}
+            if length:
+                headers["content-length"] = length
+            # Distinct source URLs that all resolve to one final, with no content of their own.
+            requested = final if len(sources) == 1 else f"https://e.test/{name}/{index}"
+            await store.persist(
+                CrawlResult(
+                    requested_url=requested,
+                    final_url=final,
+                    status=status,
+                    headers=headers,
+                    content_type=content_type,
+                    fetch_backend="test",
+                    extracted=None,
+                    raw_html=body,
+                )
+            )
+
+    rows = await CrawlReports(store, run_id=run_id).indexability_reasons()
+    for name, (_sources, expected) in cases.items():
+        eligible = [row for row in rows if f"/{name}/" in row["url"] and row["needs_extraction"]]
+        assert (len(eligible), eligible[0]["testable"] if eligible else None) == expected, name

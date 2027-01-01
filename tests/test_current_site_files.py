@@ -42,7 +42,7 @@ class _Engine:
         self.responses = responses
         self.fetched: list[str] = []
         self._robots = _Robots(rules)
-        self.config = SimpleNamespace(user_agent_for=lambda _url: "crawler_cli/0.1")
+        self.config = SimpleNamespace(effective_user_agent=lambda _url: "crawler_cli/0.1")
 
     def _sitemap_url_reject_reason(self, url: str, seeds: list[str], *, check_path: bool = True):
         del check_path

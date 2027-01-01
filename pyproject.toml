@@ -39,7 +39,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "aiohttp>=3.10",
+  "aiohttp>=3.12",
   # Declared, not optional: the Portal-guarded path advertises "br" and must
   # be able to decode what it asks for under its own bounded leases.
   "Brotli>=1.1",

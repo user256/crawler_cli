@@ -10,7 +10,7 @@ import aiohttp
 
 from ipaddress import ip_network
 
-from .backends import _GuardedResolver
+from .backends import _GuardedResolver, _override_headers
 from .config import CrawlConfig
 from .destination_policy import DestinationPolicy
 
@@ -154,7 +154,10 @@ async def _fetch_cdx_urls(endpoint: str, config: CrawlConfig, headers: dict[str,
     timeout = aiohttp.ClientTimeout(total=config.archive_timeout_seconds)
     try:
         async with aiohttp.ClientSession(
-            timeout=timeout, headers=headers, connector=_guarded_connector(config)
+            timeout=timeout,
+            headers=headers,
+            connector=_guarded_connector(config),
+            skip_auto_headers=("User-Agent",),
         ) as session:
             async with session.get(endpoint) as response:
                 if response.status == 429:
@@ -210,7 +213,9 @@ async def discover_historical_urls(
     query_domain = netloc.lower().strip()
     if not query_domain:
         return []
-    headers = {"User-Agent": config.user_agent, **config.request_headers}
+    # archive.org is a third party: of the crawled site's headers it gets only User-Agent.
+    headers = {"User-Agent": config.user_agent} if config.user_agent else {}
+    _override_headers(headers, {k: v for k, v in config.request_headers.items() if k.lower() == "user-agent"})
     se = strip_extensions if strip_extensions is not None else DEFAULT_ARCHIVE_STRIP_EXTENSIONS
     sp = strip_paths if strip_paths is not None else DEFAULT_ARCHIVE_STRIP_PATHS
     raw_urls = await _fetch_cdx_urls(_cdx_endpoint(query_domain), config, headers)

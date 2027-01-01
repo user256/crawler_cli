@@ -107,9 +107,11 @@ async def test_cross_origin_redirect_drops_cookies_and_authorization_headers():
     assert "cookie" in sent["https://e.test/a"] and "authorization" in sent["https://e.test/a"]
     assert "cookie" not in sent["https://other.test/b"]
     assert "authorization" not in sent["https://other.test/b"]
-    assert sent["https://other.test/b"]["x-trace"] == "1"
-    # Back on the original origin, its own credentials apply again.
-    assert "cookie" in sent["https://e.test/c"]
+    # Custom headers stop at the registrable domain too.
+    assert "x-trace" not in sent["https://other.test/b"]
+    # Back on the original origin, its own credentials apply again, but a
+    # domainless cookie is not restored once the chain has left the site.
+    assert "cookie" not in sent["https://e.test/c"]
 
 
 @pytest.mark.asyncio

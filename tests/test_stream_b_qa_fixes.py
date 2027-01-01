@@ -260,7 +260,8 @@ def test_header_canonical_mismatch_is_a_canonical_finding_not_a_robots_conflict(
             "html_canonicals": [f"{SITE}/b"],
         }
     ]
-    answers, audit = _answers({"stored-html": stored, "indexability": []})
+    page = {"url": f"{SITE}/b", "content_extracted": True, "directive_evidence": "[]", "html_stored": True}
+    answers, audit = _answers({"stored-html": stored, "indexability": [page]})
     assert answers["Q94"]["status"] == "Issue" and answers["Q94"]["affected_count"] == 1
     checks = {check["id"]: check for check in audit["checks"]}
     assert checks["indexability-segmentation"]["affected_count"] == 0

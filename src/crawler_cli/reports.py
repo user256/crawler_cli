@@ -17,6 +17,7 @@ from .hreflang_audit import hreflang_facts
 from .semantic_html_audit import inspect_semantic_html
 from .persistence import DEFAULT_CRAWL_RUN_ID, AsyncpgStore
 from .technical_audit_evidence import HEADING_LINK_XPATH_PATTERN, HEADING_WRAPPING_LINK_FIELD
+from .technical_audit_run_checks import untested_status_sql
 
 
 _TRACKING_PARAMETERS = {
@@ -45,6 +46,70 @@ HTML_RESPONSE_SQL = (
     "NOT EXISTS (SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{}'::jsonb)) header "
     "WHERE lower(header.key) = 'content-type' AND header.value !~* 'html')"
 )
+# Which snapshots of run $1 are the HTML documents the run set out to parse,
+# judged by response content type.  Join on url_id.  Snapshots are grouped by
+# final document, and each document is counted at most once:
+#   * with a 2xx HTML response: once, through its best row;
+#   * else with no answer at all (no status, 304, 408, 429, 5xx): once, and
+#     ``testable`` is false, so coverage stays partial;
+#   * else once for a labelled HTML error page, and not at all for a definite
+#     answer that is not a page (other type, 204/205, redirect, declared empty,
+#     unlabelled 401/403/404/410).
+# Two consequences are intended.  A definite answer from any row of a document
+# outranks a missing answer from another.  Page content is persisted only on the
+# final URL's row (persistence.py, content_url_id), so a redirect row has no
+# evidence of its own to prefer.
+# Older curl_cffi runs stored a repeated header comma-joined (ticket 433), so any
+# HTML ``Content-Type`` value makes the body HTML, and ``Content-Length`` declares
+# it empty only if every value is 0.
+# OFFSET 0 stops PostgreSQL pulling a LATERAL subquery up into the outer query,
+# which re-parsed the headers at every use (51 s against 4.4 s at 300,000 URLs).
+EXTRACTION_ELIGIBILITY_SQL = """
+    SELECT url_id,
+           (page OR NOT answered) AND ROW_NUMBER() OVER (
+               PARTITION BY document_id
+               ORDER BY successful DESC, page DESC, answered DESC, (url_id = document_id) DESC, url_id
+           ) = 1 AS needs_extraction,
+           page AS testable
+    FROM (
+        SELECT s.url_id, COALESCE(s.final_url_id, s.url_id) AS document_id,
+               outcome.answered, response.page,
+               response.page AND s.final_status_code BETWEEN 200 AND 299 AS successful
+        FROM page_run_snapshots s
+        CROSS JOIN LATERAL (
+            SELECT lower(COALESCE((
+                       SELECT h.value FROM jsonb_each_text(
+                           CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
+                       ) h WHERE lower(h.key) = 'content-type' LIMIT 1
+                   ), '')) AS content_type,
+                   EXISTS (
+                       SELECT 1 FROM jsonb_each_text(
+                           CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
+                       ) h WHERE lower(h.key) = 'content-length' AND h.value ~ '^ *0( *, *0)* *$'
+                   ) AS declared_empty
+            OFFSET 0
+        ) served
+        CROSS JOIN LATERAL (
+            SELECT NOT __UNTESTED__ AS answered
+            OFFSET 0
+        ) outcome
+        -- An unlabelled body may be HTML unless its status is an answer in itself.
+        CROSS JOIN LATERAL (
+            SELECT outcome.answered
+                   AND COALESCE(s.final_status_code, 0) NOT IN (204, 205)
+                   AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
+                   AND (
+                       served.content_type ~ '(^|,) *(text/html|application/xhtml[+]xml) *($|;|,)'
+                       OR (
+                           btrim(split_part(served.content_type, ';', 1)) = '' AND NOT served.declared_empty
+                           AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
+                       )
+                   ) AS page
+            OFFSET 0
+        ) response
+        WHERE s.run_id = $1
+    ) candidate
+""".replace("__UNTESTED__", untested_status_sql("s.final_status_code"))
 # The snapshot is the page itself, not a redirect to another URL.
 NOT_REDIRECTED_SQL = "(s.final_url_id IS NULL OR s.final_url_id = s.url_id)"
 
@@ -187,7 +252,9 @@ def _is_homepage_variant(url: str, homepage: str) -> bool:
 
 def _stored_html_rows(url: str, html: str, state: dict[str, object]) -> list[dict[str, object]]:
     headers = _header_map(state.get("headers_json"))
-    header_canonicals = [urljoin(url, target) for target in _link_canonicals(headers)]
+    # A relative canonical is relative to the response that carried it.
+    response_url = str(state.get("final_url") or url)
+    header_canonicals = [urljoin(response_url, target) for target in _link_canonicals(headers)]
     context = {"overall_indexable": state.get("overall_indexable"), "final_status_code": state.get("final_status_code")}
     rows: list[dict[str, object]] = []
     for finding in inspect_stored_html(url, html):
@@ -195,10 +262,10 @@ def _stored_html_rows(url: str, html: str, state: dict[str, object]) -> list[dic
         if finding["kind"] == "missing-canonical" and header_canonicals:
             continue
         rows.append({**finding, **context})
-    html_canonicals = canonical_targets(url, html)
-    parsed = urlparse(url)
+    html_canonicals = canonical_targets(response_url, html)
+    parsed = urlparse(response_url)
     homepage = f"{parsed.scheme}://{parsed.netloc}/"
-    if not _is_homepage_variant(url, homepage):
+    if not _is_homepage_variant(response_url, homepage):
         for canonical in dict.fromkeys([*html_canonicals, *header_canonicals]):
             if urls_match(canonical, homepage):
                 rows.append({"url": url, "kind": "canonical-to-homepage", "canonical": canonical, **context})
@@ -457,10 +524,10 @@ class CrawlReports:
                     WHERE u.kind = 'html' AND {extraction_true}
                 )::INT AS parsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE parse.needs_extraction AND {extraction_false}
+                    WHERE parse.needs_extraction AND parse.testable AND {extraction_false}
                 )::INT AS unparsed_html_count,
                 COUNT(*) FILTER (
-                    WHERE parse.needs_extraction AND {extraction_unknown}
+                    WHERE parse.needs_extraction AND parse.testable AND {extraction_unknown}
                 )::INT AS extraction_state_unknown_html_count,
                 COUNT(*) FILTER (WHERE s.final_status_code IN (401, 403))::INT AS refused_count,
                 COUNT(*) FILTER (
@@ -478,50 +545,8 @@ class CrawlReports:
                 MAX(s.fetched_at)::BIGINT AS last_snapshot_at
             FROM page_run_snapshots s
             JOIN urls u ON u.id = s.url_id
-            -- Computed per row: a CTE of whole rows would materialise every stored body.
-            CROSS JOIN LATERAL (
-                SELECT lower(COALESCE((
-                           SELECT h.value FROM jsonb_each_text(
-                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
-                           ) h WHERE lower(h.key) = 'content-type' LIMIT 1
-                       ), '')) AS content_type,
-                       EXISTS (
-                           SELECT 1 FROM jsonb_each_text(
-                               CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{{}}'::jsonb END
-                           ) h WHERE lower(h.key) = 'content-length' AND h.value ~ '^ *0( *, *0)* *$'
-                       ) AS declared_empty
-                -- OFFSET 0 stops PostgreSQL inlining these subqueries, which would
-                -- re-parse each page's headers for every FILTER below.
-                OFFSET 0
-            ) served
-            -- Only a served HTML document needs parsing. Redirect hops are judged on
-            -- the response they led to; an unlabelled body may be HTML unless its
-            -- status is an answer in itself.
-            CROSS JOIN LATERAL (
-                SELECT (
-                    -- No status at all is counted as untested below, not as unparsed.
-                    COALESCE(s.final_status_code, 0) >= 200
-                    AND s.final_status_code NOT IN (204, 205, 304)
-                    AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
-                    AND NOT (
-                        COALESCE(s.final_url_id, s.url_id) <> s.url_id
-                        AND EXISTS (
-                            SELECT 1 FROM page_run_snapshots t
-                            WHERE t.run_id = s.run_id AND t.url_id = s.final_url_id
-                        )
-                    )
-                    AND (
-                        -- Older curl_cffi runs stored repeated lines comma-joined;
-                        -- any HTML one makes the body HTML.
-                        served.content_type ~ '(^|,) *(text/html|application/xhtml[+]xml) *($|;|,)'
-                        OR (
-                            btrim(served.content_type) = '' AND NOT served.declared_empty
-                            AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
-                        )
-                    )
-                ) AS needs_extraction
-                OFFSET 0
-            ) parse
+            -- The one population rule, evaluated once; url_id is unique within a run.
+            JOIN ({EXTRACTION_ELIGIBILITY_SQL}) parse ON parse.url_id = s.url_id
             WHERE s.run_id = $1
             """,
             run_id,
@@ -531,14 +556,10 @@ class CrawlReports:
         # read. The crawler makes no conditional requests and reuses no stored body,
         # so a 304 delivered nothing either.
         errors = await self._fetch(
-            """
+            f"""
             SELECT u.url, MIN(s.final_status_code)::INT AS status, COUNT(*) OVER ()::INT AS error_url_count
             FROM page_run_snapshots s JOIN urls u ON u.id = COALESCE(s.final_url_id, s.url_id)
-            WHERE s.run_id = $1 AND (
-                COALESCE(s.final_status_code, 0) < 200
-                OR s.final_status_code IN (304, 408, 429)
-                OR s.final_status_code >= 500
-            )
+            WHERE s.run_id = $1 AND {untested_status_sql("s.final_status_code")}
             GROUP BY u.url ORDER BY u.url LIMIT $2
             """,
             run_id,
@@ -948,20 +969,26 @@ class CrawlReports:
                  AND table_name = 'page_run_snapshots'"""
         )
         has_extraction_state = any(row["column_name"] == "content_extracted" for row in column_rows)
+        has_evidence = any(row["column_name"] == "indexability_evidence_json" for row in column_rows)
         extraction_field = "s.content_extracted" if has_extraction_state else "NULL::BOOLEAN"
-        return await self._fetch(
+        evidence_field = "s.indexability_evidence_json" if has_evidence else "NULL::JSONB"
+        rows = await self._fetch(
             f"""
             SELECT u.url, s.html_meta_allows, s.http_header_allows, s.overall_indexable,
-                   {extraction_field} AS content_extracted
+                   {extraction_field} AS content_extracted,
+                   {evidence_field} AS directive_evidence,
+                   parse.needs_extraction, parse.testable, s.html_compressed IS NOT NULL AS html_stored
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
+            JOIN ({EXTRACTION_ELIGIBILITY_SQL}) parse ON parse.url_id = s.url_id
             WHERE s.run_id = $1
               -- Indexability is a page question: leave images and other
-              -- non-HTML responses out (B5).
-              AND {HTML_RESPONSE_SQL}
+              -- non-HTML responses out (B5), unless the run still owes an answer.
+              AND ({HTML_RESPONSE_SQL} OR parse.needs_extraction)
             ORDER BY u.url
             """,
             run_id,
         )
+        return [{**row, "directive_evidence": _json_value(row.get("directive_evidence"))} for row in rows]
 
     async def _stored_html_pass(self) -> dict[str, list[dict[str, object]]]:
         """Scan the run's stored HTML once for every stored-source report.

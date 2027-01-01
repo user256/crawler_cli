@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from typing import TYPE_CHECKING, Literal
 
@@ -111,6 +111,24 @@ def _env_float(name: str) -> float | None:
         return float(raw)
     except ValueError:
         return None
+
+
+def set_header(headers: dict[str, str], name: str, value: str) -> None:
+    """Set a configured header, replacing any spelling of its name; the last one wins."""
+    for existing in [key for key in headers if key.lower() == name.lower()]:
+        del headers[existing]
+    headers[name] = value
+
+
+def _user_agent_in(headers: dict[str, str], default: str) -> str:
+    return next((value for name, value in headers.items() if name.lower() == "user-agent"), default)
+
+
+def _unique_headers(headers: dict[str, str]) -> dict[str, str]:
+    unique: dict[str, str] = {}
+    for name, value in headers.items():
+        set_header(unique, name, value)
+    return unique
 
 
 @dataclass(slots=True)
@@ -376,6 +394,10 @@ class CrawlConfig:
     boundary. Nothing else re-derives origin or path scope."""
 
     def __post_init__(self) -> None:
+        # Every configured header enters here, so each name is held once.
+        self.request_headers = _unique_headers(self.request_headers)
+        if self.auth:
+            self.auth = replace(self.auth, custom_headers=_unique_headers(self.auth.custom_headers))
         if self.follow_javascript_urls:
             self.discover_javascript_urls = True
         if self.discover_style_attributes:
@@ -629,6 +651,21 @@ class CrawlConfig:
             if host == domain or host.endswith("." + domain):
                 return ua
         return self.user_agent
+
+    def effective_user_agent(self, url: str) -> str:
+        """The User-Agent a request for *url* carries; empty when none is configured.
+
+        Page requests, robots.txt and rule matching all use this. In rising
+        precedence: ``user_agent_for``, ``request_headers`` (``--custom-ua``),
+        then ``--header``/``--headers-file`` on the hosts they are scoped to.
+        """
+        auth = self.auth
+        scoped = auth.custom_headers if auth and auth.applies_to(url) else {}
+        return _user_agent_in(scoped, self.unscoped_user_agent(url))
+
+    def unscoped_user_agent(self, url: str) -> str:
+        """:meth:`effective_user_agent` without the host-scoped headers."""
+        return _user_agent_in(self.request_headers, self.user_agent_for(url))
 
     def path_skip_detail(self, url: str) -> str:
         """Return the provenance detail for a URL that was not admitted.
