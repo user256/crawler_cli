@@ -51,8 +51,13 @@ Read these before upgrading from 0.3.0.
   register publisher, the version 1 and 2 Sheets templates, and the structured
   data, performance, rendered and mobile, URL-variant and soft-404,
   external-link and live-recheck collectors were removed. Current `robots.txt`
-  and sitemap collection is back behind `--fetch-current-robots-sitemaps`; the
-  others have no like-for-like replacement.
+  and sitemap collection is back behind `--fetch-current-robots-sitemaps`.
+  `technical-audit-observations` can collect external-link and desktop and
+  mobile render evidence again, but these are new probes with their own flags
+  and formats. The manual-review register, the publisher, the old templates,
+  the structured data and performance collectors, the URL-variant and soft-404
+  probes and the live recheck of failed crawl URLs have no like-for-like
+  replacement.
 
 ### Added
 
@@ -69,7 +74,14 @@ Read these before upgrading from 0.3.0.
   the new `google-sheets` extra.
 - `technical-audit-observations` adds evidence a crawl does not hold, including
   AI-crawler governance and `llms.txt`, Accept-Language behaviour and HSTS
-  headers.
+  headers. It can also probe non-production hosts (`--probe-hosts`) and
+  approved utility paths (`--probe-utility-paths`), recheck external links
+  (`--recheck-external-links`) and measure rendered desktop and mobile pages
+  (`--render-trace`, `--mobile-render`; these need the Playwright extra). All
+  of these are opt-in and capped. Host and external-link probes require
+  `--scope-manifest`. The manifest governs the pages a render visits, not the
+  resources those pages load. Refused, failed, capped or unmeasured evidence
+  never counts as clean.
 - `compare-renders` compares the initial HTML with the rendered page from one
   browser visit. It takes URLs, a CSV or a stored crawl, writes JSON, CSV and
   HTML, and can persist results and fail a CI job on findings.
@@ -82,9 +94,10 @@ Read these before upgrading from 0.3.0.
   origins, path prefixes, methods and a time window. It records your own
   attestation and is not proof of permission. Other options can narrow it but
   not widen it, and a changed manifest blocks `--resume`. URLs outside it are
-  not queued or requested directly, but only `--destination-guard pinned` (or a
-  Portal policy) checks a redirect before following it. Other HTTP and browser
-  fetches request an out-of-scope redirect target and then discard the result.
+  not queued or requested directly, but only `curl_cffi`,
+  `--destination-guard pinned` and a Portal policy check a redirect before
+  following it. The default `aiohttp` path and browser fetches request an
+  out-of-scope redirect target and then discard the result.
   Page resources loaded by a browser are not checked. The Obscura fetch mode
   can only check the final URL of an HTML page, and browser fetches made to
   get past a challenge or to discover rendered links are not rechecked.
@@ -151,6 +164,11 @@ Read these before upgrading from 0.3.0.
   User-Agent, none of your other headers.
 
 ### Fixed
+
+- Every live `technical-audit-observations` probe of a run crawled under an
+  authorisation scope now requires `--scope-manifest`.
+- `curl_cffi` now refuses an out-of-scope redirect hop before requesting it.
+
 
 - With `--impersonate` and no `--custom-ua`, a blank User-Agent was sent. The
   impersonated browser's own User-Agent is now used.

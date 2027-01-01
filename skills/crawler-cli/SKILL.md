@@ -173,9 +173,9 @@ operator, a mandatory UTC validity window, exact `scheme://host:port` origins
 prefixes, and methods. One compiled predicate governs seeds, anchors, hreflang
 targets, sitemaps and their locs, robots.txt, redirect hops, and probes; a
 refusal reports `scope_manifest_denied:<reason>`. A directly refused URL is not
-requested, but only `--destination-guard pinned` (or a Portal policy) checks a
-redirect before following it; other paths request the target and discard the
-result. Browser page resources are not checked. See the README.
+requested, but only `curl_cffi`, `--destination-guard pinned` and a Portal
+policy check a redirect before following it; other paths request the target and
+discard the result. Browser page resources are not checked. See the README.
 `--ignore-robots` requires both `allow_ignore_robots` in the manifest and an
 explicit `--confirm-ignore-robots`.
 

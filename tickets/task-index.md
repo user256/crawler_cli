@@ -12,6 +12,7 @@ This index tracks unfinished work, its builder and its independent QA.
 | [430 run-level collectors](./ticket-430-technical-audit-run-level-collectors.md) | Merged; no release | [#139](https://github.com/user256/crawler_cli/pull/139) | — | Claude | Codex, 8 rounds: PASS |
 | Blank User-Agent under `--impersonate`, false robots directive conflicts (184) and header/cookie scoping | Merged; no release | [#140](https://github.com/user256/crawler_cli/pull/140) | [436](./ticket-436-request-identity-gaps.md), [435](./ticket-435-destination-guard-gaps.md) | Claude | Codex, 10 rounds: PASS WITH NITS |
 | [433 repeated response headers](./ticket-433-repeated-response-headers.md) | Merged; no release | [#141](https://github.com/user256/crawler_cli/pull/141) | — | Claude | Codex, 6 rounds: PASS after one finding was withdrawn as pre-existing |
+| [409 audit probe producers](./ticket-409-new-audit-replaces-old.md) | Merged; no release | [#138](https://github.com/user256/crawler_cli/pull/138) | [435](./ticket-435-destination-guard-gaps.md) | Claude | Codex, 6 rounds: PASS |
 | Release 0.4.0 preparation (version, changelog, ticket records) | In QA; not tagged or published | [#142](https://github.com/user256/crawler_cli/pull/142) | — | Claude Sonnet 5.6 | Codex, round 1: FAIL (five wording findings); fixed, awaiting re-review |
 | [434 Link header canonical ignored](./ticket-434-link-header-canonical-ignored.md) | Proposed | — | — | — | — |
 | [435 redirect-time checks](./ticket-435-destination-guard-gaps.md) | Proposed | — | — | — | — |

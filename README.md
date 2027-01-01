@@ -1041,10 +1041,9 @@ For work where the declared scope needs to be recorded and enforced, pass
   sitemap documents, sitemap locs, robots.txt, redirect hops and generated
   probes. A refusal is reported as `scope_manifest_denied:<reason>`, never as an
   HTTP failure. A URL refused directly is not requested.
-- Redirects differ by path. Only `--destination-guard pinned` and a Portal
-  policy check a hop before requesting it. The default `aiohttp` path,
-  `curl_cffi` and the browser request the out-of-scope target and then discard
-  the result. The Obscura fetch mode can only check the final URL of an HTML
+- Redirects differ by path. Only `curl_cffi`, `--destination-guard pinned` and
+  a Portal policy check a hop before requesting it. The default `aiohttp` path
+  and the browser request the out-of-scope target and then discard the result. The Obscura fetch mode can only check the final URL of an HTML
   page. With `--destination-guard off` and no browser, `robots.txt` redirects
   are not checked at all.
 - Page resources loaded by a browser, and browser fetches made to get past a
