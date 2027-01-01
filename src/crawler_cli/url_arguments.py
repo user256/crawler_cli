@@ -14,6 +14,12 @@ from .url_credentials import has_userinfo
 
 # A scheme or a leading ``//``; the bound keeps the match linear.
 _URL_PREFIX = re.compile(r"\s*(?:[a-zA-Z][a-zA-Z0-9+.\-]{0,31}:)?//")
+# A complete host: a dotted name, localhost or a bracketed IPv6 address, each with
+# an optional port, or a bare IPv6 address.
+_PLAIN_HOST = re.compile(
+    r"(?:(?:[\w\-]+(?:\.[\w\-]+)+|localhost|\[[0-9a-f:.]+\])(?::\d{1,5})?|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})",
+    re.IGNORECASE,
+)
 
 
 def split_pair(item: str) -> tuple[str, str, str]:
@@ -43,7 +49,10 @@ def _host_value(item: str) -> bool:
     """``HOST=FILE`` or ``DOMAIN=UA``: the host, including one cut at a ``=`` in its password."""
     head, _, tail = split_pair(item)
     # A plain host or file name may hold an "@" after the "="; only a head that
-    # has a scheme, "//" or ":" can be the start of "user:password".
+    # has a scheme, "//" or ":" can be the start of "user:password". A complete
+    # "host:port" is read as a host, not as a dotted user name and a numeric password.
+    if _PLAIN_HOST.fullmatch(head.strip()):
+        return False
     return has_userinfo(head) or (":" in head or head.startswith("//")) and _cut_userinfo(head, tail)
 
 

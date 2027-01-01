@@ -388,3 +388,19 @@ def test_archive_org_receives_only_host_and_port(server: _Server, monkeypatch: p
 
 def test_the_archive_seed_target_has_no_userinfo() -> None:
     assert _archive_seed_target(f"https://{USER}:{PASSWORD}@example.test/") == "example.test"
+
+
+@pytest.mark.parametrize("name", ["robots_txt", "ua"])
+def test_host_with_port_is_not_read_as_credentials(name: str) -> None:
+    from crawler_cli.url_arguments import SITE_ARGUMENTS
+
+    refused = SITE_ARGUMENTS[name][1]
+    for host in ("example.test:8080", "localhost:8080", "127.0.0.1:80", "[::1]:8080", "::1"):
+        assert not refused(f"{host}=robots@backup.txt"), host
+    for value in (
+        f"{USER}:pa=ss@example.test=robots.txt",
+        f"{USER}:1234=5@example.test=robots.txt",
+        "https://first.last:1234=5@example.test=robots.txt",
+        f"{USER}:{USER}@example.test:8080=robots.txt",
+    ):
+        assert refused(value), value
