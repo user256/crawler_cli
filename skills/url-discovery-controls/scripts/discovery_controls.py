@@ -43,7 +43,17 @@ from html.parser import HTMLParser
 
 UA = "url-discovery-controls/1 (+crawler_cli)"
 KNOWN_SCHEMAS = ("crawler-cli/crawl-artifact/8", "crawler-cli/crawl-artifact/9")
-BOT_PREFIXES = ("googlebot", "googlebot-news", "googlebot-image", "bingbot", "slurp", "duckduckbot", "yandex")
+BOT_PREFIXES = (
+    "baiduspider",
+    "bingbot",
+    "duckduckbot",
+    "googlebot",
+    "googlebot-image",
+    "googlebot-news",
+    "googlebot-video",
+    "slurp",
+    "yandex",
+)
 SM_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
 
@@ -129,14 +139,34 @@ def is_noindex(values) -> bool:
     return has_directive(values, "noindex")
 
 
+def google_robots_values(extracted: dict) -> tuple[list, bool]:
+    """Robots values that apply to Google, and whether they could be scoped to it.
+
+    With directive evidence, only generic and googlebot declarations count (the most
+    restrictive wins). Older artifacts only have the flattened fields, which mix in
+    other bots' directives.
+    """
+    if "robots_directive_evidence" in extracted:
+        evidence = extracted["robots_directive_evidence"] or []
+        return [e.get("raw_value") for e in evidence if e.get("user_agent") in ("*", "googlebot")], True
+    return (extracted.get("meta_robots") or []) + (extracted.get("x_robots_tag") or []), False
+
+
 def page_nofollow(extracted: dict) -> bool:
     """Page-level nofollow that applies to Google: robots/googlebot meta or X-Robots-Tag."""
-    evidence = extracted.get("robots_directive_evidence")
-    if evidence:
-        values = [e.get("raw_value") for e in evidence if e.get("user_agent") in ("*", "googlebot")]
-    else:
-        values = (extracted.get("meta_robots") or []) + (extracted.get("x_robots_tag") or [])
-    return has_directive(values, "nofollow")
+    return has_directive(google_robots_values(extracted)[0], "nofollow")
+
+
+def google_header_values(headers: list[str]):
+    """Parts of X-Robots-Tag header lines addressed to every bot or to googlebot."""
+    for header in headers:
+        agent = "*"
+        for segment in str(header).split(","):
+            prefix, sep, rest = segment.partition(":")
+            if sep and prefix.strip().lower() in BOT_PREFIXES:
+                agent, segment = prefix.strip().lower(), rest
+            if agent in ("*", "googlebot"):
+                yield segment.strip()
 
 
 class _AnchorRel(HTMLParser):
@@ -173,8 +203,8 @@ def link_follow_states(doc: dict, base: str):
     if not raw:
         return lambda target: "link-unknown"
     truncated = bool(doc.get("body_truncated"))
-    if not truncated and "nofollow" not in raw.lower():
-        return lambda target: "link"
+    # Always parse: only the anchors show whether a link is in the saved HTML at all (a script
+    # may have added it) and what its entity-decoded rel says.
     parser = _AnchorRel()
     parser.feed(raw)
     parser.close()
@@ -364,12 +394,14 @@ def _leaked_urls(raw_html: str, base: str, site_hosts: set[str]):
                 yield u, f"attr:{attr if not attr.startswith('data-') else 'data-*'}"
     for sm in SCRIPT_BLOCK.finditer(raw_html):
         attrs, body = sm.group(1), sm.group(2)
-        if "src=" in attrs.lower():
+        script = {
+            m.group(1).lower(): html.unescape(m.group(3) or m.group(4) or m.group(5) or "")
+            for m in ATTR.finditer(attrs)
+        }
+        script_type = script.get("type", "").strip().lower()
+        if "src" in script or script_type in ("speculationrules", "importmap"):
             continue
-        al = attrs.lower()
-        if "speculationrules" in al or "importmap" in al:
-            continue
-        kind = "script:json-ld" if "ld+json" in al else "script:inline"
+        kind = "script:json-ld" if "ld+json" in script_type else "script:inline"
         for cand in QUOTED_PATH.findall(body.replace("\\/", "/")):
             if TEMPLATE_CHARS.search(cand):
                 continue
@@ -390,17 +422,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-META_TAG = re.compile(r"<meta\b[^>]*>", re.I)
 ATTR = re.compile(r"""([\w:-]+)\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))""")
 PROBE_BYTES = 600_000
 
 
-def meta_noindex(body: str) -> bool:
-    for tag in META_TAG.findall(body):
-        attrs = {m.group(1).lower(): (m.group(3) or m.group(4) or m.group(5) or "") for m in ATTR.finditer(tag)}
-        if attrs.get("name", "").lower() in ("robots", "googlebot") and is_noindex([attrs.get("content", "")]):
-            return True
-    return False
+class _Head(HTMLParser):
+    """Robots meta values for Google (entities decoded), and whether the head was closed."""
+
+    def __init__(self):
+        super().__init__()
+        self.robots: list[str] = []
+        self.head_closed = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta" and (a.get("name") or "").strip().lower() in ("robots", "googlebot"):
+            self.robots.append(a.get("content") or "")
+        elif tag == "body":
+            self.head_closed = True
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.head_closed = True
+
+
+def parse_head(body: str) -> _Head:
+    parser = _Head()
+    parser.feed(body)
+    parser.close()
+    return parser
 
 
 def retry_after_seconds(value: str | None) -> float:
@@ -438,15 +488,16 @@ def probe_status(run_dir: str, urls: list[str], limit: int, rate: float, allowed
             with opener.open(req, timeout=30) as r:
                 body = r.read(PROBE_BYTES)
                 text = body.decode("utf-8", "replace")
-                xrt = (r.headers.get("X-Robots-Tag") or "").lower()
-                ni = meta_noindex(text) or is_noindex([xrt])
+                xrt = list(google_header_values(r.headers.get_all("X-Robots-Tag") or []))
+                head = parse_head(text)
+                ni = is_noindex(head.robots) or is_noindex(xrt)
                 # a truncated body without </head> cannot prove the absence of a meta noindex
-                uncertain = not ni and len(body) >= PROBE_BYTES and "</head>" not in text.lower()
+                uncertain = not ni and len(body) >= PROBE_BYTES and not head.head_closed
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if not ctype:
                     cache[u] = {"status": r.status, "noindex": ni, "uncertain": not ni}
                 elif ctype != "text/html":
-                    cache[u] = {"status": r.status, "non_html": ctype, "noindex": is_noindex([xrt])}
+                    cache[u] = {"status": r.status, "non_html": ctype, "noindex": is_noindex(xrt)}
                 else:
                     cache[u] = {"status": r.status, "noindex": ni, "uncertain": uncertain}
         except urllib.error.HTTPError as e:
@@ -539,13 +590,15 @@ def cmd_analyse(a):
     self_canon_noindex = set()
     external_targets = collections.Counter()
     n_html = 0
+    unscoped_robots = 0
     processed_docs = set()
     deferred_aliases = []  # documents reached through a redirect; used only if never fetched directly
 
     def process_doc(d, fin, st, ex):
-        nonlocal n_html
+        nonlocal n_html, unscoped_robots
         processed_docs.add(fin)
         n_html += 1
+        unscoped_robots += not google_robots_values(ex)[1]
         follow_state = link_follow_states(d, fin)
         for lk in d.get("discovered_links") or []:
             t = norm(lk.get("href"), fin)
@@ -592,7 +645,7 @@ def cmd_analyse(a):
                 "final": fin,
                 "ctype": ctype,
                 "chain_len": len(chain),
-                "noindex": is_noindex(ex.get("meta_robots")) or is_noindex(ex.get("x_robots_tag")),
+                "noindex": is_noindex(google_robots_values(ex)[0]),
                 "canonical": norm(ex.get("canonical") or ex.get("x_canonical"), fin),
                 "crawl_blocked": crawl_robots is False,
                 "skip": d.get("skip_reason"),
@@ -650,9 +703,13 @@ def cmd_analyse(a):
     def classify(u: str) -> tuple[bool | None, str]:
         """Return (indexable, reason). None = not observed."""
         st = pages.get(u)
-        if not robots_ok(u) or (st and st.get("crawl_blocked")):
+        # The crawl's robots decision is for its own user agent: on the origin, the snapshot's
+        # Googlebot rules replace it.
+        crawl_blocked = bool(st and st.get("crawl_blocked"))
+        snapshot_applies = have_robots and host_of(u) == host_of(origin)
+        if not robots_ok(u) or (crawl_blocked and not snapshot_applies):
             return False, "blocked-robots"
-        if st is None:
+        if st is None or (crawl_blocked and not st["status"]):
             return None, "not-crawled"
         if u in redirect_to:
             return False, "redirect"
@@ -925,6 +982,7 @@ def cmd_analyse(a):
         "external_targets_excluded": dict(external_targets),
         "robots_crawl_vs_snapshot_disagreements": robots_disagree,
         "inputs": {
+            "pages_without_scoped_robots_evidence": unscoped_robots,
             "robots_snapshot": have_robots,
             "robots_status": robots_status,
             "sitemap_snapshot": os.path.exists(sm_path),
@@ -982,6 +1040,11 @@ def write_report(
     )
     if i["index_monitor"]:
         p(f"Index Monitor rows excluded as not on this site: {i['index_monitor_rows_excluded_other_host']}.\n")
+    if i["pages_without_scoped_robots_evidence"]:
+        p(
+            f"**{i['pages_without_scoped_robots_evidence']} HTML pages have no per-bot robots evidence in the artifact.** "
+            "Their noindex and nofollow come from the flattened fields, which include other bots' directives.\n"
+        )
     if not s["crawl_artifact_schema_known"]:
         p(f"**Unknown crawl artifact schema `{s['crawl_artifact_schema']}`: check these results.**\n")
     if s["crawl_status"] != "complete":

@@ -67,8 +67,12 @@ The crawl artifact (`crawl-artifact/9`) does not record `rel`, so `analyse`
 reads it back from the saved HTML, together with page-level `nofollow` in the
 robots meta tag or `X-Robots-Tag`. A link is followed if any anchor to that
 target lacks `nofollow`. Where the saved HTML cannot show this (none saved,
-truncated, or the anchor is not in it) the link is reported as follow state
-unknown, not as followed.
+truncated, or the anchor is not in it, as with a link added by JavaScript) the
+link is reported as follow state unknown, not as followed.
+
+Robots directives count only when addressed to every bot or to `googlebot`. An
+artifact without per-bot evidence falls back to its flattened fields, and the
+report says so.
 
 The probe requests each URL that Google knows about but the crawl never
 reached, without following redirects, and caches the result in
@@ -92,7 +96,8 @@ authorised to audit.
 | `google-join.csv` | Each Index Monitor URL with coverage state, crawl state, which mechanisms expose it today, Google's referring URLs and sitemaps, and the live probe status |
 
 A URL is **non-indexable** when it is blocked by robots.txt (the Googlebot
-group if there is one, else `*`, plus the crawl's own robots decision),
+group if there is one, else `*`; the crawl's own robots decision applies only
+without a snapshot or on extra `--site-hosts`),
 redirects, returns
 4xx/5xx, carries noindex (meta or `X-Robots-Tag`), or has a canonical pointing
 elsewhere. Non-HTML files are left out. Self-links (skip links), self-canonicals

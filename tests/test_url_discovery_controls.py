@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import io
 import json
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -128,3 +131,83 @@ def test_unknown_artifact_schema_warns(tmp_path, capsys):
     summary, _ = _analyse(tmp_path, [_page("/")], schema="crawler-cli/crawl-artifact/99")
     assert summary["crawl_artifact_schema_known"] is False
     assert "unknown crawl artifact schema" in capsys.readouterr().err
+
+
+def test_link_absent_from_saved_html_is_unknown_without_any_nofollow(tmp_path):
+    """A link added by JavaScript is not in the saved HTML, so nothing shows it is followed."""
+    source = _page("/", links=["/static", "/scripted"], html='<a href="/static">a</a>')
+    pages = [source, _page("/static", meta=["noindex"]), _page("/scripted", meta=["noindex"])]
+    summary, out = _analyse(tmp_path, pages)
+    assert _targets(out, "link") == {"/static"}
+    assert _targets(out, "link-unknown") == {"/scripted"}
+    assert summary["unique_followed_link_pairs"] == 1
+
+
+def test_entity_encoded_rel_is_decoded(tmp_path):
+    source = _page("/", links=["/a"], html='<a href="/a" rel="no&#102;ollow">a</a>')
+    _, out = _analyse(tmp_path, [source, _page("/a", meta=["noindex"])])
+    assert _targets(out, "link-nofollow") == {"/a"}
+
+
+@pytest.mark.parametrize(
+    ("declared", "state"),
+    [
+        ([("bingbot", "noindex")], "indexable"),
+        ([("*", "index"), ("googlebot", "noindex")], "noindex"),
+        ([("*", "noindex"), ("googlebot", "index")], "noindex"),
+    ],
+)
+def test_only_generic_and_googlebot_directives_decide_indexability(tmp_path, declared, state):
+    page = _page("/", meta=[value for _, value in declared])
+    page["extracted"]["robots_directive_evidence"] = [{"user_agent": a, "raw_value": v} for a, v in declared]
+    summary, out = _analyse(tmp_path, [page])
+    assert summary["page_states"] == {state: 1}
+    assert summary["inputs"]["pages_without_scoped_robots_evidence"] == 0
+    assert "no per-bot robots evidence" not in (out / "report.md").read_text()
+
+
+def test_artifact_without_evidence_falls_back_and_says_so(tmp_path):
+    summary, out = _analyse(tmp_path, [_page("/", meta=["noindex"])])
+    assert summary["page_states"] == {"noindex": 1}
+    assert "1 HTML pages have no per-bot robots evidence" in (out / "report.md").read_text()
+
+
+@pytest.mark.parametrize(("group", "state"), [("Allow: /", "not-crawled"), ("Disallow: /x", "blocked-robots")])
+def test_snapshot_googlebot_rules_replace_the_crawlers_robots_block(tmp_path, group, state):
+    (tmp_path / "robots.txt").write_text(f"User-agent: Googlebot\n{group}\n\nUser-agent: *\nDisallow: /x\n")
+    blocked = _page("/x", status=None, allowed_by_robots=False, content_type=None, extracted=None)
+    summary, _ = _analyse(tmp_path, [_page("/", links=["/x"], html='<a href="/x">x</a>'), blocked])
+    assert summary["discovery_surface_states"] == {state: 1}
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "noindex"),
+    [
+        (["bingbot: noindex, nofollow"], "", False),
+        (["bingbot: index", "noindex"], "", True),
+        (["bingbot: noindex, googlebot: noindex"], "", True),
+        ([], '<head><meta name="robots" content="no&#105;ndex"></head>', True),
+        ([], '<head><!-- <meta name="robots" content="noindex"> --></head>', False),
+    ],
+)
+def test_probe_reads_decoded_google_directives(tmp_path, monkeypatch, headers, body, noindex):
+    message = Message()
+    message["Content-Type"] = "text/html"
+    for value in headers:
+        message["X-Robots-Tag"] = value
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = message
+
+    monkeypatch.setattr(
+        dc.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=lambda *a, **k: Response(body.encode()))
+    )
+    result = dc.probe_status(str(tmp_path), [ORIGIN + "/p"], 1, 1000.0, lambda url: True)
+    assert result[ORIGIN + "/p"]["noindex"] is noindex
+
+
+def test_leak_scan_reads_inline_script_with_a_data_src_attribute():
+    raw = '<script data-src="lazy">go("/hidden")</script><script src="/app.js">go("/external")</script>'
+    found = dc.leaked_urls(raw, ORIGIN + "/", {"example.test"})
+    assert [url for url, where in found if where.startswith("script:")] == [ORIGIN + "/hidden"]
