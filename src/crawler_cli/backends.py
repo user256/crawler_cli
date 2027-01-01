@@ -27,6 +27,7 @@ from .cookies import build_cookie_header, build_scoped_cookie_header
 from .javascript_urls import _normalise_http_url
 from .models import BodyTruncationReason, BrowserRequestObservation, FetchResponse
 from .proxy_pool import ProxyPool
+from .exposure_inventory import registrable_domain
 from .destination_policy import (
     DefaultDestinationPolicy,
     DestinationPolicy,
@@ -306,7 +307,47 @@ def _override_headers(headers: dict[str, str], overrides: dict[str, str]) -> Non
     headers.update(overrides)
 
 
-def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
+# Credentials keep their own, stricter scoping across redirects; every other
+# configured header follows the registrable-domain rule below.
+_CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _is_downgrade(first_url: str, url: str) -> bool:
+    return urlparse(first_url).scheme.lower() == "https" and urlparse(url).scheme.lower() != "https"
+
+
+def _within_redirect_scope(first_url: str, url: str) -> bool:
+    """True when custom headers meant for *first_url* may follow a redirect to *url*.
+
+    The hop must stay within the registrable domain of the URL first requested
+    and must not fall from https to http. Hosts without a registrable domain
+    (IP addresses, ``localhost``) must match exactly.
+    """
+    if _is_downgrade(first_url, url):
+        return False
+    first_host = (urlparse(first_url).hostname or "").rstrip(".")
+    host = (urlparse(url).hostname or "").rstrip(".")
+    if first_host == host:
+        return True
+    # The suffix list would read "0.1" as the registrable domain of 10.0.0.1.
+    if first_host.rsplit(".", 1)[-1].isdigit() or ":" in first_host:
+        return False
+    domain = registrable_domain(first_host)
+    return domain is not None and registrable_domain(host) == domain
+
+
+def _custom_header_names(config: CrawlConfig) -> set[str]:
+    """Lowercased names of configured headers that are neither User-Agent nor credentials."""
+    names = {name.lower() for name in config.request_headers}
+    if config.auth:
+        names.update(name.lower() for name in config.auth.custom_headers)
+    return names - _CREDENTIAL_HEADERS - {"user-agent"}
+
+
+def _request_headers(config: CrawlConfig, url: str, first_url: str | None = None) -> dict[str, str]:
+    """Headers for a request to *url*, reached by redirect from *first_url* if given."""
+    first_url = first_url or url
     headers = _user_agent_headers(config, url)
     _override_headers(headers, config.request_headers)
     # Scoped cookies (ticket 048) take precedence and are filtered to the
@@ -320,9 +361,28 @@ def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
     if cookie_value:
         existing = headers.get("Cookie")
         headers["Cookie"] = f"{existing}; {cookie_value}" if existing else cookie_value
-    if config.auth and config.auth.applies_to(url):
-        _override_headers(headers, config.auth.auth_headers())
+    auth = config.auth
+    if auth and auth.applies_to(url) and not _is_downgrade(first_url, url):
+        _override_headers(headers, auth.auth_headers())
+    elif auth and auth.applies_to(first_url):
+        # A redirect off the credential host: only non-credential headers go on.
+        _override_headers(
+            headers, {k: v for k, v in auth.custom_headers.items() if k.lower() not in _CREDENTIAL_HEADERS}
+        )
+    if not _within_redirect_scope(first_url, url):
+        dropped = _custom_header_names(config)
+        headers = {name: value for name, value in headers.items() if name.lower() not in dropped}
     return headers
+
+
+def _browser_redirect_headers(config: CrawlConfig, headers: dict[str, str], first_url: str, url: str) -> dict[str, str]:
+    """Apply the redirect rules to the headers of a browser request being followed by hand."""
+    dropped: set[str] = set()
+    if _origin(url) != _origin(first_url):
+        dropped.update(_CREDENTIAL_HEADERS)
+    if not _within_redirect_scope(first_url, url):
+        dropped.update(_custom_header_names(config))
+    return {name: value for name, value in headers.items() if name.lower() not in dropped}
 
 
 # The policy-guarded path disables aiohttp's transparent decompression so the
@@ -335,7 +395,9 @@ def _request_headers(config: CrawlConfig, url: str) -> dict[str, str]:
 _GUARDED_ACCEPT_ENCODING = "gzip, deflate, br"
 
 
-def _guarded_request_headers(config: CrawlConfig, url: str, *, minimal: bool) -> dict[str, str]:
+def _guarded_request_headers(
+    config: CrawlConfig, url: str, *, minimal: bool, first_url: str | None = None
+) -> dict[str, str]:
     """Headers for one policy-pinned request.
 
     ``minimal`` reproduces the robots.txt hardening documented on
@@ -343,7 +405,7 @@ def _guarded_request_headers(config: CrawlConfig, url: str, *, minimal: bool) ->
     Authorization, and ``request_headers`` are intentionally omitted so site
     credentials are never sent while resolving a robots policy.
     """
-    headers = _user_agent_headers(config, url) if minimal else _request_headers(config, url)
+    headers = _user_agent_headers(config, url) if minimal else _request_headers(config, url, first_url)
     headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
     return headers
 
@@ -891,6 +953,23 @@ class AiohttpBackend(FetchBackend):
             )
         return self._session
 
+    def _redirect_header_kwargs(self, first_url: str) -> dict[str, Any]:
+        """Re-scope custom headers on every hop aiohttp follows by itself."""
+        names = _custom_header_names(self.config)
+        if not names:
+            return {}
+
+        async def scope(request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType):
+            wanted = _request_headers(self.config, str(request.url), first_url)
+            for name in names:
+                request.headers.pop(name, None)
+            for name, value in wanted.items():
+                if name.lower() in names:
+                    request.headers[name] = value
+            return await handler(request)
+
+        return {"middlewares": (scope,)}
+
     async def fetch(self, url: str) -> FetchResponse:
         self._guard_request_url(url)
         session = await self._get_session()
@@ -906,6 +985,7 @@ class AiohttpBackend(FetchBackend):
                 ssl=self._get_ssl_context(),
                 auth=auth,
                 proxy=proxy,
+                **self._redirect_header_kwargs(url),
             )
             response = await response_cm.__aenter__()
         except Exception:
@@ -1034,10 +1114,14 @@ class AiohttpBackend(FetchBackend):
             ) as session:
                 async with session.get(
                     url,
-                    headers=_guarded_request_headers(self.config, url, minimal=minimal_headers),
+                    headers=_guarded_request_headers(
+                        self.config, url, minimal=minimal_headers, first_url=requested_url
+                    ),
                     allow_redirects=False,
                     ssl=self._get_ssl_context(),
-                    auth=None if minimal_headers else _basic_auth(self.config, url),
+                    auth=None
+                    if minimal_headers or _is_downgrade(requested_url, url)
+                    else _basic_auth(self.config, url),
                 ) as response:
                     ttfb = time.monotonic() - started
                     header_map = dict(response.headers)
@@ -1169,15 +1253,16 @@ class CurlCffiBackend(FetchBackend):
         return self._session
 
     _MAX_REDIRECTS = 30
-    _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
-    async def _open(self, session: AsyncSession, url: str, *, credentials: bool = True) -> tuple[Any, str | None]:
+    async def _open(
+        self, session: AsyncSession, url: str, *, first_url: str, credentials: bool = True
+    ) -> tuple[Any, str | None]:
         """Open one hop (no redirect following); return the streamed response and its proxy.
 
         ``credentials=False`` drops auth headers and basic credentials, as curl
         itself does when a redirect leaves the original origin.
         """
-        headers = _request_headers(self.config, url)
+        headers = _request_headers(self.config, url, first_url)
         auth = None
         if credentials:
             if self.config.auth and self.config.auth.applies_to(url):
@@ -1185,10 +1270,7 @@ class CurlCffiBackend(FetchBackend):
         else:
             # Cross-origin hop: send no credential of any source. Scoped
             # cookies are already filtered to this URL's own domain/path.
-            dropped = {"authorization", "proxy-authorization", "cookie"}
-            if self.config.auth:
-                dropped.update(name.lower() for name in self.config.auth.auth_headers())
-            headers = {name: value for name, value in headers.items() if name.lower() not in dropped}
+            headers = {name: value for name, value in headers.items() if name.lower() not in _CREDENTIAL_HEADERS}
             scoped = build_scoped_cookie_header(self.config.scoped_cookies, url) if self.config.scoped_cookies else ""
             if scoped:
                 headers["Cookie"] = scoped
@@ -1231,13 +1313,13 @@ class CurlCffiBackend(FetchBackend):
         current_url = url
         for _ in range(self._MAX_REDIRECTS + 1):
             same_origin = _origin(current_url) == _origin(url)
-            response, request_proxy = await self._open(session, current_url, credentials=same_origin)
+            response, request_proxy = await self._open(session, current_url, first_url=url, credentials=same_origin)
             location = (
                 next((str(v) for k, v in response.headers.items() if str(k).lower() == "location"), None)
                 if self.config.follow_redirects
                 else None
             )
-            if response.status_code not in self._REDIRECT_STATUSES or not location:
+            if response.status_code not in _REDIRECT_STATUSES or not location:
                 break
             redirect_chain.append({"url": current_url, "status": response.status_code})
             with contextlib.suppress(Exception):
@@ -1379,6 +1461,31 @@ class PlaywrightBackend(FetchBackend):
     @staticmethod
     def _timeout_ms(seconds: float) -> int:
         return max(1, int(seconds * 1000))
+
+    async def _fulfill_following_redirects(self, route: Any, request: Any, headers: dict[str, str]) -> None:
+        """Fetch a browser request hop by hop so each redirect gets its own headers.
+
+        ``route.fetch`` left to follow redirects itself only strips
+        Authorization, so custom headers reached whatever host it was sent to.
+        """
+        first_url = current = request.url
+        method, body = request.method, request.post_data_buffer
+        for _ in range(CurlCffiBackend._MAX_REDIRECTS + 1):
+            response = await route.fetch(
+                url=current,
+                method=method,
+                post_data=body,
+                headers=_browser_redirect_headers(self.config, headers, first_url, current),
+                max_redirects=0,
+            )
+            location = response.headers.get("location")
+            if response.status not in _REDIRECT_STATUSES or not location:
+                await route.fulfill(response=response)
+                return
+            current = urljoin(current, location)
+            if response.status == 303 or (response.status in {301, 302} and method == "POST"):
+                method, body = "GET", None
+        raise RuntimeError(f"Too many redirects while fetching {first_url!r}")
 
     def _playwright_proxy_setting(self) -> dict[str, str] | None:
         """Build Playwright's proxy dict (server + optional user/pass) from the
@@ -1828,15 +1935,13 @@ class PlaywrightBackend(FetchBackend):
 
                 async def _auth_route(route, request):
                     headers = request.headers.copy()
-                    headers.update(auth_headers)
+                    _override_headers(headers, auth_headers)
                     try:
-                        # route.fetch automatically follows redirects and natively
-                        # strips custom headers (like Authorization) on cross-origin
-                        # hops, while preserving them for same-origin (ticket 129).
-                        response = await route.fetch(headers=headers)
-                        await route.fulfill(response=response)
+                        await self._fulfill_following_redirects(route, request, headers)
                     except Exception:
-                        await route.continue_(headers=headers)
+                        # Not continue_(headers=...): Chromium would carry the
+                        # headers along any redirect to any host.
+                        await route.abort()
 
                 with contextlib.suppress(Exception):
                     await page.route(_auth_match, _auth_route)
