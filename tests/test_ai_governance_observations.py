@@ -66,7 +66,9 @@ async def _run(tmp_path: Path, hosts: list[str], outcomes: dict[str, object], *,
     store = SimpleNamespace(close=AsyncMock())
     reports = SimpleNamespace(
         _run_id=AsyncMock(return_value="qa"),
-        technical_audit_context=AsyncMock(return_value={**CONTEXT, "seed_hosts": hosts}),
+        technical_audit_context=AsyncMock(
+            return_value={**CONTEXT, "seed_hosts": hosts, "seed_origins": [f"https://{host}" for host in hosts]}
+        ),
         https_response_headers=AsyncMock(return_value=[]),
     )
     engine = SimpleNamespace(_bounded_fetch_response=AsyncMock(side_effect=fetch), close=AsyncMock())
@@ -297,7 +299,9 @@ async def _run_llms(tmp_path: Path, llms_outcome: object) -> tuple[int, str, dic
     store = SimpleNamespace(close=AsyncMock())
     reports = SimpleNamespace(
         _run_id=AsyncMock(return_value="qa"),
-        technical_audit_context=AsyncMock(return_value={**CONTEXT, "seed_hosts": ["one.example"]}),
+        technical_audit_context=AsyncMock(
+            return_value={**CONTEXT, "seed_hosts": ["one.example"], "seed_origins": ["https://one.example"]}
+        ),
         https_response_headers=AsyncMock(return_value=[]),
     )
     engine = SimpleNamespace(
@@ -505,3 +509,32 @@ async def test_bounded_fetch_reports_nothing_on_success() -> None:
     finally:
         await engine.close()
     assert response is not None and reasons == []
+
+
+@pytest.mark.asyncio
+async def test_ai_governance_reads_the_runs_real_origin(tmp_path) -> None:
+    """Scheme and port are the run's, not rebuilt from the host name."""
+    fetched: list[str] = []
+
+    async def fetch(url: str, on_skip=None):
+        fetched.append(url)
+        return ALLOW_ALL
+
+    context = {**CONTEXT, "seed_hosts": ["one.example"], "seed_origins": ["http://one.example:8080"]}
+    reports = SimpleNamespace(
+        _run_id=AsyncMock(return_value="qa"), technical_audit_context=AsyncMock(return_value=context)
+    )
+    engine = SimpleNamespace(_bounded_fetch_response=AsyncMock(side_effect=fetch), close=AsyncMock())
+    target = tmp_path / "observations.json"
+    args = cli._build_parser().parse_args(
+        ["technical-audit-observations", "--crawl-run-id", "qa", "--out", str(target), "--ai-governance"]
+    )
+    with (
+        patch.object(cli, "_store_from_args", return_value=SimpleNamespace(close=AsyncMock())),
+        patch.object(cli, "CrawlReports", return_value=reports),
+        patch.object(cli, "CrawlEngine", return_value=engine),
+        patch.object(cli, "collect_ai_governance", AsyncMock(return_value={"llms_files": []})),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        assert await cli._run_technical_audit_observations(args) == cli.EXIT_SUCCESS
+    assert fetched == ["http://one.example:8080/robots.txt"]

@@ -50,9 +50,139 @@ crawler-cli technical-audit-questions --audit audit.json --site-profile profile.
   queried and OCSP stapling is not observed, so `preload_status` and
   `ocsp_stapled` stay null and Q63 cannot reach Healthy from this source.
 
-Other kinds, such as render traces, mobile renders, locale probes and supplied
-Google records, are written directly in the format below by the tool or analyst
-that collected them.
+Other kinds, such as listing controls, image resources and supplied Google
+records, are written directly in the format below by the tool or analyst that
+collected them.
+
+### Live probes: hosts, paths, links and renders (ticket 409)
+
+```sh
+crawler-cli technical-audit-observations --crawl-run-id RUN --out observed.json \
+  --site-profile profile.json --scope-manifest manifest.json \
+  --probe-hosts \
+  --probe-utility-paths paths.json \
+  --recheck-external-links \
+  --render-trace --mobile-render
+```
+
+Each probe is opt-in. All of them fetch through the guarded engine, so robots
+rules, scope, the destination guard, the circuit breaker, `--probe-delay` and
+challenge detection apply, and the command sends no cookies or credentials. The
+HTTP probes take the transport options above; the browser probes use only
+`--custom-ua`, `--probe-delay` and `--no-challenge-detection`.
+
+`--scope-manifest` (`crawler-cli/scope-manifest/1`) is required by
+`--probe-hosts` and `--recheck-external-links`, and by every live probe when the
+crawl run itself used an authorisation scope. Without a manifest, path and
+render probes stay on the run's seed and declared hosts.
+
+| Flag | Kind | What is requested | Cap (default, maximum) |
+|---|---|---|---|
+| `--probe-hosts` | `host-probe` | `https://HOST/` for each `nonproduction_hosts` entry of `--site-profile` that the manifest authorises; others are not even resolved | `--probe-hosts-max` 10, 25 |
+| `--probe-utility-paths FILE` | `utility-path-probe` | each approved path on each seed origin | `--utility-paths-max` 20, 100 |
+| `--recheck-external-links` | `external-link-recheck` | external `<a href>` targets found in stored HTML whose origin the manifest lists | `--external-links-max` 25, 25; 10,000 link instances, 25 source pages per target |
+| `--render-trace`, `--mobile-render` | `render-trace`, `mobile-render` | saved 200 HTML pages, round-robin by template; mobile is a 390x844 touch viewport | `--render-per-template` 3; `--render-max-pages` 10, 50 |
+
+A link is reported broken only when it and one retry both return a 4xx other
+than 401, 403, 408 or 429. A working retry clears it; a blocked, untested or failed retry
+leaves it `inconclusive`. Live probes of the run's own site use its recorded
+seed origins, scheme and port included.
+
+The utility path policy is the operator's approved list:
+
+```json
+{
+  "protected": ["/admin/", {"path": "/drafts/", "protected_content_marker": "Unpublished draft"}],
+  "public-utility": ["/preview/example"]
+}
+```
+
+A protected URL is counted as denied on a 401, 404, 410 or a redirect to a
+login URL (which is not followed), and as exposed only when a 200 body contains
+its `protected_content_marker`. A 200 that asks for a password and lacks the
+marker is denied. Any other 200, including a login page with no marker to
+compare against, is `inconclusive`.
+
+Redirects of a probed URL are never left to the backend or browser. Each hop is
+a new request with the same scope, destination, robots, delay and circuit-breaker
+checks as the first one, including the hops of a redirected robots.txt. A hop
+that may not be requested is recorded as `redirect_refused` with the reason; more
+than 10 hops is `capped`. In a render this covers server redirects of the
+top-level page.
+
+### What a render may request, and what it measures
+
+- The browser makes one top-level navigation to an admitted URL. A later
+  meta-refresh or script navigation is not requested and not followed: the record
+  is `inconclusive` (`client_side_navigation`), because a second page would not
+  keep the first one's state. A history API change to another path or query is
+  treated the same way.
+- A document replaced without a request (`about:blank`, `blob:`, `javascript:`,
+  `document.open`) is `inconclusive` (`document_replaced`). A form POST is
+  `redirect_refused`. Popups are blocked.
+- Settled decision: a scope manifest governs the pages a render navigates to,
+  including top-level redirects and script navigations, and not the subresources
+  or iframes those pages load. That matches ordinary `--js` crawls, and the render
+  trace exists to measure those resources. Iframes, subresources, workers and
+  speculative loads (prefetch, prerender) therefore need no manifest entry and
+  are not checked against robots.txt. The destination guard applies to all of
+  them.
+- Every connection the browser opens goes through a loopback proxy that refuses a
+  private or otherwise denied address and connects to the address it checked.
+  This includes each server redirect hop of an iframe or subresource. WebRTC and
+  WebTransport, whose UDP the proxy does not carry, are disabled or unusable. The
+  proxy serves only the browser of the current run, which authenticates with a
+  random secret that is never forwarded or stored; a browser that cannot keep it
+  from sites makes the record `unavailable`. Connections (128), heads (64 KiB,
+  10 s), request bodies (10 MiB), responses and each direction of a tunnel
+  (64 MiB), connects (10 s) and unanswered waits (30 s; 120 s for a tunnel,
+  which is longer than a render waits) are bounded; a render during which a
+  bound was reached is `capped` (`proxy_limit:...`). A spare or kept-alive
+  connection that is closed for being quiet loses nothing and is not counted. The
+  proxy connects directly, so a render cannot be combined with another proxy,
+  Obscura or a CDP endpoint, and an environment proxy is not used.
+- Headers, cookies and credentials configured through the library (the command
+  has no options for them) follow the same rules as a `--js` crawl: credentials
+  stay on their own origin, other custom headers and domainless cookies follow a
+  redirect only within the first URL's registrable domain, and a scoped
+  User-Agent stays with a redirect. Probes and robots matching use the same
+  effective User-Agent. robots.txt is fetched without credentials, by the
+  engine's own guarded HTTP request and not through the browser or its proxy.
+
+Every record has a `state`. Only `answered` records carry the fields the
+answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
+`server_error`, `http_error` (renders only), `redirect_refused`, `robots_disallowed`,
+`robots_unavailable`, `timeout` (including a render that never settled),
+`transport_error`, `destination_denied`, `out_of_scope`, `not_authorised`,
+`not_admitted`, `capped`,
+`inconclusive` (including a link that failed once and whose retry was not a
+second broken answer, and a mobile render whose raw HTML was missing or
+truncated or had no words, so the content ratio is unknown; see also the two
+reasons above) and `unavailable` (Playwright missing or unable to start; the
+record and collection scope carry the reason). Any of these, or a cap that left
+something out, makes the collection partial.
+
+Limits of these sources:
+
+- `host-probe` covers the profile list only; hosts found in links or
+  certificate logs are not discovered, so it is always `partial` and Q27 and Q77
+  never read Healthy from it. The same applies to `--exposure-inventory`.
+- The curl_cffi probes resolve a name to check it before requesting it, but
+  connect on their own lookup; the default aiohttp probes and the browser probes
+  pin the checked address.
+- A subresource that asks for a login can leave the page loading, so the render
+  is `timeout`.
+- A speculative load is a GET that scope and robots rules do not cover, like any
+  other request a page makes for itself. Chromium offers no reliable switch to
+  turn speculation rules off.
+- The browser probes fetch the top-level document with Playwright's network
+  stack, so that redirects can be held back. A site that fingerprints TLS may
+  challenge it; that is recorded as `challenged`.
+- External links come from stored raw HTML, so links added by JavaScript are
+  not rechecked.
+- Renders are lab measurements without interaction, so INP is not recorded.
+  `overlay_viewport_share` samples a 20x20 grid for fixed or sticky layers that
+  do not wrap the main content.
 
 ## Format
 
@@ -122,3 +252,10 @@ runner always leaves Q104 Pending and never drafts a ticket for it.
   only. They do not claim that crawler_cli queried Google or observed all
   search results.
 - A failed Q26 run gate downgrades every observed Yes answer to Needs validation.
+- `host-probe`, `utility-path-probe`, `external-link-recheck`, `render-trace`
+  and `mobile-render` answers are never Healthy unless the audit's
+  `audit-run-integrity` check passed. Defects they did observe are still
+  reported.
+- A status of 304, 408, 429, 5xx or below 200 says nothing about the page, as
+  in the current site-file checks: such a record is untested, and a probe
+  records it as `rate_limited`, `server_error`, `timeout` or `inconclusive`.
