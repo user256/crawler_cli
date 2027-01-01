@@ -1359,12 +1359,16 @@ class MemoryStore:
     async def get_crawl_run(self, run_id: str) -> CrawlRunRecord | None:
         return self.crawl_runs.get(run_id)
 
-    async def record_session_observation(self, run_id: str, session_id: str, event: str, payload: dict[str, object]) -> None:
+    async def record_session_observation(
+        self, run_id: str, session_id: str, event: str, payload: dict[str, object]
+    ) -> None:
         if event not in {"started", "finished"} or run_id not in self.crawl_runs:
             raise ValueError("invalid crawl session observation")
         if any(row["session_id"] == session_id and row["event"] == event for row in self.session_observations):
             raise ValueError("duplicate crawl session observation")
-        self.session_observations.append({"run_id": run_id, "session_id": session_id, "event": event, "payload": dict(payload)})
+        self.session_observations.append(
+            {"run_id": run_id, "session_id": session_id, "event": event, "payload": dict(payload)}
+        )
 
     async def update_crawl_run_status(self, run_id: str, status: str) -> None:
         run = self.crawl_runs.get(run_id)
@@ -1991,13 +1995,19 @@ class AsyncpgStore:
                         )
         return int(session_id)
 
-    async def record_session_observation(self, run_id: str, session_id: str, event: str, payload: dict[str, object]) -> None:
+    async def record_session_observation(
+        self, run_id: str, session_id: str, event: str, payload: dict[str, object]
+    ) -> None:
         await self.connect()
         assert self.pool is not None
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO crawl_session_observations (run_id, session_id, event, observed_at, payload_json) VALUES ($1, $2, $3, $4, $5)",
-                run_id, session_id, event, int(time.time()), json.dumps(payload, sort_keys=True),
+                run_id,
+                session_id,
+                event,
+                int(time.time()),
+                json.dumps(payload, sort_keys=True),
             )
 
     async def update_crawl_run_status(self, run_id: str, status: str) -> None:

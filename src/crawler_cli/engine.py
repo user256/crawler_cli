@@ -2826,15 +2826,20 @@ class CrawlEngine:
                     "compatibility_config": run_snapshot,
                 },
             )
-            await observe_session("finished", {
-                "crawl_run_status": crawl_run_status,
-                "frontier_coverage": job.frontier_coverage,
-                "evidence_status": "unverified_session_observation",
-            })
+            await observe_session(
+                "finished",
+                {
+                    "crawl_run_status": crawl_run_status,
+                    "frontier_coverage": job.frontier_coverage,
+                    "evidence_status": "unverified_session_observation",
+                },
+            )
             return job
         except Exception:
             await self._set_crawl_run_status(crawl_run_id, "failed")
-            await observe_session("finished", {"crawl_run_status": "failed", "evidence_status": "unverified_session_observation"})
+            await observe_session(
+                "finished", {"crawl_run_status": "failed", "evidence_status": "unverified_session_observation"}
+            )
             raise
         finally:
             if _jsonl_fh is not None:
