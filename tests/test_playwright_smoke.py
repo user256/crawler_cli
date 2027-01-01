@@ -12,7 +12,7 @@ import pytest_asyncio
 from aiohttp import web
 
 from crawler_cli import destination_proxy
-from crawler_cli.audit_render_probes import PageProbe, collect_render_observations
+from crawler_cli.audit_render_probes import MOBILE_VIEWPORT, PageProbe, collect_render_observations
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.auth import AuthConfig
 from crawler_cli.backends import PlaywrightBackend
@@ -1308,3 +1308,97 @@ async def test_render_follows_the_first_of_repeated_location_lines() -> None:
         await runner.cleanup()
     assert record["state"] == "answered", record
     assert "/first" in seen and "/second" not in seen and "/first, /second" not in seen
+
+
+_HEADER = '<header style="position:sticky;top:0;height:66px;background:#fff">Shop</header>'
+_CARD = "position:fixed;left:16px;top:398px;width:358px;height:430px;background:#fff;border-radius:16px"
+_DIM = "position:fixed;inset:0;background:rgba(0,0,0,.6)"
+_CONSENT = f'<div style="{_CARD}">We use cookies <button>Accept</button></div>'
+_CARD_SHARE = 358 * 430 / (390 * 844)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overlay", "share", "kind"),
+    [
+        (_HEADER + _CONSENT, _CARD_SHARE, "cookie-consent"),
+        (f'<div style="{_DIM};background:#000;color:#fff">Are you over 18?</div>', 1.0, "age-gate"),
+        (
+            _HEADER + '<div style="position:fixed;left:0;right:0;bottom:0;height:211px;background:#eee">'
+            "Cookie consent</div>",
+            0.25,
+            "cookie-consent",
+        ),
+        (_HEADER, 0.0, None),
+        ('<div style="position:fixed;top:0;left:0;right:0;height:66px;background:#fff">Menu</div>', 0.0, None),
+        (f'<div style="{_DIM}"></div>{_CONSENT}', 1.0, "cookie-consent"),
+        (f'<div style="{_DIM}">{_CONSENT}</div>', 1.0, "cookie-consent"),
+        ("", 0.0, None),
+        # A modal dialog holds the whole page behind it.
+        (
+            "<dialog id=d>We use cookies</dialog><script>document.getElementById('d').showModal()</script>",
+            1.0,
+            "cookie-consent",
+        ),
+        # A page may forbid inline styles; click-through overlays are still measured.
+        (
+            "<meta http-equiv=Content-Security-Policy content=\"style-src 'none'\">"
+            "<div id=c>Join us</div><script>const s = new CSSStyleSheet(); s.replaceSync("
+            "'#c{position:fixed;inset:0;background:#000;pointer-events:none}'); document.adoptedStyleSheets=[s]</script>",
+            1.0,
+            "fixed overlay",
+        ),
+        # A transparent wrapper is not what it wraps.
+        (f'<div style="position:fixed;inset:0;pointer-events:none">{_CONSENT}</div>', _CARD_SHARE, "cookie-consent"),
+        (
+            '<div style="position:fixed;inset:0;pointer-events:none;background:rgba(0,0,0,.7)">Join us</div>',
+            1.0,
+            "fixed overlay",
+        ),
+        # Decoration behind the page covers nothing.
+        ('<div style="position:fixed;inset:0;z-index:-1;background:#ddd"></div>', 0.0, None),
+        ('<div style="position:fixed;inset:0;opacity:0;background:#000"></div>', 0.0, None),
+        # Two unrelated layers are not added together.
+        (
+            '<div style="position:fixed;left:0;top:100px;width:390px;height:300px;background:#eee">Offer</div>'
+            '<div style="position:fixed;left:0;top:500px;width:390px;height:200px;background:#eee">Cookies</div>',
+            300 / 844,
+            "fixed overlay",
+        ),
+        (
+            f"<div id=host></div><script>document.getElementById('host').attachShadow({{mode:'open'}})"
+            f".innerHTML = '<div style=\"{_CARD}\">We use cookies</div>'</script>",
+            _CARD_SHARE,
+            "cookie-consent",
+        ),
+    ],
+    ids=[
+        "header-and-consent-card",
+        "age-gate",
+        "bottom-consent-bar",
+        "sticky-header-only",
+        "fixed-top-bar-only",
+        "sibling-backdrop-and-card",
+        "nested-backdrop-and-card",
+        "none",
+        "modal-dialog",
+        "strict-style-csp",
+        "transparent-wrapper",
+        "click-through-dim",
+        "background-layer",
+        "invisible-layer",
+        "two-unrelated",
+        "shadow-root",
+    ],
+)
+async def test_mobile_overlay_share_is_the_one_largest_overlay(overlay: str, share: float, kind: str | None) -> None:
+    viewport = "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    page = f"{viewport}<body style='margin:0'><main>{'<p>Product text here.</p>' * 40}</main>{overlay}</body>"
+    engine = _render_engine()
+    # The command's phone viewport.
+    engine.config.playwright_viewport_width, engine.config.playwright_viewport_height = MOBILE_VIEWPORT
+    async with server({"/": (200, page, "")}) as (source, _):
+        record = await _render_one(engine, f"{source}/", mobile=True)
+    assert record["state"] == "answered", record
+    assert record["overlay_viewport_share"] == pytest.approx(share, abs=0.01), record
+    assert record["overlay_kind"] == kind, record

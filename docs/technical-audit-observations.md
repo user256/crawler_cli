@@ -181,8 +181,29 @@ Limits of these sources:
 - External links come from stored raw HTML, so links added by JavaScript are
   not rechecked.
 - Renders are lab measurements without interaction, so INP is not recorded.
-  `overlay_viewport_share` samples a 20x20 grid for fixed or sticky layers that
-  do not wrap the main content.
+
+### The mobile overlay share
+
+`overlay_viewport_share` is the share of the 390x844 viewport visibly covered, on
+load, by the one largest overlay, and `overlay_kind` (`cookie-consent`,
+`age-gate` or `fixed overlay`, from its text) describes that same overlay. It is
+0 with a null kind when there is none.
+
+- An overlay is an outermost `fixed` or `sticky` element, with everything inside
+  it, that does not wrap the main content. Open shadow roots are included.
+- The viewport is hit-tested on a 4px grid, so clipping, stacking order and
+  rounded corners are the browser's. A point belongs to the topmost element that
+  paints there (a background of at least 5% alpha, an image or other replaced
+  content, or a positioned pseudo-element). Clear wrappers cover nothing;
+  click-through (`pointer-events: none`) overlays still count. Layers behind the
+  page or under 10% opacity do not.
+- Overlays are not added together. The exception is a painted layer covering at
+  least 90% of the viewport (a backdrop): it and the overlays shown with it are
+  one dialog. A modal `<dialog>` holds the whole viewport.
+- Site furniture is not an overlay: a `header` or `nav` element, or a banner,
+  navigation or toolbar role, up to 30% of the viewport high; and a bar along the
+  top up to 20% high with no cookie, consent or age wording. A bottom bar without
+  that markup is measured as an overlay.
 
 ## Format
 

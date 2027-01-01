@@ -113,38 +113,181 @@ _TRACE_SCRIPT = """
 }
 """
 
-# Share of a 20x20 viewport grid whose topmost element sits in a fixed or sticky
-# layer that does not wrap the page's main content.
-_OVERLAY_SCRIPT = """
+# Visible share of the largest overlay. The viewport is hit-tested on a 4px grid,
+# so clipping, stacking order and rounded corners are the browser's own. Each point
+# goes to the topmost element that paints there; the outermost fixed or sticky
+# ancestor of that element is its layer.
+_OVERLAY_SCRIPT = r"""
 () => {
-  const columns = 20, rows = 20;
-  const hits = new Map();
-  for (let x = 0; x < columns; x++) {
-    for (let y = 0; y < rows; y++) {
-      let node = document.elementFromPoint((x + 0.5) * innerWidth / columns, (y + 0.5) * innerHeight / rows);
-      let layer = null;
-      for (; node && node !== document.body && node !== document.documentElement; node = node.parentElement) {
-        const position = getComputedStyle(node).position;
-        if (position === 'fixed' || position === 'sticky') layer = node;
+  const FURNITURE = 'header, nav, [role="banner"], [role="navigation"], [role="toolbar"]';
+  const REPLACED = /^(img|video|canvas|svg|iframe|object|embed|input|button|select|textarea)$/i;
+  const COOKIE = /cookie|consent/;
+  const AGE = /\b(18|21)\s*\+|over (18|21)|your age|age verif|age-?gate/;
+  const parentOf = (node) => node.assignedSlot || node.parentElement || node.getRootNode().host || null;
+  const memo = (compute) => {
+    const seen = new Map();
+    return (node) => {
+      if (!seen.has(node)) seen.set(node, compute(node));
+      return seen.get(node);
+    };
+  };
+  const visible = (style) => {
+    if (style.backgroundImage !== 'none') return true;
+    const color = style.backgroundColor;
+    if (color === 'transparent') return false;
+    const alpha = color.match(/(?:rgba\([^,]+,[^,]+,[^,]+,|\/)\s*([\d.]+)(%?)\s*\)$/);
+    return !alpha || Number(alpha[1]) / (alpha[2] ? 100 : 1) >= 0.05;
+  };
+  const paints = memo((node) => {
+    if (REPLACED.test(node.localName) || node.ownerSVGElement || node.matches(':modal')) return true;
+    const style = getComputedStyle(node);
+    if (visible(style) || (style.backdropFilter && style.backdropFilter !== 'none')) return true;
+    return ['::before', '::after'].some((pseudo) => {
+      const part = getComputedStyle(node, pseudo);
+      return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part);
+    });
+  });
+  const opacity = memo((node) => {
+    const parent = parentOf(node);
+    return Number(getComputedStyle(node).opacity) * (parent ? opacity(parent) : 1);
+  });
+  const layerOf = memo((node) => {
+    let layer = null;
+    for (; node && node !== document.body && node !== document.documentElement; node = parentOf(node)) {
+      const style = getComputedStyle(node);
+      if ((style.position === 'fixed' || style.position === 'sticky') && !(Number(style.zIndex) < 0)
+          && !node.querySelector('main, [role="main"], article')) layer = node;
+    }
+    return layer;
+  });
+  const furnitureOf = (node, layer) => {
+    for (; node; node = parentOf(node)) {
+      if (node.matches(FURNITURE)) {
+        const own = node === layer || !paints(layer);
+        return own && node.getBoundingClientRect().height <= innerHeight * 0.3;
       }
-      if (layer && !layer.querySelector('main, [role="main"], article')) {
-        hits.set(layer, (hits.get(layer) || 0) + 1);
-      }
+      if (node === layer) break;
+    }
+    return false;
+  };
+  const textOf = (node) => {
+    let text = node.id + ' ' + (node.getAttribute('class') || '') + ' ' + node.textContent;
+    for (const inner of [node, ...node.querySelectorAll('*')]) {
+      if (inner.shadowRoot) text += ' ' + Array.from(inner.shadowRoot.children, textOf).join(' ');
+    }
+    return text.toLowerCase();
+  };
+  const stack = (root, x, y, out, done) => {
+    for (const node of root.elementsFromPoint(x, y)) {
+      if (node.getRootNode() !== root || done.has(node)) continue;
+      done.add(node);
+      if (node.shadowRoot) stack(node.shadowRoot, x, y, out, done);
+      out.push(node);
+    }
+    return out;
+  };
+
+  // Click-through overlays are still seen, so make them hit-testable for the
+  // measurement. A constructed sheet is not subject to the page's style CSP.
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync('*, *::before, *::after { pointer-events: auto !important; }');
+  const roots = [document];
+  for (const root of roots) {
+    for (const node of root.querySelectorAll('*')) if (node.shadowRoot) roots.push(node.shadowRoot);
+  }
+  for (const root of roots) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
+
+  const columns = Math.ceil(innerWidth / 4), rows = Math.ceil(innerHeight / 4);
+  const layers = new Map();
+  // Hit tests are slow on a large page, so only points a layer could paint are tested.
+  const wanted = new Uint8Array(columns * rows);
+  const want = (node) => {
+    if (!paints(node)) return;
+    // A pseudo-element or a modal's backdrop can reach beyond the element's box.
+    const box = node.matches(':modal') || !visible(getComputedStyle(node))
+      ? {left: 0, top: 0, right: innerWidth, bottom: innerHeight} : node.getBoundingClientRect();
+    const first = Math.max(0, Math.floor(box.top * rows / innerHeight));
+    const last = Math.min(rows, Math.ceil(box.bottom * rows / innerHeight));
+    const left = Math.max(0, Math.floor(box.left * columns / innerWidth));
+    const right = Math.min(columns, Math.ceil(box.right * columns / innerWidth));
+    for (let row = first; right > left && row < last; row++) wanted.fill(1, row * columns + left, row * columns + right);
+  };
+  const subtree = (node) => {
+    want(node);
+    for (const child of [...(node.shadowRoot?.children || []), ...node.children]) subtree(child);
+  };
+  const outermost = new Set();
+  for (const root of roots) {
+    for (const node of root.querySelectorAll('*')) {
+      const position = getComputedStyle(node).position;
+      if (position !== 'fixed' && position !== 'sticky') continue;
+      const layer = layerOf(node);
+      if (layer) outermost.add(layer);
     }
   }
-  let total = 0, largest = null;
-  for (const [node, count] of hits) {
-    total += count;
-    if (!largest || count > hits.get(largest)) largest = node;
+  outermost.forEach(subtree);
+  const topAt = (x, y) => {
+    let node = document.elementFromPoint(x, y);
+    while (node?.shadowRoot) {
+      const inner = node.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === node || inner.getRootNode() !== node.shadowRoot) break;
+      node = inner;
+    }
+    return node;
+  };
+  const painting = (x, y) => {
+    const top = topAt(x, y);
+    if (top && opacity(top) >= 0.1 && paints(top)) return top;
+    for (const node of stack(document, x, y, [], new Set())) {
+      // What lies under the body is the page's background, not an overlay.
+      if (node === document.body || node === document.documentElement) break;
+      if (opacity(node) >= 0.1 && paints(node)) return node;
+    }
+    return null;
+  };
+  try {
+    for (let column = 0; column < columns; column++) {
+      for (let row = 0; row < rows; row++) {
+        if (!wanted[row * columns + column]) continue;
+        const node = painting((column + 0.5) * innerWidth / columns, (row + 0.5) * innerHeight / rows);
+        const layer = node && layerOf(node);
+        if (!layer || furnitureOf(node, layer)) continue;
+        const found = layers.get(layer) || {cells: 0, top: rows, bottom: 0};
+        found.cells += 1;
+        found.top = Math.min(found.top, row);
+        found.bottom = Math.max(found.bottom, row + 1);
+        layers.set(layer, found);
+      }
+    }
+  } finally {
+    for (const root of roots) root.adoptedStyleSheets = root.adoptedStyleSheets.filter((item) => item !== sheet);
   }
+
+  let groups = [];
+  for (const [node, found] of layers) {
+    const text = textOf(node);
+    // A thin bar along the top is a header even without the markup for one.
+    if (found.top === 0 && found.bottom <= rows * 0.2 && !COOKIE.test(text) && !AGE.test(text)) continue;
+    const box = node.getBoundingClientRect();
+    const width = Math.min(box.right, innerWidth) - Math.max(box.left, 0);
+    const height = Math.min(box.bottom, innerHeight) - Math.max(box.top, 0);
+    const backdrop = paints(node) && width * height >= innerWidth * innerHeight * 0.9;
+    groups.push({cells: found.cells, text, backdrop});
+  }
+  // A backdrop and the layers shown over it are one dialog.
+  if (groups.some((group) => group.backdrop)) {
+    groups = [{
+      cells: groups.reduce((sum, group) => sum + group.cells, 0),
+      text: groups.map((group) => group.text).join(' '),
+    }];
+  }
+  const largest = groups.reduce((best, group) => (!best || group.cells > best.cells ? group : best), null);
   let kind = null;
   if (largest) {
-    const text = (largest.id + ' ' + largest.className + ' ' + largest.textContent).toLowerCase();
-    if (/cookie|consent/.test(text)) kind = 'cookie-consent';
-    else if (/\\b(18|21)\\s*\\+|over (18|21)|your age|age verif|age-?gate/.test(text)) kind = 'age-gate';
-    else kind = 'fixed overlay';
+    kind = COOKIE.test(largest.text) ? 'cookie-consent' : AGE.test(largest.text) ? 'age-gate' : 'fixed overlay';
   }
-  return {overlay_viewport_share: Math.round(total / (columns * rows) * 1000) / 1000, overlay_kind: kind};
+  const share = largest ? largest.cells / (columns * rows) : 0;
+  return {overlay_viewport_share: Math.round(share * 1000) / 1000, overlay_kind: kind};
 }
 """
 
