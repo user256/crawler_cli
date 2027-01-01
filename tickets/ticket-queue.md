@@ -819,3 +819,7 @@ reuses either range. Both sets of duplicate-numbered files are kept (see the tab
 - `408` `superseded` [Port the question runner and stream collectors onto master's audit contract](./ticket-408-port-question-runner-onto-master-contract.md) — **P1:** the `feature/technical-audit-183` lineage cannot merge textually; per-check port with the Rainbet evidence matrix. **Reconciled 2027-01-01:** superseded by PR #118 (`72629af`, ticket 409), which made the question-runner lineage master's audit and carried the crawler core across. Outside 408's scope: missing probe producers (409 follow-ups) and run-level collectors (ticket 430).
 - `409` `merged; follow-ups open` [Replace the old technical audit with the three-stream audit](./ticket-409-new-audit-replaces-old.md) — **P0:** PR #118 merged; deletion and saved Rainbet replay complete. Missing probe producers remain follow-up work.
 - `431` `merged` [Crawler zero: Milroy's false positives B1–B12](./ticket-431-crawler-zero-milroys.md) — **P1:** report-correctness fixes found on a signed Shopify crawl.
+
+### Skills (2026-11-30)
+
+- `432` `in progress` [URL discovery controls skill](./ticket-432-url-discovery-controls-skill.md) — **P2**.
