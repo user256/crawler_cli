@@ -764,8 +764,9 @@ def build_technical_audit(
 
     site_checks = current_site_checks(rows["current-site-files"] if "current-site-files" in reports else None)
     run_level = {"audit-run-integrity": run_integrity(crawl_run_id, context), **site_checks}
+    integrity = run_level["audit-run-integrity"].status
     run_level_checks = tuple(
-        _run_level_check(identifier, result, completion_state) for identifier, result in run_level.items()
+        _run_level_check(identifier, result, completion_state, integrity) for identifier, result in run_level.items()
     )
 
     checks = _complete_contract_checks((*detector_checks, *run_level_checks), source_coverage)
@@ -959,16 +960,21 @@ def _check(
     }
 
 
-def _run_level_check(identifier: str, result: RunCheck, completion_state: str) -> dict[str, object]:
+def _run_level_check(identifier: str, result: RunCheck, completion_state: str, integrity: str) -> dict[str, object]:
     """Shape a run-level outcome like every other check, keeping its own status."""
 
     status = result.status
     coverage_state = result.coverage_state
-    if identifier != "audit-run-integrity" and status != "unavailable":
-        if completion_state != "complete":
-            coverage_state = completion_state
-        # Current site files are only consistent with a crawl that finished.
-        if status == "pass" and completion_state != "complete":
+    interpretation = result.interpretation
+    if status == "pass" and not result.denominator:
+        # An empty tested population is not evidence that the control passed.
+        status = "unavailable"
+        coverage_state = "unavailable"
+    if identifier != "audit-run-integrity" and status != "unavailable" and integrity != "pass":
+        # Current site files are only consistent with a run that is itself whole.
+        coverage_state = completion_state if completion_state != "complete" else "partial"
+        interpretation += " The crawl run did not pass audit-run-integrity, so this cannot pass."
+        if status == "pass":
             status = "partial"
     check = _check(
         identifier,
@@ -976,7 +982,7 @@ def _run_level_check(identifier: str, result: RunCheck, completion_state: str) -
         identifier,
         result.evidence,
         status,
-        result.interpretation,
+        interpretation,
         available=status != "unavailable",
         denominator=result.denominator,
         completion_state=coverage_state,

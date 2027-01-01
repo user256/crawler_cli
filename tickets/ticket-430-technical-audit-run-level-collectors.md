@@ -40,16 +40,20 @@ these controls as never collected.
 
 - Builder: Claude (Sonnet). Branch `feature/ticket-430-run-level-collectors`.
 - `audit-run-integrity` is `pass` only for a finished, unresumed, uncapped run
-  with no recorded errors; anything missing is `partial`. Open runs read the
-  end-of-crawl record in `crawl_metadata` for the page limit and resume flag.
+  with no recorded errors; anything missing is `partial`. Open and list runs
+  write an end-of-crawl record in `crawl_metadata` (page limit, resume, error
+  counts, robots-blocked URLs). Runs crawled before this change lack some
+  fields and so report `partial`.
+- QA (Codex, on e150cff) failed the first head; the eight findings are fixed on
+  the branch and await re-review.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and
   `portal_connection_policy_active`. PR #118 had dropped them, which broke
   `reconcile-sources --fetch-current-sitemaps` and left its scope guards dead.
 - Not covered: sitemap discovery truncation during the crawl itself
   (`sitemap_max_urls`, `sitemap_max_depth`) is not recorded by the engine.
-  Other checks and the Q26 run gate still take a capped or resumed run with
-  status `complete` as complete.
+  Checks computed from saved reports still take a capped or resumed run with
+  status `complete` as complete; Q26 no longer reads Healthy for one.
 
 ## Related: orphan-candidates on the same run
 

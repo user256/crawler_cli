@@ -649,8 +649,11 @@ crawler-cli technical-audit --postgres-dsn ... --crawl-run-id crawl-20260716-a \
 
 `audit-run-integrity` is computed from the stored run alone: a run that was
 resumed, reached its page limit, left frontier URLs unfinished, recorded fetch,
-persistence, challenge or 429/503 errors, or has no end-of-crawl record is
-reported as `partial`, never as a pass.
+persistence, truncation, challenge or 429/503 errors, holds unparsed HTML, or
+has an end-of-crawl record that is absent or incomplete (including runs crawled
+before ticket 430) is reported as `partial`, never as a pass. URLs that
+robots.txt blocked do not stop a pass; their number is always stated. Question
+Q26 is not answered Healthy unless this check passes.
 
 `technical-audit` makes no network requests by default. Add
 `--fetch-current-robots-sitemaps` to collect `robots-controls` and

@@ -15,14 +15,31 @@ import pytest
 from test_current_site_files import BASE, _Engine, _response
 
 from crawler_cli.__main__ import _build_parser, _dispatch
+from crawler_cli.config import CrawlConfig
 from crawler_cli.current_site_files import collect_current_site_files, project_current_site_files
+from crawler_cli.engine import CrawlEngine
+from crawler_cli.persistence import MemoryStore
 from crawler_cli.reports import CrawlReports
 from crawler_cli.robots import _RobotsRules
 from crawler_cli.sitemap import discover_sitemap_paths
 from crawler_cli.technical_audit import audit_sheet_tables, build_technical_audit
 
 RUN = "run-1"
-_RECORD = {"max_urls": 500, "resume": False, "crawl_run_status": "complete", "blocked_count": 0}
+_RECORD = {
+    "max_urls": 500,
+    "resume": False,
+    "crawl_run_status": "complete",
+    "interrupted": False,
+    "budget_stop_reason": None,
+    "blocked_count": 0,
+    "persist_error_count": 0,
+    "frontier_mark_done_error_count": 0,
+    "refresh_skipped_count": 0,
+    "speculative_capped_count": 0,
+    "enqueue_error_count": 0,
+    "truncated_body_count": 0,
+}
+_LIST_RECORD = {**_RECORD, "max_urls": 0, "skipped_count": 0}
 
 
 def _context(**changes: object) -> dict[str, object]:
@@ -69,16 +86,56 @@ def test_a_whole_uncapped_run_passes_without_any_report_or_network() -> None:
     assert check["input_provenance"] == [{"kind": "run_context"}]
 
 
-def test_list_run_passes_only_when_every_listed_url_has_a_response() -> None:
-    listed = {"mode": "list", "frontier_done": 0, "crawl_record": None, "unfetched_url_count": None}
-    assert _integrity(_context(seed_count=10, **listed))["status"] == "pass"
-    assert _integrity(_context(seed_count=11, **listed))["status"] == "partial"
+def _list_context(**changes: object) -> dict[str, object]:
+    base = {"mode": "list", "frontier_done": 0, "missing_seed_url_count": 0, "crawl_record": dict(_LIST_RECORD)}
+    return _context(**{**base, **changes})
 
 
-def test_robots_blocked_urls_are_not_errors() -> None:
+def test_list_run_passes_only_with_positive_evidence() -> None:
+    assert _integrity(_list_context())["status"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        # Enough responses for the seed count, but nothing says how the run went.
+        {"crawl_record": None},
+        # Two rows from one redirect cover the total while a listed URL is absent.
+        {"missing_seed_url_count": 1},
+        {"missing_seed_url_count": None},
+        {"crawl_record": {**_LIST_RECORD, "resume": True}},
+        {"crawl_record": {**_LIST_RECORD, "blocked_count": 1}},
+        {"crawl_record": {**_LIST_RECORD, "skipped_count": 1}},
+        {"crawl_record": {key: value for key, value in _LIST_RECORD.items() if key != "skipped_count"}},
+    ],
+)
+def test_list_run_without_that_evidence_is_partial(changes) -> None:
+    assert _integrity(_list_context(**changes))["status"] == "partial"
+
+
+def test_robots_blocked_urls_are_disclosed_and_do_not_stop_a_pass() -> None:
     record = {**_RECORD, "blocked_count": 3}
-    assert _integrity(_context(unfetched_url_count=3, crawl_record=record))["status"] == "pass"
-    assert _integrity(_context(unfetched_url_count=4, crawl_record=record))["status"] == "partial"
+    check = _integrity(_context(crawl_record=record))
+    assert check["status"] == "pass"
+    assert "blocked by robots.txt and not fetched: 3" in str(check["interpretation"])
+    assert check["verified_evidence"][0]["robots_blocked_count"] == 3
+    # The blocked total never explains away a URL that was not matched by identity.
+    assert _integrity(_context(unfetched_url_count=3, crawl_record=record))["status"] == "partial"
+
+
+@pytest.mark.parametrize("missing", sorted(_RECORD))
+def test_every_missing_end_record_field_is_unknown_and_named(missing) -> None:
+    record = {key: value for key, value in _RECORD.items() if key != missing}
+    check = _integrity(_context(crawl_record=record))
+    assert check["status"] == "partial"
+    assert any(missing in str(row["observed"]) for row in check["evidence"])
+
+
+@pytest.mark.parametrize("unparsed", [1, 2])
+def test_any_unparsed_html_is_partial_with_the_count(unparsed) -> None:
+    check = _integrity(_context(html_count=1000, unparsed_html_count=unparsed))
+    assert check["status"] == "partial"
+    assert check["evidence"] == [{"condition": "HTML responses not parsed", "observed": unparsed, "expected": 0}]
 
 
 @pytest.mark.parametrize(
@@ -96,6 +153,11 @@ def test_robots_blocked_urls_are_not_errors() -> None:
         {"challenged_count": 1},
         {"rate_limited_count": 1},
         {"unparsed_html_count": 1},
+        {"unparsed_html_count": None},
+        {"html_count": None},
+        {"extraction_state_unknown_html_count": None},
+        {"crawl_record": {**_RECORD, "enqueue_error_count": 1}},
+        {"crawl_record": {**_RECORD, "truncated_body_count": 1}},
         {"extraction_state_unknown_html_count": 1},
         {"collected_features_mixed": ["content_hashing"]},
         {"crawl_record": {**_RECORD, "resume": True}},
@@ -154,7 +216,7 @@ def _urlset(*locs: str) -> bytes:
     return f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{body}</urlset>'.encode()
 
 
-def _site_audit(
+def _site_audit_records(
     *,
     robots: str = f"User-agent: *\nSitemap: {_SITEMAP}\n",
     robots_status: int = 200,
@@ -162,8 +224,8 @@ def _site_audit(
     locs: tuple[str, ...] = (_PAGE,),
     pages: dict[str, dict[str, object]] | None = None,
     responses: dict[str, object] | None = None,
-    context: dict[str, object] | None = None,
-) -> dict[str, object]:
+    **bounds: int,
+) -> list[dict[str, object]]:
     defaults = {_SITEMAP: _response(_SITEMAP, _urlset(*locs), "application/xml", status=sitemap_status)}
     for url in discover_sitemap_paths(BASE)[1:]:
         defaults[url] = _response(url, b"", "text/plain", status=404)
@@ -180,9 +242,15 @@ def _site_audit(
             seed_origins=[BASE],
             allowed_hosts=set(),
             historical_pages=historical,
+            **bounds,
         )
     )
     records, _ = project_current_site_files(collected)
+    return records
+
+
+def _site_audit(*, context: dict[str, object] | None = None, **arguments) -> dict[str, object]:
+    records = _site_audit_records(**arguments)
     return build_technical_audit(
         crawl_run_id=RUN, reports={"current-site-files": records}, run_context=context or _context()
     )
@@ -264,6 +332,72 @@ def test_uncrawled_sitemap_url_and_failed_fetches_are_not_healthy() -> None:
     assert _check(_site_audit(responses={_SITEMAP: None}), "sitemap-integrity")["status"] != "pass"
     assert _check(_site_audit(sitemap_status=503), "sitemap-integrity")["status"] != "pass"
     assert _check(_site_audit(sitemap_status=404), "sitemap-integrity")["status"] == "finding"
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        _context(crawl_record={**_RECORD, "resume": True}),
+        _context(unfetched_url_count=1),
+        _context(crawl_record=None),
+        None,
+    ],
+)
+def test_current_site_checks_cannot_pass_when_run_integrity_did_not(context) -> None:
+    records = _site_audit_records()
+    audit = build_technical_audit(crawl_run_id=RUN, reports={"current-site-files": records}, run_context=context)
+    for identifier in ("robots-controls", "sitemap-integrity"):
+        check = _check(audit, identifier)
+        assert check["status"] == "partial" and check["coverage_state"] != "complete", identifier
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"max_live_samples": 0},
+        # Robots-disallowed samples are never requested, so none is obtained.
+        {"robots": f"User-agent: *\nDisallow: /a\nSitemap: {_SITEMAP}\n"},
+    ],
+)
+def test_no_live_sample_is_never_a_pass(arguments) -> None:
+    check = _check(_site_audit(**arguments), "sitemap-integrity")
+    assert check["status"] != "pass" and check["coverage_state"] == "partial"
+
+
+def test_truncated_sitemap_with_a_defect_reports_both() -> None:
+    audit = _site_audit(
+        locs=(_PAGE, f"{BASE}/b"),
+        pages={_PAGE: {**_GOOD_PAGE, "final_status_code": 404}},
+        max_urls=1,
+    )
+    check = _check(audit, "sitemap-integrity")
+    assert check["status"] == "finding" and check["coverage_state"] == "partial"
+    assert "bounded or incomplete" in str(check["interpretation"])
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_refused_robots_leaves_sitemaps_partial(status) -> None:
+    assert _check(_site_audit(robots="", robots_status=status), "sitemap-integrity")["status"] == "partial"
+
+
+def test_empty_sitemap_population_is_not_a_pass() -> None:
+    audit = _site_audit(robots="User-agent: *\n", locs=())
+    assert _check(audit, "sitemap-integrity")["status"] == "unavailable"
+
+
+def test_unrecorded_facts_are_not_clean() -> None:
+    records = _site_audit_records()
+    inventory = records[1]
+    for key in ("looks_like_html", "root_allowed"):
+        inventory["robots_documents"][0].pop(key)
+    inventory["entries"][0]["historical_initial_status"] = None
+    audit = build_technical_audit(crawl_run_id=RUN, reports={"current-site-files": records}, run_context=_context())
+    assert _statuses(audit) == ("partial", "partial")
+
+
+def test_page_with_unknown_indexability_is_counted_as_not_evaluated() -> None:
+    pages = {_PAGE: dict(_GOOD_PAGE), f"{BASE}/unknown": {**_GOOD_PAGE, "overall_indexable": None}}
+    assert _check(_site_audit(pages=pages), "robots-controls")["status"] == "partial"
 
 
 class _Reports(CrawlReports):
@@ -362,8 +496,12 @@ def test_context_carries_origins_scope_guards_and_the_end_of_crawl_record() -> N
             if "FROM crawl_metadata" in query:
                 assert args == (f"{RUN}:crawl_open",)
                 record = {**_RECORD, "run_id": RUN, "seed_urls": ["secret"], "resume": True}
+                record["robots_blocked_urls"] = ["https://example.com/blocked?secret"]
                 return [{"value_json": json.dumps(record)}]
             if "unfetched_url_count" in query:
+                # Run-scoped exclusions only; blocked URLs are matched by identity.
+                assert "run_url_sources" in query and "FROM url_sources" not in query
+                assert args[2] == ["https://example.com/blocked?secret"]
                 return [{"unfetched_url_count": 2}]
             return []
 
@@ -391,3 +529,38 @@ def test_origins_outside_the_run_boundary_are_unknown_and_never_requested() -> N
     check = _check(_site_audit(pages={_PAGE: dict(_GOOD_PAGE), other: dict(_GOOD_PAGE)}), "robots-controls")
     assert check["status"] == "partial" and check["affected_count"] == 0
     assert [row["source_url"] for row in check["verified_evidence"]] == [f"{BASE}/robots.txt"]
+
+
+class _Robots:
+    class cache:
+        @staticmethod
+        def is_failed(origin: str) -> bool:
+            return origin == "https://down.example"
+
+
+@pytest.mark.parametrize("mode", ["list", "open"])
+def test_the_engine_records_which_urls_robots_txt_blocked(monkeypatch, mode) -> None:
+    allowed, blocked, down = f"{BASE}/ok", f"{BASE}/private", "https://down.example/"
+    engine = CrawlEngine(CrawlConfig(skip_sitemaps=True, discover_sitemaps=False, allowed_hosts=["down.example"]))
+    engine.store = MemoryStore()
+
+    async def crawl(url, **kwargs):
+        if url == allowed:
+            return engine._skip_result(url, "fetch_error:Timeout")
+        return engine._skip_result(url, "robots_txt_disallow", allowed_by_robots=False)
+
+    monkeypatch.setattr(engine, "crawl", crawl)
+    monkeypatch.setattr(engine, "_robots", _Robots())
+    engine.config.frontier_max_retries = 0
+    seeds = [allowed, blocked, down]
+    if mode == "list":
+        asyncio.run(engine.crawl_list(seeds, run_id=RUN))
+        record = engine.store.run_metadata[(RUN, "crawl_list")]
+        assert record["resume"] is False and record["skipped_count"] == 3
+    else:
+        engine.config.same_host_only = False
+        asyncio.run(engine.crawl_open(seeds, run_id=RUN))
+        record = engine.store.run_metadata[(RUN, "crawl_open")]
+        assert record["enqueue_error_count"] == 0
+    # An unreadable robots.txt is a failure, not a rule, so down.example is not "blocked".
+    assert record["robots_blocked_urls"] == [blocked]

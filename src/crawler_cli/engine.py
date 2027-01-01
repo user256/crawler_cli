@@ -891,6 +891,24 @@ class CrawlEngine:
             skip_reason=reason,
         )
 
+    def _robots_blocked_urls(self, results: Iterable[CrawlResult]) -> list[str]:
+        """URLs a readable robots.txt disallowed, kept by run integrity (ticket 430).
+
+        A host whose robots.txt could not be fetched is disallowed too, but that
+        is a failure rather than a rule, so those URLs are left out.
+        """
+        cache = getattr(getattr(self, "_robots", None), "cache", None)
+        blocked = []
+        for result in results:
+            if result.skip_reason != "robots_txt_disallow":
+                continue
+            parts = urlparse(result.requested_url)
+            origin = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+            if cache is not None and cache.is_failed(origin):
+                continue
+            blocked.append(result.requested_url)
+        return blocked
+
     def _scope_snapshot(self) -> dict[str, Any] | None:
         """Return the run's canonical scope snapshot, or None without a manifest."""
         predicate = self.config.scope_predicate
@@ -1416,6 +1434,21 @@ class CrawlEngine:
                 else "complete"
             )
             await self._set_crawl_run_status(list_run_id, job.crawl_run_status)
+            save_metadata = getattr(self.store, "save_metadata", None)
+            if save_metadata is not None:
+                # A list run has no page limit and cannot be resumed as a list.
+                await save_metadata(
+                    "crawl_list",
+                    {
+                        **serialize_job_summary_metadata(job, saved_to=save_to),
+                        "max_urls": 0,
+                        "resume": False,
+                        "enqueue_error_count": 0,
+                        "truncated_body_count": sum(result.body_truncated for result in results),
+                        "skipped_count": sum(result.skip_reason is not None for result in results),
+                        "robots_blocked_urls": self._robots_blocked_urls(results),
+                    },
+                )
         if job.persist_error_count:
             logger.warning(
                 "Crawl persistence incomplete: %d failure(s), durability=%s, urls=%s",
@@ -2112,6 +2145,7 @@ class CrawlEngine:
         session_render_candidates = 0
         session_render_dom_enqueued = 0
         session_render_attempts = 0
+        session_enqueue_errors = 0
         frontier_mark_done_failed_urls: list[str] = []
         # in_flight maps task → (url, depth, parent_url, retry_count)
         in_flight: dict[asyncio.Task, tuple[str, int, str | None, int]] = {}
@@ -2129,6 +2163,7 @@ class CrawlEngine:
             nonlocal session_render_candidates
             nonlocal session_render_dom_enqueued
             nonlocal session_render_attempts
+            nonlocal session_enqueue_errors
             nonlocal _jsonl_fh
             nonlocal frontier_mark_done_failed_urls
             discovered_to_enqueue: list[tuple[str, int, str | None, float]] = []
@@ -2323,6 +2358,7 @@ class CrawlEngine:
                                 discovered_to_enqueue[:remaining_frontier_budget], source="link"
                             )
                 except Exception as exc:  # noqa: BLE001 - link enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d discovered links (%s) — they will be rediscovered from sibling pages",
                         len(discovered_to_enqueue),
@@ -2345,6 +2381,7 @@ class CrawlEngine:
                             source_detail="render_dom_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - render link enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d rendered DOM links (%s)",
                         len(render_dom_to_enqueue),
@@ -2395,6 +2432,7 @@ class CrawlEngine:
                                 source_detail="javascript_candidate",
                             )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d JavaScript URL candidates (%s)",
                         len(javascript_to_enqueue),
@@ -2417,6 +2455,7 @@ class CrawlEngine:
                             source_detail="css_candidate",
                         )
                 except Exception as exc:  # noqa: BLE001 - heuristic enqueue is best-effort
+                    session_enqueue_errors += 1
                     logger.warning(
                         "Failed to enqueue %d CSS URL candidates (%s)",
                         len(css_to_enqueue),
@@ -2605,6 +2644,9 @@ class CrawlEngine:
                     **_open_crawl_metadata(job),
                     "run_id": crawl_run_id,
                     "resume": resume,
+                    "enqueue_error_count": session_enqueue_errors,
+                    "truncated_body_count": sum(result.body_truncated for result in results),
+                    "robots_blocked_urls": self._robots_blocked_urls(results),
                     "config_hash": run_config_hash,
                     "compatibility_config": run_snapshot,
                 },

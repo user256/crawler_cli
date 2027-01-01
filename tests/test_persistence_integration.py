@@ -107,15 +107,24 @@ async def test_technical_audit_context_reads_the_end_record_and_unfetched_urls(s
             raw_html="<html></html>",
         )
     )
+    blocked, stale = (f"https://integrity.example/{path}" for path in ("blocked", "stale"))
+    # An earlier run excluded "stale"; that says nothing about this run's failure to fetch it.
+    await store.create_crawl_run("earlier", seed_urls=[seed], config_hash="earlier", config={})
+    await store.record_sources_bulk([(stale, "static_asset")], source="link")
+    store.set_active_crawl_run(run_id)
+    await store.enqueue_frontier([(blocked, 1, seed, 0.0), (stale, 1, seed, 0.0)])
     await store.record_sources_bulk([(asset, "static_asset")], source="link")
-    await store.frontier_mark_done([seed, failed, asset])
-    await store.save_metadata("crawl_open", {"max_urls": 10, "resume": True, "seed_urls": [seed]})
+    await store.frontier_mark_done([seed, failed, asset, blocked, stale])
+    await store.save_metadata(
+        "crawl_open", {"max_urls": 10, "resume": True, "seed_urls": [seed], "robots_blocked_urls": [blocked]}
+    )
     await store.update_crawl_run_status(run_id, "complete")
 
     context = await CrawlReports(store, run_id=run_id).technical_audit_context()
 
-    assert context["unfetched_url_count"] == 1
+    assert context["unfetched_url_count"] == 2  # failed and stale
     assert context["crawl_record"] == {"max_urls": 10, "resume": True}
+    assert context["missing_seed_url_count"] is None
     assert context["seed_origins"] == ["https://integrity.example"]
 
 

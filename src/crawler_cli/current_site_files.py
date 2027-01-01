@@ -283,7 +283,10 @@ async def collect_current_site_files(
     blocked: dict[str, list[str]] = defaultdict(list)
     unevaluated = 0
     for page_url, page in historical_pages.items():
+        if page.get("overall_indexable") is False:
+            continue
         if page.get("overall_indexable") is not True:
+            unevaluated += 1
             continue
         allowed = await googlebot_allowed(page_url)
         if allowed is None:

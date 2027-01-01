@@ -12,7 +12,18 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 CURRENT_SITE_FILES_COMMAND = "crawler-cli technical-audit --fetch-current-robots-sitemaps"
-_MAX_UNPARSED_SHARE = 0.02
+# What an end-of-crawl record must hold for a run to pass; an absent field is unknown, not clean.
+_RECORD_COUNTS = (
+    "max_urls",
+    "blocked_count",
+    "persist_error_count",
+    "frontier_mark_done_error_count",
+    "refresh_skipped_count",
+    "speculative_capped_count",
+    "enqueue_error_count",
+    "truncated_body_count",
+)
+_RECORD_FLAGS = ("resume", "interrupted")
 
 
 @dataclass(slots=True)
@@ -87,21 +98,24 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
         problem("frontier URLs still pending", pending, 0)
     if mode == "open" and done == 0:
         problem("no frontier URLs finished", 0, ">= 1")
-    if mode == "list" and seeds and snapshots is not None and snapshots < seeds:
-        problem("listed URLs without a stored response", seeds - snapshots, 0)
 
     record = context.get("crawl_record")
     record = record if isinstance(record, Mapping) else None
-    if mode == "open":
+    blocked = _int(record.get("blocked_count")) if record else None
+    if mode in {"open", "list"}:
         if record is None:
             problem("end-of-crawl record (page limit, resume, errors) not found", "unknown", "recorded")
         else:
-            _check_crawl_record(record, run_status, queued, pending, done, problem)
-        unfetched = count("unfetched_url_count", "unfetched URL count")
-        blocked = _int(record.get("blocked_count")) if record else None
-        errored = None if unfetched is None else unfetched - (blocked or 0)
-        if errored is not None and errored > 0:
-            problem("in-scope URLs finished without a stored response (fetch errors or skips)", errored, 0)
+            _check_crawl_record(record, mode, run_status, queued, pending, done, problem)
+    if mode == "open":
+        unfetched = count("unfetched_url_count", "unexplained unfetched URL count")
+        if unfetched:
+            problem("finished URLs with no stored response and no recorded reason in this run", unfetched, 0)
+    if mode == "list":
+        # Matched by URL: a redirect stores two responses, so totals prove nothing.
+        missing = count("missing_seed_url_count", "listed URLs without a stored response")
+        if missing:
+            problem("listed URLs without a stored response", missing, 0)
     if context.get("collected_features_mixed"):
         problem("run resumed with different collector settings", context.get("collected_features_mixed"), "none")
 
@@ -109,15 +123,14 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
         value = count(key, f"{label} count")
         if value:
             problem(label, value, 0)
-    parsed = count("parsed_html_count", "parsed HTML count")
-    if parsed is not None:
-        unknown_state = _int(context.get("extraction_state_unknown_html_count"))
-        if unknown_state:
-            problem("HTML responses with unknown parse state", unknown_state, 0)
-        html = _int(context.get("html_count"))
-        unparsed = _int(context.get("unparsed_html_count"))
-        if html and unparsed and unparsed / html > _MAX_UNPARSED_SHARE:
-            problem("HTML responses not parsed", f"{unparsed:,} of {html:,}", f"<= {_MAX_UNPARSED_SHARE:.0%}")
+    count("parsed_html_count", "parsed HTML count")
+    count("html_count", "HTML response count")
+    unknown_state = count("extraction_state_unknown_html_count", "HTML parse state")
+    if unknown_state:
+        problem("HTML responses with unknown parse state", unknown_state, 0)
+    unparsed = count("unparsed_html_count", "unparsed HTML count")
+    if unparsed:
+        problem("HTML responses not parsed", unparsed, 0)
 
     summary = {
         key: context.get(key)
@@ -138,13 +151,20 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
         )
     }
     summary["max_urls"] = record.get("max_urls") if record else None
+    summary["robots_blocked_count"] = blocked
+    disclosure = (
+        " The number of URLs blocked by robots.txt is not recorded."
+        if blocked is None
+        else f" URLs blocked by robots.txt and not fetched: {blocked:,}."
+    )
     if problems:
         return RunCheck(
             status="partial",
             interpretation=(
                 "The run is partial, resumed, capped, errored or not fully recorded; treat every count from it "
                 "as a lower bound and do not report the crawl as complete."
-            ),
+            )
+            + disclosure,
             evidence=problems,
             verified_evidence=[summary],
             denominator=snapshots,
@@ -156,7 +176,8 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
             "The run finished in one segment with an empty frontier, below its page limit, with no recorded "
             "fetch, persistence, challenge or rate-limit errors. Sitemap discovery completeness is assessed "
             "separately by sitemap-integrity."
-        ),
+        )
+        + disclosure,
         verified_evidence=[summary],
         denominator=snapshots,
         coverage_state="complete",
@@ -165,41 +186,46 @@ def run_integrity(crawl_run_id: str, context: Mapping[str, object]) -> RunCheck:
 
 def _check_crawl_record(
     record: Mapping[str, object],
+    mode: str,
     run_status: str,
     queued: int | None,
     pending: int | None,
     done: int | None,
     problem: Callable[[str, object, object], None],
 ) -> None:
-    if record.get("crawl_run_status") not in (None, run_status):
+    counts = (*_RECORD_COUNTS, "skipped_count") if mode == "list" else _RECORD_COUNTS
+    absent = [key for key in counts if _int(record.get(key)) is None]
+    absent += [key for key in _RECORD_FLAGS if not isinstance(record.get(key), bool)]
+    # A null budget stop reason means none; only an absent key is unknown.
+    if "budget_stop_reason" not in record:
+        absent.append("budget_stop_reason")
+    if not record.get("crawl_run_status"):
+        absent.append("crawl_run_status")
+    if absent:
+        problem("end-of-crawl record is missing fields", ", ".join(sorted(absent)), "recorded")
+    if record.get("crawl_run_status") and record.get("crawl_run_status") != run_status:
         problem("end-of-crawl record disagrees with the run status", record.get("crawl_run_status"), run_status)
-    resumed = record.get("resume")
-    if not isinstance(resumed, bool):
-        problem("whether the run was resumed is not recorded", "unknown", "recorded")
-    elif resumed:
+    if record.get("resume") is True:
         problem("run was resumed", "resumed", "a single uninterrupted crawl")
     limit = _int(record.get("max_urls"))
-    if limit is None:
-        problem("page limit not recorded", "unknown", "recorded")
-    elif (
-        limit > 0
-        and queued is not None
-        and pending is not None
-        and done is not None
-        and queued + pending + done >= limit
-    ):
+    if limit and queued is not None and pending is not None and done is not None and queued + pending + done >= limit:
         # Links past the limit are never enqueued, so an empty queue proves nothing.
         problem("page limit reached (further URLs may have been dropped)", queued + pending + done, f"< {limit}")
-    if record.get("interrupted"):
+    if record.get("interrupted") is True:
         problem("crawl was interrupted", True, False)
     if record.get("budget_stop_reason"):
         problem("request/byte budget exhausted", record.get("budget_stop_reason"), "none")
-    for key, label in (
+    labels = [
         ("persist_error_count", "persistence failures"),
         ("frontier_mark_done_error_count", "frontier bookkeeping failures"),
         ("refresh_skipped_count", "URLs skipped as recently fetched (--refresh-days)"),
         ("speculative_capped_count", "speculative URL candidates dropped by the per-host cap"),
-    ):
+        ("enqueue_error_count", "batches of discovered URLs that could not be queued"),
+        ("truncated_body_count", "responses cut off by the size limit"),
+    ]
+    if mode == "list":
+        labels += [("blocked_count", "listed URLs blocked by robots.txt"), ("skipped_count", "listed URLs skipped")]
+    for key, label in labels:
         value = _int(record.get(key))
         if value:
             problem(label, value, 0)
@@ -253,6 +279,13 @@ def _robots_controls(inventory: Mapping[str, object]) -> RunCheck:
         readable += 1
         if document.get("looks_like_html"):
             add(url, "serves HTML instead of a robots.txt file")
+        # A fact the collector did not record is untested, not clean.
+        unknown = unknown or not (
+            isinstance(document.get("looks_like_html"), bool)
+            and isinstance(document.get("root_allowed"), bool)
+            and isinstance(document.get("malformed_bare_sitemap_lines"), list)
+            and isinstance(document.get("blocked_indexable_urls"), list)
+        )
         for line in _items(document.get("malformed_bare_sitemap_lines")):
             add(url, f"sitemap URL without the Sitemap: prefix: {line}")
         if document.get("root_allowed") is False:
@@ -308,7 +341,10 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     def unknown(reason: str) -> None:
         untested[reason] = untested.get(reason, 0) + 1
 
-    if any(row.get("state") != "fetched" for row in _mappings(inventory.get("robots_documents"))):
+    robots = _mappings(inventory.get("robots_documents"))
+    if not robots or any(
+        row.get("state") != "fetched" or _int(row.get("http_status")) not in {200, 404, 410} for row in robots
+    ):
         unknown("robots.txt unavailable, so declared sitemaps may be missing")
     parsed = [row for row in documents if row.get("state") == "parsed"]
     for document in documents:
@@ -364,6 +400,8 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
             continue
         initial = _int(entry.get("historical_initial_status"))
         final = _int(entry.get("historical_status"))
+        if initial is None:
+            unknown("sitemap URL first response status unknown")
         if initial is not None and 300 <= initial < 400:
             add(url, f"redirects (HTTP {initial})")
         elif final is None or final == 0:
@@ -379,7 +417,10 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
                 add(url, "canonicalises to another URL")
             elif entry.get("historical_canonical_state") not in {"declared_self", "implicit_self"}:
                 unknown("sitemap URL canonical unknown")
-    for sample in _mappings(inventory.get("live_samples")):
+    samples = _mappings(inventory.get("live_samples"))
+    if not samples and entries:
+        unknown("no live sample taken, so current responses are untested")
+    for sample in samples:
         status = _int(sample.get("http_status"))
         if sample.get("state") != "fetched" or status in {401, 403, 429} or (status or 0) >= 500:
             unknown("live sample could not be checked")
@@ -389,10 +430,16 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
             add(sample.get("url"), "redirects live")
         elif sample.get("indexable_by_saved_directives") is False:
             add(sample.get("url"), "noindex live")
+        elif sample.get("indexable_by_saved_directives") is not True:
+            content_type = str(sample.get("content_type") or "").lower()
+            if not content_type or "html" in content_type:
+                unknown("live sample indexability unknown")
 
-    if not parsed and not issues and not untested:
+    complete = coverage.get("complete") is True
+    if complete and not parsed and not issues and not rejected and not untested:
         add(next(iter(_items(coverage.get("seed_origins"))), ""), "no XML sitemap found")
-    if coverage.get("complete") is not True and not issues and not untested:
+    # Recorded alongside any findings: a truncated collection is partial whatever it found.
+    if not complete:
         unknown("bounded or incomplete sitemap collection")
 
     rows: list[dict[str, object]] = [{"url": url, "problem": "; ".join(found)} for url, found in issues.items()]
@@ -401,7 +448,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     ]
     interpretation = (
         "Current sitemap files and entries, compared with statuses, indexability and canonicals saved by the "
-        "selected run and a bounded live sample."
+        f"selected run and a bounded live sample of {len(samples):,} URLs."
     )
     if gaps:
         interpretation += " Not fully tested: " + "; ".join(
