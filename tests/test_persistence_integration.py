@@ -2568,8 +2568,8 @@ async def test_repeated_headers_survive_the_persistence_round_trip(store: Asyncp
             ("content-length", "12"),
             ("strict-transport-security", "max-age=31536000"),
             ("strict-transport-security", "max-age=0"),
-            ("x-canonical", url),
-            ("x-canonical", f"{url}other"),
+            ("link", f'<{url}>; rel="canonical"'),
+            ("link", f'<{url}other>; rel="canonical"'),
         ]
     )
     await store.create_crawl_run("repeat", seed_urls=[url], config_hash="repeat", config={})
@@ -2592,6 +2592,6 @@ async def test_repeated_headers_survive_the_persistence_round_trip(store: Asyncp
     assert (host["hsts"]["header_instances"], host["hsts"]["max_age"]) == (2, 31536000)
     assert "multiple_sts_header_instances_first_used" in host["warnings"]
     async with store.pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT headers_json, canonical_urls_json FROM page_run_snapshots")
+        row = await conn.fetchrow("SELECT headers_json, canonical_evidence_json FROM page_run_snapshots")
     assert json.loads(row["headers_json"])["content-length"] == "0, 12"
-    assert json.loads(row["canonical_urls_json"]) == [url, f"{url}other"]
+    assert [item["href"] for item in json.loads(row["canonical_evidence_json"])] == [url, f"{url}other"]

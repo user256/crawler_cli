@@ -16,6 +16,7 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.extract import extract_page_data
 from crawler_cli.models import CrawlResult
 from crawler_cli.monitoring import extract_page
+from crawler_cli.response_headers import ResponseHeaders
 from crawler_cli.serialization import serialize_crawl_result
 from crawler_cli.transport_security import transport_security_report
 
@@ -222,8 +223,6 @@ class _RepeatHandler(BaseHTTPRequestHandler):
         for value in [_STS[0]] if self.path == "/quoted" else _STS:
             suffix = '; ext="a, b"' if self.path == "/quoted" else ""
             self.send_header("Strict-Transport-Security", value + suffix)
-        self.send_header("X-Canonical", "/first")
-        self.send_header("X-Canonical", "/second")
         self.end_headers()
         self.wfile.write(b"<html></html>")
 
@@ -249,7 +248,7 @@ def _hsts_row(headers: dict[str, str]) -> dict[str, object]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
 @pytest.mark.parametrize("path", ["/repeated", "/quoted"])
-async def test_every_hsts_instance_and_x_canonical_is_kept(repeat_site: str, backend_name: str, path: str) -> None:
+async def test_every_hsts_instance_is_kept(repeat_site: str, backend_name: str, path: str) -> None:
     backend_type = CurlCffiBackend if backend_name == "curl_cffi" else AiohttpBackend
     backend = backend_type(CrawlConfig(destination_guard="off"))
     try:
@@ -261,6 +260,24 @@ async def test_every_hsts_instance_and_x_canonical_is_kept(repeat_site: str, bac
     instances = 1 if path == "/quoted" else 2
     assert (row["hsts"]["header_instances"], row["hsts"]["max_age"]) == (instances, 31536000)
     assert ("multiple_sts_header_instances_first_used" in row["warnings"]) is (instances == 2)
-    extracted = extract_page_data(response.text, response.url, response.headers)
-    assert [item["href"] for item in extracted.canonical_evidence] == [f"{repeat_site}/first", f"{repeat_site}/second"]
-    assert extracted.x_canonical == f"{repeat_site}/first"
+
+
+@pytest.mark.parametrize("lines", [["/first", "/second"], ["/first", ""], ["", "/first"]])
+def test_x_canonical_takes_the_first_non_empty_line(lines: list[str]) -> None:
+    headers = ResponseHeaders(("x-canonical", line) for line in lines)
+    extracted = extract_page_data("<html></html>", _URL, headers)
+    assert headers["x-canonical"] == "/first"
+    assert extracted.x_canonical == f"{_URL}first"
+    assert [item["href"] for item in extracted.canonical_evidence] == [f"{_URL}first"]
+
+
+@pytest.mark.parametrize("second", ['<{url}b>; rel="canonical"', "", "not a link; rel=canonical", "<{url}b"])
+def test_every_link_canonical_survives_extraction_and_serialization(second: str) -> None:
+    first = f'<{_URL}a>; rel="canonical"'
+    second = second.format(url=_URL)
+    headers = ResponseHeaders([("link", first), ("link", second)])
+    extracted = extract_page_data("<html></html>", _URL, headers)
+    expected = [f"{_URL}a", f"{_URL}b"] if second.endswith('rel="canonical"') else [f"{_URL}a"]
+    assert [item["href"] for item in extracted.canonical_evidence] == expected
+    result = CrawlResult(_URL, _URL, 200, headers, "text/html", "aiohttp", extracted, "<html></html>")
+    assert serialize_crawl_result(result)["headers"]["link"] == f"{first}, {second}"

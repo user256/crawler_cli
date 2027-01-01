@@ -38,7 +38,7 @@ _FIRST_VALUE_ONLY = frozenset(
 )
 
 # Fields whose line boundaries carry meaning for a parser.
-_LINES_KEPT = frozenset({"set-cookie", "x-canonical", "x-robots-tag"})
+_LINES_KEPT = frozenset({"set-cookie", "x-robots-tag"})
 
 
 class ResponseHeaders(dict[str, str]):
@@ -57,6 +57,9 @@ class ResponseHeaders(dict[str, str]):
                 self[name] = value
             elif lowered not in _FIRST_VALUE_ONLY:
                 self[names[lowered]] += f", {value}"
+            elif lowered == "x-canonical" and not self[names[lowered]]:
+                # One URL only (ticket 433): the first line that has one.
+                self[names[lowered]] = value
 
     def _key(self, name: str) -> str:
         """The stored spelling of *name*; servers and backends differ in case."""

@@ -8,7 +8,7 @@ line only, so the page was treated as indexable. curl_cffi joined the lines, whi
 
 | # | Fix | Regression test |
 |---|---|---|
-| 1 | `ResponseHeaders` (a `dict[str, str]`) combines repeated fields with ", ". Singleton fields (Content-Type, Location, Retry-After, Set-Cookie and others) keep the first line; `Strict-Transport-Security` and `Content-Length` stay joined because reports count or compare their instances, and every `X-Canonical` target is kept as evidence. | `test_repeated_response_headers.py` |
+| 1 | `ResponseHeaders` (a `dict[str, str]`) combines repeated fields with ", ". Singleton fields (Content-Type, Location, Retry-After, Set-Cookie and others) keep the first line; `Strict-Transport-Security` and `Content-Length` stay joined because reports count or compare their instances. Settled: `X-Canonical` keeps one value, the first non-empty line; it is non-standard and not a canonical signal Google documents. | `test_repeated_response_headers.py` |
 | 2 | `X-Robots-Tag` is parsed line by line; an agent prefix, listed or not, scopes the rest of its own line. Rules for other bots stay in the evidence but do not decide `x_robots_tag`. | `test_repeated_response_headers.py` |
 | 3 | Playwright reads `headers_array()` (`response.headers` joined `Link` lines with a newline); the authenticated route records the lines before `route.fulfill` folds them. Cookies stay excluded. | `test_playwright_smoke.py::test_playwright_keeps_repeated_header_lines` |
 | 4 | `Set-Cookie` lines are kept in memory only, for challenge, analytics and Accept-Language cookie names. | `test_repeated_response_headers.py` |
@@ -28,4 +28,5 @@ combined value, so line boundaries cannot be recovered from an old run.
 | Round | Revision | Reviewer | Verdict | Outcome |
 |---|---|---|---|---|
 | 1 | `4bed9ab` | Codex | FAIL | Rows 5 to 8. |\n| 2 | `c2e9daa` | Codex | FAIL | P1: sitemaps served as binary were sniffed on curl_cffi. P2: a sniff over several chunks was not marked truncated. Both fixed by merging master (#139) and using its purpose-based reads and truncation flags; stored comma-joined `Content-Type` and `Content-Length` are now read by `technical-audit`. Re-review pending. |
-| 3 | `bd37224` | Codex | One P2 | Only the first `Strict-Transport-Security` line was stored, so the report lost `header_instances`. Fixed, and the other first-value fields audited. Re-review pending. |
+| 3 | `bd37224` | Codex | One P2 | Only the first `Strict-Transport-Security` line was stored, so the report lost `header_instances`. Fixed, and the other first-value fields audited. |
+| 4 | `bdea5af` | Codex | Three findings | All from multi-line `X-Canonical` support, which was reverted (settled decision above). Re-review pending. |

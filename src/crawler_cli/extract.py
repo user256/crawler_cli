@@ -315,8 +315,9 @@ def _extract_canonical_evidence(soup: BeautifulSoup, headers: dict[str, str], ba
         if "canonical" in _rel_tokens(attrs.get("rel", "")):
             add(parts[0][1:-1], "http_header_link")
 
-    for line in header_lines(headers, "x-canonical"):
-        add(line, "http_header_x_canonical")
+    x_canonical = _header_map(headers).get("x-canonical")
+    if x_canonical:
+        add(x_canonical, "http_header_x_canonical")
     return evidence
 
 
