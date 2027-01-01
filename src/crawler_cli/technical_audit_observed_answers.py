@@ -482,7 +482,7 @@ def _interstitial(record: Json, _q: Json, _p: Json | None) -> object:
     if ratio is not None and ratio < 0.5:
         parts.append(f"rendered primary content is {ratio:.0%} of the raw HTML")
     # One clean half is not a clean page: both measurements are needed.
-    if not parts and (share is None or raw is None or rendered is None):
+    if not parts and (share is None or ratio is None):
         return UNTESTED
     return "; ".join(parts) or None
 

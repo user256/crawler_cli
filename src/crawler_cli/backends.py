@@ -1694,6 +1694,8 @@ class PlaywrightBackend(FetchBackend):
                     launch_kwargs["channel"] = self.config.playwright_browser_channel
                 if self.config.playwright_executable_path:
                     launch_kwargs["executable_path"] = self.config.playwright_executable_path
+                if self.page_probe is not None:
+                    launch_kwargs["args"] = list(self.page_probe.launch_args)
                 self._browser = await self._playwright.chromium.launch(**launch_kwargs)
                 self._cdp_connected = False
                 self._persistent_context = False

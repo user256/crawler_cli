@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import json
 import os
 
 import pytest
@@ -347,7 +349,7 @@ async def test_audit_render_probes_measure_a_real_page(unused_tcp_port: int) -> 
                 )
             finally:
                 await engine.close()
-            assert collected["coverage_state"] == "complete", collected["scope"]
+            assert collected["coverage_state"] == "complete", collected["records"]
             records[mobile] = collected["records"][0]
     finally:
         await runner.cleanup()
@@ -412,17 +414,230 @@ async def test_render_never_requests_a_refused_navigation(move: str, refusal: st
             record = await _render_one(_render_engine(scope(*origins)), f"{source}/", mobile=False)
     assert "/t" not in paths(target_log)
     if move not in {"popup", "blank-link"}:
-        assert record["state"] == "redirect_refused", record
+        # Only a server redirect is followed, so only it reaches an admission decision.
+        assert record["state"] == ("redirect_refused" if move == "http" else "inconclusive"), record
         assert "lcp_ms" not in record and "api_request_count" not in record
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("move", ["http", "meta", "script"])
-async def test_render_follows_an_authorised_navigation(move: str) -> None:
+async def test_render_follows_an_authorised_server_redirect() -> None:
     async with server({"/t": (200, "<main>target words here</main>", "")}) as (target, target_log):
-        async with server({"/": _MOVES[move](f"{target}/t")}) as (source, _):
+        async with server({"/": _MOVES["http"](f"{target}/t")}) as (source, _):
             record = await _render_one(_render_engine(scope(source, target)), f"{source}/", mobile=True)
     assert paths(target_log).count("/t") == 1
     assert record["state"] == "answered", record
     assert record["final_url"] == f"{target}/t"
     assert record["rendered_primary_words"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", ["meta", "script", "late-script"])
+async def test_render_declines_after_a_client_side_navigation(move: str) -> None:
+    """A second page would lose the first one's state, so nothing is followed or measured."""
+    async with server({"/t": (200, "<main>target words here</main>", "")}) as (target, target_log):
+        async with server({"/": _MOVES[move](f"{target}/t")}) as (source, _):
+            record = await _render_one(_render_engine(scope(source, target)), f"{source}/", mobile=True)
+    assert target_log == []
+    assert (record["state"], record["reason"]) == ("inconclusive", "client_side_navigation")
+    assert "overlay_viewport_share" not in record
+
+
+_REPLACEMENTS = {
+    "about-blank": "location.href = 'about:blank'",
+    "blob": "location.href = URL.createObjectURL(new Blob(['<p>other</p>'], {type: 'text/html'}))",
+    "javascript-url": "location.href = \"javascript:'<p>other</p>'\"",
+    "document-open": "document.open(); document.write('<p>other</p>'); document.close()",
+    "history-api": "history.pushState({}, '', '/elsewhere'); document.body.innerHTML = '<p>other</p>'",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", sorted(_REPLACEMENTS))
+@pytest.mark.parametrize("mobile", [False, True])
+async def test_render_never_measures_a_replaced_document_as_the_page(change: str, mobile: bool) -> None:
+    body = f"<main>one two three</main><script>setTimeout(() => {{ {_REPLACEMENTS[change]} }}, 50)</script>"
+    async with server({"/": (200, body, "")}) as (source, _):
+        record = await _render_one(_render_engine(scope(source)), f"{source}/", mobile=mobile)
+    assert record["state"] == "inconclusive", record
+    assert "lcp_ms" not in record and "overlay_viewport_share" not in record
+
+
+_SUBRESOURCES = {
+    "iframe": lambda url: f'<iframe src="{url}"></iframe>',
+    "nested-iframe": lambda url: '<iframe src="/frame"></iframe>',
+    "image": lambda url: f'<img src="{url}">',
+    "script": lambda url: f'<script src="{url}"></script>',
+    "fetch": lambda url: f"<script>fetch('{url}', {{mode: 'no-cors'}})</script>",
+    "worker": lambda url: (
+        f"<script>new Worker(URL.createObjectURL(new Blob([\"fetch('{url}', {{mode:'no-cors'}})\"])))</script>"
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(_SUBRESOURCES))
+async def test_render_never_follows_a_subresource_redirect_to_a_denied_address(kind: str) -> None:
+    """Interception is not called for redirect hops; the target's log is the proof."""
+    async with server({"/t": (200, "x", "")}, "127.0.0.2") as (denied, denied_log):
+        hop = {"/go": (302, "", f"{denied}/t"), "/frame": (200, '<iframe src="/go"></iframe>', "")}
+        # "localhost" is another site, so its frame can live in another process.
+        async with server(hop) as (third, third_log):
+            third = third.replace("127.0.0.1", "localhost")
+            body = "<main>page</main>" + _SUBRESOURCES[kind](f"{third}/go")
+            if kind == "nested-iframe":
+                body = f'<main>page</main><iframe src="{third}/frame"></iframe>'
+            async with server({"/": (200, body, "")}) as (source, _):
+                engine = _render_engine()
+                engine.config.allow_network_cidrs = ("127.0.0.1/32", "::1/128")
+                record = await _render_one(engine, f"{source}/", mobile=False)
+    assert "/go" in paths(third_log), record
+    assert denied_log == []
+
+
+@pytest.mark.asyncio
+async def test_render_loads_an_embedded_third_party_iframe_and_its_redirect() -> None:
+    """A third-party frame is a rendering dependency: no manifest entry or robots admission."""
+    frame = {"/robots.txt": (200, "User-agent: *\nDisallow: /", ""), "/go": (302, "", "/t"), "/t": (200, "x", "")}
+    async with server(frame) as (third, third_log):
+        body = f'<main>page</main><iframe src="{third}/go"></iframe>'
+        async with server({"/": (200, body, "")}) as (source, _):
+            record = await _render_one(_render_engine(scope(source)), f"{source}/", mobile=False)
+    assert record["state"] == "answered", record
+    assert paths(third_log) == ["/go", "/t"]
+
+
+@pytest.mark.asyncio
+async def test_render_sends_no_udp_past_the_guard() -> None:
+    """WebRTC and WebTransport would reach a denied address without touching the proxy."""
+    received: list[bytes] = []
+
+    class Sink(asyncio.DatagramProtocol):
+        def datagram_received(self, data: bytes, addr: object) -> None:
+            received.append(data)
+
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Sink, local_addr=("127.0.0.2", 0))
+    port = transport.get_extra_info("sockname")[1]
+    script = f"""<main>page</main><iframe id=f></iframe><script>
+    const go = (w) => {{
+      try {{ const p = new w.RTCPeerConnection({{iceServers: [{{urls: 'stun:127.0.0.2:{port}'}}]}});
+        p.createDataChannel('x'); p.createOffer().then((o) => p.setLocalDescription(o)); }} catch (e) {{}}
+      try {{ new w.WebTransport('https://127.0.0.2:{port}/'); }} catch (e) {{}}
+    }};
+    go(window); go(document.getElementById('f').contentWindow);
+    </script>"""
+    try:
+        async with server({"/": (200, script, "")}) as (source, _):
+            # localhost is a secure context, which WebTransport requires.
+            await _render_one(_render_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+        await asyncio.sleep(0.5)
+    finally:
+        transport.close()
+    assert received == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["prefetch", "prerender"])
+async def test_render_guards_the_destination_of_speculative_loads(action: str) -> None:
+    """Speculation rules are invisible to interception, so only the proxy guards them."""
+    async with server({"/t": (200, "x", "")}, "127.0.0.2") as (denied, denied_log):
+        async with server({"/go": (302, "", f"{denied}/t")}) as (third, third_log):
+            rules = json.dumps({action: [{"source": "list", "urls": [f"{denied}/t", "/next"]}]})
+            body = f'<main>page</main><script type="speculationrules">{rules}</script>'
+            async with server({"/": (200, body, ""), "/next": (302, "", f"{third}/go")}) as (source, log):
+                await _render_one(_render_engine(), f"{source}/", mobile=False)
+    assert "/next" in paths(log) and "/go" in paths(third_log)
+    assert denied_log == []
+
+
+@pytest.mark.asyncio
+async def test_render_sends_no_udp_from_a_worker() -> None:
+    received: list[bytes] = []
+
+    class Sink(asyncio.DatagramProtocol):
+        def datagram_received(self, data: bytes, addr: object) -> None:
+            received.append(data)
+
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Sink, local_addr=("127.0.0.2", 0))
+    port = transport.get_extra_info("sockname")[1]
+    script = f"""<main>page</main><script>
+    new Worker(URL.createObjectURL(new Blob(["try {{ new WebTransport('https://127.0.0.2:{port}/') }} catch (e) {{}}"])));
+    </script>"""
+    try:
+        async with server({"/": (200, script, "")}) as (source, _):
+            await _render_one(_render_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+        await asyncio.sleep(0.5)
+    finally:
+        transport.close()
+    assert received == []
+
+
+def _authenticated(engine: CrawlEngine) -> CrawlEngine:
+    engine.config.auth = AuthConfig(auth_type="bearer", token="smoke-token")
+    return engine
+
+
+@asynccontextmanager
+async def _recording(routes: dict[str, tuple[int, str, str]]):
+    """Like ``server``, logging ``(method, path, Authorization)``."""
+    log: list[tuple[str, str, str | None]] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        log.append((request.method, request.path, request.headers.get("Authorization")))
+        status, body, location = routes.get(request.path, (404, "", ""))
+        headers = {"Location": location} if location else None
+        return web.Response(status=status, text=body, content_type="text/html", headers=headers)
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    try:
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}", log
+    finally:
+        await runner.cleanup()
+
+
+_AUTH_MOVES = {
+    "redirect": lambda url: (302, "", url),
+    "get-form": lambda url: (200, f'<form action="{url}"></form><script>document.forms[0].submit()</script>', ""),
+    "post-form": lambda url: (
+        200,
+        f'<form method=post action="{url}"></form><script>document.forms[0].submit()</script>',
+        "",
+    ),
+    "redirecting-form": lambda url: (200, "<form action=/go></form><script>document.forms[0].submit()</script>", ""),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", sorted(_AUTH_MOVES))
+async def test_authenticated_navigation_still_goes_through_admission(move: str) -> None:
+    async with _recording({"/t": (200, "target", "")}) as (target, target_log):
+        routes = {"/": _AUTH_MOVES[move](f"{target}/t"), "/go": (302, "", f"{target}/t")}
+        async with _recording(routes) as (source, source_log):
+            record = await _render_one(_authenticated(_render_engine(scope(source))), f"{source}/", mobile=False)
+    assert target_log == []
+    assert record["state"] in {"redirect_refused", "inconclusive"}, record
+    assert ("GET", "/", "Bearer smoke-token") in source_log
+    assert all(method == "GET" for method, _, _ in source_log)
+
+
+@pytest.mark.asyncio
+async def test_credentials_never_leave_their_origin() -> None:
+    routes = {"/t": (200, "<main>ok</main>", ""), "/sub": (200, "x", ""), "/robots.txt": (404, "", "")}
+    async with _recording(routes) as (other, other_log):
+        page_routes = {
+            "/": (302, "", f"{other}/t"),
+            "/page": (200, f'<main>a</main><img src="/img"><img src="{other}/sub">', ""),
+            "/img": (302, "", f"{other}/sub"),
+        }
+        async with _recording(page_routes) as (source, source_log):
+            for path in ("/", "/page"):
+                engine = _authenticated(_render_engine(scope(source, other)))
+                record = await _render_one(engine, f"{source}{path}", mobile=False)
+                assert record["state"] == "answered", record
+                assert engine.config.auth is not None
+    assert [entry for entry in other_log if entry[2]] == []
+    assert {entry[1] for entry in other_log} >= {"/t", "/sub"}
+    assert ("GET", "/img", "Bearer smoke-token") in source_log

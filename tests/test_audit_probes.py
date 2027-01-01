@@ -20,12 +20,16 @@ import pytest
 from crawler_cli import __main__ as cli
 from crawler_cli.audit_observations import (
     attach_observations,
+    collection,
     collection_from_exposure_inventory,
     load_observation_bundle,
+    new_bundle,
 )
-from crawler_cli.audit_probes import ExternalLinks
+from crawler_cli import audit_render_probes
+from crawler_cli.audit_probes import ExternalLinks, ProbeInputError
 from crawler_cli.audit_render_probes import PageProbe, select_render_pages
 from crawler_cli.backends import PlaywrightBackend
+from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.models import FetchResponse
 from crawler_cli.technical_audit import build_technical_audit
@@ -516,3 +520,27 @@ async def test_mobile_render_without_a_full_raw_baseline_is_incomplete(tmp_path:
     assert item["records"][0]["overlay_viewport_share"] == 0.0
     assert "rendered_primary_words" not in item["records"][0]
     assert answers(bundle)["Q95"]["status"] == "Pending"
+
+
+@pytest.mark.parametrize("words", [(0, 0), (0, 40)])
+def test_an_undefined_content_ratio_is_not_clean(words: tuple[int, int]) -> None:
+    record = {"url": "https://example.com/", "overlay_viewport_share": 0.0}
+    record.update(raw_primary_words=words[0], rendered_primary_words=words[1])
+    bundle = new_bundle("qa", [collection("mobile-render", [record], source="t", scope="t", coverage_state="complete")])
+    assert answers(bundle)["Q95"]["status"] == "Pending"
+    record["overlay_viewport_share"] = 0.9
+    bundle = new_bundle("qa", [collection("mobile-render", [record], source="t", scope="t", coverage_state="complete")])
+    assert answers(bundle)["Q95"]["status"] == "Needs validation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting", [{"proxy": "http://127.0.0.1:9"}, {"request_headers": {"Authorization": "x"}}, {"cookies": {"a": "b"}}]
+)
+async def test_render_refuses_settings_it_cannot_keep_on_one_origin(setting: dict) -> None:
+    engine = CrawlEngine(CrawlConfig(backend="playwright", **setting))
+    probe = audit_render_probes.PageProbe(mobile=False)
+    with pytest.raises(ProbeInputError):
+        await audit_render_probes.collect_render_observations(
+            engine, probe, [("https://example.com/", "home")], eligible_count=1, max_pages=1
+        )

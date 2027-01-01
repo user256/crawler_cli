@@ -5,19 +5,25 @@ robots rules, scope, the destination guard, the rate limiter and challenge
 detection apply. A :class:`PageProbe` attached to the backend takes the
 measurements inside the same navigation.
 
-Only a settled 2xx render is measured. A challenge, block, refusal, error,
-settle timeout or missing browser leaves the record with its ``state`` and no
+Only a settled 2xx render of the admitted document is measured. A challenge,
+block, refusal, error, settle timeout, client-side navigation, replaced document
+or missing browser leaves the record with its ``state`` and no
 measurements, which the answerers count as untested.
 """
 
 from __future__ import annotations
 
+import base64
 import re
 from collections.abc import Mapping, Sequence
+from ipaddress import ip_network
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urldefrag, urljoin, urlsplit
 
+from .auth import AuthConfig
 from .audit_observations import collection
+from .destination_policy import DestinationPolicy
+from .destination_proxy import DestinationProxy
 from .audit_probes import (
     MAX_REDIRECT_HOPS,
     REFUSED_STATES,
@@ -34,8 +40,21 @@ from .technical_audit_observed_answers import _path_family, _template_name
 MAX_RENDER_PAGES = 50
 MOBILE_VIEWPORT = (390, 844)
 _MAX_LISTED_URLS = 20
-# A popup is a second top-level page that no check or measurement covers.
-_NO_POPUPS_SCRIPT = "window.open = () => null;"
+# Popups are second top-level pages that no check covers; WebRTC and WebTransport
+# send UDP that no proxy sees.
+_CONTAINMENT_SCRIPT = """
+window.open = () => null;
+for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) {
+  try { Object.defineProperty(window, name, {value: undefined, configurable: false, writable: false}); } catch (e) {}
+}
+"""
+_LAUNCH_ARGS = (
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+    # A prerender is an unadmitted page load.
+    "--disable-features=Prerender2,SpeculationRulesPrefetchFuture",
+)
 
 _LCP_SCRIPT = """
 (() => {
@@ -127,9 +146,15 @@ class PageProbe:
     ``PlaywrightBackend.page_probe`` calls :meth:`attach` before navigating and
     :meth:`collect` once the page has settled. Pages are rendered one at a time.
 
-    One navigation is allowed to leave the browser per render: the URL the
-    engine admitted. A server, meta-refresh or script redirect is held back and
-    reported in ``next_url``, so the caller checks it before it is requested.
+    One top-level navigation is allowed to leave the browser per render: the URL
+    the engine admitted. A server redirect is held back and reported in
+    ``next_url``, so the caller checks it before it is requested. A meta-refresh
+    or script navigation is held back and not followed, because a second page
+    would not keep the first one's state.
+
+    Every connection goes through a :class:`DestinationProxy`. Configured
+    credentials are added here, only for their own origin, and never carried
+    over a redirect.
     """
 
     def __init__(self, *, mobile: bool) -> None:
@@ -138,20 +163,64 @@ class PageProbe:
         self.context_options: dict[str, object] = {"service_workers": "block"}
         if mobile:
             self.context_options.update(is_mobile=True, has_touch=True)
+        self.launch_args = _LAUNCH_ARGS
+        self.auth: AuthConfig | None = None
+        self.auth_origin: str | None = None
+        self._proxy: DestinationProxy | None = None
         self._page: Any = None
+        self.reset()
+
+    def reset(self) -> None:
         self.data: dict[str, Any] | None = None
+        self.next_url: str | None = None
+        self.refused_navigation: str | None = None
+        self.client_navigation = False
+        self.document_url: str | None = None
+        self._watching = False
+        self._committed = False
+        self._replaced = False
+        self._navigated = False
         self._api_requests = 0
         self._uncacheable: dict[str, None] = {}
         self._fonts: list[str] = []
 
-    def reset(self) -> None:
-        self.data = None
-        self.next_url: str | None = None
-        self.refused_navigation: str | None = None
-        self._navigated = False
-        self._api_requests = 0
-        self._uncacheable = {}
-        self._fonts = []
+    async def start(self, config: Any) -> None:
+        """Start the guarding proxy; call before the browser context is created."""
+        self._proxy = DestinationProxy(
+            DestinationPolicy(
+                allow_private_network=config.allow_private_network,
+                allow_networks=tuple(ip_network(cidr, strict=False) for cidr in config.allow_network_cidrs),
+            )
+        )
+        # Chromium skips the proxy for loopback unless told not to.
+        self.context_options["proxy"] = {"server": await self._proxy.start(), "bypass": "<-loopback>"}
+
+    async def close(self) -> None:
+        if self._proxy is not None:
+            await self._proxy.close()
+            self._proxy = None
+
+    @property
+    def document_replaced(self) -> bool:
+        """The page may hold a document other than the admitted one (or none was seen to load)."""
+        return self._replaced or (self._watching and not self._committed)
+
+    def _on_document_cleared(self, _event: Any) -> None:
+        # Only clears after the admitted document committed; the blank start page clears too.
+        if self._committed:
+            self._replaced = True
+
+    def _on_frame_navigated(self, event: Any) -> None:
+        frame = event["frame"]
+        if frame.get("parentId"):
+            return
+        if self._committed:
+            self._replaced = True
+        elif str(frame.get("url", "")).startswith(("http://", "https://")):
+            self._committed = True
+
+    def _on_document_opened(self, _event: Any) -> None:
+        self._replaced = True
 
     async def attach(self, page: Any) -> None:
         self.reset()
@@ -159,39 +228,55 @@ class PageProbe:
         # Context level, so a popup's first request is seen as well.
         await page.context.unroute("**/*", self.route)
         await page.context.route("**/*", self.route)
-        await page.add_init_script(_NO_POPUPS_SCRIPT)
+        await page.add_init_script(_CONTAINMENT_SCRIPT)
+        # about:, blob: and javascript: documents make no request, so watch the documents themselves.
+        session = await page.context.new_cdp_session(page)
+        session.on("Runtime.executionContextsCleared", self._on_document_cleared)
+        session.on("Page.frameNavigated", self._on_frame_navigated)
+        session.on("Page.documentOpened", self._on_document_opened)
+        await session.send("Page.enable")
+        await session.send("Runtime.enable")
+        self._watching = True
         if self.mobile:
             return
         await page.add_init_script(_LCP_SCRIPT)
         page.on("request", self.on_request)
         page.on("response", self.on_response)
 
+    def _credentials(self, url: str) -> dict[str, str]:
+        """Authorisation headers for *url*, empty unless it is on the configured origin."""
+        auth = self.auth
+        if auth is None or not auth.enabled or _origin(url) != self.auth_origin:
+            return {}
+        headers = {name.lower(): value for name, value in auth.auth_headers().items()}
+        basic = auth.basic_credentials() if auth.auth_type == "basic" else None
+        if basic:
+            headers["authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode()
+        return headers
+
     async def route(self, route: Any, request: Any) -> None:
-        """Hold every top-level navigation except the admitted first one."""
-        if not request.is_navigation_request():
-            await route.fallback()
-            return
+        """Admit one top-level navigation; add credentials only on their own origin."""
+        navigation = request.is_navigation_request()
         try:
             frame = request.frame
             popup = frame.page != self._page
         except Exception:
-            frame, popup = None, True
-        if not popup and frame.parent_frame is not None:
-            await route.fallback()
-            return
+            frame, popup = None, navigation
+        top = navigation and not popup and frame is not None and frame.parent_frame is None
         # 204 leaves the current document in place.
-        if popup:
+        if popup and navigation:
             await route.fulfill(status=204)
-        elif request.method != "GET":
+        elif top and request.method != "GET":
             self.refused_navigation = f"{request.method} navigation"
             await route.fulfill(status=204)
-        elif self._navigated:
-            self.next_url = self.next_url or str(request.url)
+        elif top and self._navigated:
+            self.client_navigation = True
             await route.fulfill(status=204)
-        else:
+        elif top:
             self._navigated = True
+            self.document_url = str(request.url)
             try:
-                response = await route.fetch(max_redirects=0)
+                response = await self._fetch(route, request)
             except Exception:
                 await route.abort("failed")
                 return
@@ -202,6 +287,21 @@ class PageProbe:
                 await route.fulfill(status=200, content_type="text/html", body="<!doctype html>")
             else:
                 await route.fulfill(response=response)
+        elif self._credentials(str(request.url)):
+            # A 3xx goes back to the browser, which follows it without the added headers.
+            try:
+                await route.fulfill(response=await self._fetch(route, request))
+            except Exception:
+                await route.abort("failed")
+        else:
+            await route.fallback()
+
+    async def _fetch(self, route: Any, request: Any) -> Any:
+        """Send one request without following redirects."""
+        extra = self._credentials(str(request.url))
+        if not extra:
+            return await route.fetch(max_redirects=0)
+        return await route.fetch(max_redirects=0, headers={**request.headers, **extra})
 
     def on_request(self, request: Any) -> None:
         if request.resource_type in {"xhr", "fetch"}:
@@ -217,6 +317,9 @@ class PageProbe:
             self._uncacheable[redact_url_without_digest(str(response.url))] = None
 
     async def collect(self, page: Any) -> None:
+        # A script may change the address in place (history API); the page then shows another URL's view.
+        if self.document_url and urldefrag(str(page.url)).url != urldefrag(self.document_url).url:
+            self.client_navigation = True
         try:
             if self.mobile:
                 self.data = dict(await page.evaluate(_OVERLAY_SCRIPT))
@@ -272,19 +375,33 @@ def select_render_pages(
     return selected, eligible
 
 
+def _auth_origin(auth: AuthConfig | None, url: str) -> str | None:
+    """The one origin credentials may reach: the configured domain, else the page's own."""
+    if auth is None:
+        return None
+    if not auth.domain:
+        return _origin(url)
+    return f"{urlsplit(url).scheme}://{auth.domain}".lower()
+
+
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
-    """Render *url*, admitting each redirect as a fresh guarded navigation."""
+    """Render *url*, admitting each server redirect as a fresh guarded navigation."""
+    probe.auth_origin = _auth_origin(probe.auth, url)
     current = url
     for hop in range(MAX_REDIRECT_HOPS + 1):
         probe.reset()
         fetch = await probe_url(engine, current)
         if probe.refused_navigation:
             return "redirect_refused", probe.refused_navigation, None
+        if probe.client_navigation:
+            return "inconclusive", "client_side_navigation", None
         if probe.next_url is None:
             break
         current = probe.next_url
     else:
         return "capped", "redirect_hop_limit", None
+    if probe.document_replaced:
+        return "inconclusive", "document_replaced", None
     if hop and fetch.state in REFUSED_STATES:
         return "redirect_refused", f"{fetch.state}: {fetch.reason}", None
     if not fetch.answered:
@@ -311,6 +428,30 @@ async def collect_render_observations(
     *engine* must use the Playwright backend. A browser that cannot start makes
     every page ``unavailable`` with the reason, and requests nothing.
     """
+    config = engine.config
+    if config.request_headers or (config.cookies and not config.scoped_cookies):
+        raise ProbeInputError("render probes do not send headers or cookies that are not tied to one origin")
+    if config.proxy or config.proxies or config.obscura_enabled or config.playwright_cdp_endpoint:
+        raise ProbeInputError("render probes use their own guarding proxy and cannot run behind another one")
+    # The probe adds credentials itself, so no other part of the engine can send them elsewhere.
+    auth, config.auth = config.auth, None
+    probe.auth = auth if auth is not None and auth.enabled else None
+    try:
+        await probe.start(config)
+        return await _collect_renders(engine, probe, pages, eligible_count=eligible_count, max_pages=max_pages)
+    finally:
+        await probe.close()
+        config.auth = auth
+
+
+async def _collect_renders(
+    engine: Any,
+    probe: PageProbe,
+    pages: Sequence[tuple[str, str]],
+    *,
+    eligible_count: int,
+    max_pages: int,
+) -> dict[str, object]:
     kind = "mobile-render" if probe.mobile else "render-trace"
     unavailable: str | None = None
     try:
@@ -343,6 +484,8 @@ async def collect_render_observations(
                 record.update(state="inconclusive", reason="raw_baseline_unavailable")
             elif result.render_baseline_truncated or result.body_truncated:
                 record.update(state="inconclusive", reason="raw_baseline_truncated")
+            elif not main_content_text(result.render_raw_html).split():
+                record.update(state="inconclusive", reason="raw_baseline_empty", raw_primary_words=0)
             else:
                 record["raw_primary_words"] = len(main_content_text(result.render_raw_html).split())
                 record["rendered_primary_words"] = len(main_content_text(result.raw_html).split())

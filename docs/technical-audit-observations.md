@@ -67,11 +67,9 @@ crawler-cli technical-audit-observations --crawl-run-id RUN --out observed.json 
 
 Each probe is opt-in. All of them fetch through the guarded engine, so robots
 rules, scope, the destination guard, the circuit breaker, `--probe-delay` and
-challenge detection apply, and no cookies or credentials are sent. The HTTP
-probes take the transport options above; the browser probes use only
-`--custom-ua`, `--probe-delay` and `--no-challenge-detection`, and guard
-destinations by URL interception rather than address pinning (as `crawl` does
-with Playwright).
+challenge detection apply, and the command sends no cookies or credentials. The
+HTTP probes take the transport options above; the browser probes use only
+`--custom-ua`, `--probe-delay` and `--no-challenge-detection`.
 
 `--scope-manifest` (`crawler-cli/scope-manifest/1`) is required by
 `--probe-hosts` and `--recheck-external-links`, and by every live probe when the
@@ -100,13 +98,36 @@ its `protected_content_marker`. A 200 that asks for a password and lacks the
 marker is denied. Any other 200, including a login page with no marker to
 compare against, is `inconclusive`.
 
-Redirects are never left to the backend or browser. Each hop is a new request
-with the same scope, destination, robots, delay and circuit-breaker checks as
-the first one, including the hops of a redirected robots.txt. A hop that may not
-be requested is recorded as `redirect_refused` with the reason; more than 10
-hops is `capped`. In a render this covers HTTP, meta-refresh and script
-navigations of the top-level page; popups are blocked. Iframes and subresources
-get the destination guard only, as in `crawl`.
+Redirects of a probed URL are never left to the backend or browser. Each hop is
+a new request with the same scope, destination, robots, delay and circuit-breaker
+checks as the first one, including the hops of a redirected robots.txt. A hop
+that may not be requested is recorded as `redirect_refused` with the reason; more
+than 10 hops is `capped`. In a render this covers server redirects of the
+top-level page.
+
+### What a render may request, and what it measures
+
+- The browser makes one top-level navigation to an admitted URL. A later
+  meta-refresh or script navigation is not requested and not followed: the record
+  is `inconclusive` (`client_side_navigation`), because a second page would not
+  keep the first one's state. A history API change to another path or query is
+  treated the same way.
+- A document replaced without a request (`about:blank`, `blob:`, `javascript:`,
+  `document.open`) is `inconclusive` (`document_replaced`). A form POST is
+  `redirect_refused`. Popups are blocked.
+- Iframes, subresources, workers and speculative loads (prefetch, prerender) are
+  rendering dependencies: they need no manifest entry and are not checked against
+  robots.txt.
+- Every connection the browser opens goes through a loopback proxy that refuses a
+  private or otherwise denied address and connects to the address it checked.
+  This includes each server redirect hop of an iframe or subresource. WebRTC and
+  WebTransport, whose UDP the proxy does not carry, are disabled or unusable. The
+  proxy connects directly, so a render cannot be combined with another proxy,
+  Obscura or a CDP endpoint, and an environment proxy is not used.
+- Configured authentication (set through the library; the command has no option
+  for it) is sent only to its configured domain, or the page's own origin, and is
+  dropped across redirects. Headers or cookies that are not tied to one origin are
+  refused. robots.txt is fetched without credentials.
 
 Every record has a `state`. Only `answered` records carry the fields the
 answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
@@ -115,7 +136,8 @@ answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,
 `transport_error`, `destination_denied`, `out_of_scope`, `not_authorised`,
 `not_admitted`, `capped`, `intermittent` (a link that failed once),
 `inconclusive` (including a mobile render whose raw HTML was missing or
-truncated, so the content ratio is unknown) and `unavailable` (Playwright missing or unable to start; the
+truncated or had no words, so the content ratio is unknown; see also the two
+reasons above) and `unavailable` (Playwright missing or unable to start; the
 record and collection scope carry the reason). Any of these, or a cap that left
 something out, makes the collection partial.
 
@@ -124,9 +146,12 @@ Limits of these sources:
 - `host-probe` covers the profile list only; hosts found in links or
   certificate logs are not discovered, so it is always `partial` and Q27 and Q77
   never read Healthy from it. The same applies to `--exposure-inventory`.
-- The curl_cffi and browser probes resolve a name to check it before
-  requesting it, but connect on their own lookup; only the default aiohttp
-  probes pin the checked address.
+- The curl_cffi probes resolve a name to check it before requesting it, but
+  connect on their own lookup; the default aiohttp probes and the browser probes
+  pin the checked address.
+- A speculative load is a GET that scope and robots rules do not cover, like any
+  other request a page makes for itself. Chromium offers no reliable switch to
+  turn speculation rules off.
 - The browser probes fetch the top-level document with Playwright's network
   stack, so that redirects can be held back. A site that fingerprints TLS may
   challenge it; that is recorded as `challenged`.
