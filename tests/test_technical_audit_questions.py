@@ -72,6 +72,8 @@ def _context(**overrides: object) -> dict[str, object]:
         "unparsed_html_count": 0,
         "challenged_count": 0,
         "rate_limited_count": 0,
+        "error_response_count": 0,
+        "refused_count": 0,
         "ttfb_sample_count": 100,
         "ttfb_early_median_ms": 120.0,
         "ttfb_late_median_ms": 130.0,

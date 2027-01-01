@@ -39,7 +39,7 @@ _RECORD = {
     "enqueue_error_count": 0,
     "truncated_body_count": 0,
 }
-_LIST_RECORD = {**_RECORD, "max_urls": 0, "skipped_count": 0}
+_LIST_RECORD = {**_RECORD, "max_urls": 0, "unexplained_skip_count": 0}
 
 
 def _context(**changes: object) -> dict[str, object]:
@@ -60,6 +60,8 @@ def _context(**changes: object) -> dict[str, object]:
         "extraction_state_unknown_html_count": 0,
         "challenged_count": 0,
         "rate_limited_count": 0,
+        "error_response_count": 0,
+        "refused_count": 0,
         "frontier_queued": 0,
         "frontier_pending": 0,
         "frontier_done": 10,
@@ -104,13 +106,74 @@ def test_list_run_passes_only_with_positive_evidence() -> None:
         {"missing_seed_url_count": 1},
         {"missing_seed_url_count": None},
         {"crawl_record": {**_LIST_RECORD, "resume": True}},
-        {"crawl_record": {**_LIST_RECORD, "blocked_count": 1}},
-        {"crawl_record": {**_LIST_RECORD, "skipped_count": 1}},
-        {"crawl_record": {key: value for key, value in _LIST_RECORD.items() if key != "skipped_count"}},
+        {"crawl_record": {**_LIST_RECORD, "unexplained_skip_count": 1}},
+        {"crawl_record": {key: value for key, value in _LIST_RECORD.items() if key != "unexplained_skip_count"}},
     ],
 )
 def test_list_run_without_that_evidence_is_partial(changes) -> None:
     assert _integrity(_list_context(**changes))["status"] == "partial"
+
+
+def test_listed_urls_blocked_by_robots_txt_do_not_stop_a_list_run_passing() -> None:
+    record = {**_LIST_RECORD, "blocked_count": 2}
+    check = _integrity(_list_context(crawl_record=record))
+    assert check["status"] == "pass", check["evidence"]
+    assert "blocked by robots.txt and not fetched: 2" in str(check["interpretation"])
+
+
+def test_exhausted_server_errors_are_partial_and_named() -> None:
+    failed = [{"url": f"{BASE}/down", "status": 502}]
+    check = _integrity(_context(error_response_count=30, error_responses=failed))
+    assert check["status"] == "partial"
+    assert check["evidence"] == [
+        {"condition": "5xx, 408 or 429 responses, so untested", "observed": 30, "expected": 0, "examples": failed}
+    ]
+    assert _integrity(_context(error_response_count=None))["status"] == "partial"
+
+
+def test_a_run_that_was_only_refused_is_not_a_pass() -> None:
+    assert _integrity(_context(snapshot_count=2, refused_count=2))["status"] == "partial"
+    # One private URL among answered ones is a valid answer.
+    assert _integrity(_context(refused_count=1))["status"] == "pass"
+
+
+def test_robots_blocked_listed_urls_are_not_missing_responses() -> None:
+    asked: list[object] = []
+
+    class Reports(CrawlReports):
+        async def _fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+            asked.append(args[1])
+            return [{"stored_seed_url_count": 1}]
+
+    reports = Reports(_ContextStore())  # type: ignore[arg-type]
+    seeds = [f"{BASE}/ok", f"{BASE}/private", f"{BASE}/gone"]
+    missing = asyncio.run(reports._missing_seed_url_count(RUN, seeds, [f"{BASE}/private"]))
+    # /private is explained; /gone has neither a response nor a reason.
+    assert missing == 1 and asked == [[f"{BASE}/gone", f"{BASE}/ok"]]
+
+
+def test_a_truncated_live_sample_is_untested() -> None:
+    cut = _response(_PAGE, b"<html><head><title>A</title>", "text/html")
+    cut.body_truncated = True
+    audit = _site_audit(responses={_PAGE: cut})
+    check = _check(audit, "sitemap-integrity")
+    assert check["status"] == "partial" and check["coverage_state"] == "partial"
+    assert "cut off" in str(check["interpretation"])
+
+
+@pytest.mark.parametrize("header", ["content-type", "Content-Type"])
+def test_live_sample_content_type_is_read_whatever_its_case(header) -> None:
+    response = _response(_PAGE, b"<html><head><title>A</title></head></html>", "text/html")
+    response.headers = {header: "text/html"}
+    check = _check(_site_audit(responses={_PAGE: response}), "sitemap-integrity")
+    assert check["status"] == "pass", check["interpretation"]
+
+
+def test_noindex_header_on_a_non_html_sitemap_url_is_a_finding() -> None:
+    response = _response(_PAGE, b"%PDF-1.4", "application/pdf")
+    response.headers = {"Content-Type": "application/pdf", "X-Robots-Tag": "noindex"}
+    check = _check(_site_audit(responses={_PAGE: response}), "sitemap-integrity")
+    assert check["status"] == "finding"
 
 
 def test_robots_blocked_urls_are_disclosed_and_do_not_stop_a_pass() -> None:
@@ -557,6 +620,8 @@ def test_the_engine_records_which_urls_robots_txt_blocked(monkeypatch, mode) -> 
         asyncio.run(engine.crawl_list(seeds, run_id=RUN))
         record = engine.store.run_metadata[(RUN, "crawl_list")]
         assert record["resume"] is False and record["skipped_count"] == 3
+        # Only the fetch error and the unreadable robots.txt are unexplained.
+        assert record["unexplained_skip_count"] == 2
     else:
         engine.config.same_host_only = False
         asyncio.run(engine.crawl_open(seeds, run_id=RUN))
