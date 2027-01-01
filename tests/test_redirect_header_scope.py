@@ -13,6 +13,7 @@ from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 
 from crawler_cli.__main__ import _build_config, _build_parser
+from crawler_cli.archive import discover_historical_urls
 from crawler_cli.backends import (
     AiohttpBackend,
     CurlCffiBackend,
@@ -134,3 +135,17 @@ def test_guarded_and_browser_paths_scope_each_hop(hop, api_key, authorization):
     for headers in (guarded, browser):
         assert (headers.get("X-API-Key"), headers.get("Authorization")) == (api_key, authorization)
         assert headers["User-Agent"] == "agent/1"
+
+
+@pytest.mark.asyncio
+async def test_archive_service_gets_only_the_user_agent(monkeypatch):
+    sent: list[dict[str, str]] = []
+
+    async def fake_cdx(endpoint, config, headers):
+        sent.append(headers)
+        return []
+
+    monkeypatch.setattr("crawler_cli.archive._fetch_cdx_urls", fake_cdx)
+    config = CrawlConfig(request_headers={"user-agent": "agent/2", "X-API-Key": "secret"})
+    await discover_historical_urls("site.test", config)
+    assert sent == [{"user-agent": "agent/2"}]
