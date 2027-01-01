@@ -559,12 +559,18 @@ async def test_render_sends_no_udp_from_a_worker() -> None:
 
     transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(Sink, local_addr=("127.0.0.2", 0))
     port = transport.get_extra_info("sockname")[1]
-    script = f"""<main>page</main><script>
+    frame = f"""<script>
     new Worker(URL.createObjectURL(new Blob(["try {{ new WebTransport('https://127.0.0.2:{port}/') }} catch (e) {{}}"])));
     </script>"""
+    # A frame keeps its server's address space; the fulfilled top document does not.
+    # The ticks keep the page loading long enough for the worker to send.
+    top = """<main>page</main><iframe src="/frame"></iframe><script>
+    let n = 0; const timer = setInterval(() => { fetch('/tick'); if (++n > 6) clearInterval(timer); }, 200);
+    </script>"""
     try:
-        async with server({"/": (200, script, "")}) as (source, _):
+        async with server({"/": (200, top, ""), "/frame": (200, frame, "")}) as (source, log):
             await _render_one(_render_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+            assert "/frame" in paths(log)
         await asyncio.sleep(0.5)
     finally:
         transport.close()
