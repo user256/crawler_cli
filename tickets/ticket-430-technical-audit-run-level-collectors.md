@@ -47,8 +47,11 @@ these controls as never collected.
 - QA (Codex, on e150cff) failed the first head with eight findings; round two
   confirmed those fixes and raised four more. Those are fixed on the branch and
   were re-reviewed; round three raised four more, also fixed and awaiting
-  re-review. Binary-labelled robots.txt and sitemaps (`.txt`, `.xml`, `.gz`)
-  are now read in full instead of being cut at the 256-byte sniff. Fresh open and list crawls of a local fixture site (redirect,
+  re-review. Round four passed run integrity and raised three
+  robots/sitemap points, also fixed: robots.txt is capped after decoding on
+  every path (at least 500 KiB), a 304 is untested, and a sniffed binary is
+  marked truncated. Sitemap and robots fetches declare their purpose and are
+  read up to the full response limit whatever their name or label. Fresh open and list crawls of a local fixture site (redirect,
   HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and

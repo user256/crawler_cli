@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _read_budgeted_body
+from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _read_budgeted_body, fetch_purpose
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.current_site_files import build_site_file_scope, collect_current_site_files, project_current_site_files
@@ -416,13 +417,49 @@ async def test_the_policy_read_path_takes_a_gzipped_sitemap_whole():
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(server.make_url("/sitemap.xml.gz")) as response:
-                read, _, _, truncated, _ = await _read_budgeted_body(
-                    response,
-                    budget=None,
-                    reservation=None,
-                    max_response_bytes=10_000,
-                    content_type="application/gzip",
-                )
+                with fetch_purpose("sitemap"):
+                    read, _, _, truncated, _ = await _read_budgeted_body(
+                        response,
+                        budget=None,
+                        reservation=None,
+                        max_response_bytes=10_000,
+                        content_type="application/gzip",
+                    )
     finally:
         await server.close()
     assert read == body and truncated is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_class", [AiohttpBackend, CurlCffiBackend])
+async def test_a_chunked_binary_body_after_a_redirect_is_marked_or_read_whole(backend_class):
+    """A first chunk under the sniff size says nothing about what follows it."""
+
+    async def moved(_request):
+        raise web.HTTPFound("/map")
+
+    async def chunked(request):
+        response = web.StreamResponse(headers={"content-type": _BINARY})
+        await response.prepare(request)
+        for _ in range(4):
+            await response.write(b"x" * 100)
+            await asyncio.sleep(0.02)
+        await response.write_eof()
+        return response
+
+    app = web.Application()
+    app.router.add_get("/start", moved)
+    app.router.add_get("/map", chunked)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    backend = backend_class(CrawlConfig(destination_guard="off"))
+    try:
+        url = str(server.make_url("/start"))
+        page = await backend.fetch(url)
+        assert len(page.body) <= 256 and page.body_truncated is True and page.body_sniffed is True
+        for purpose in ("sitemap", "robots"):
+            whole = await backend.fetch_for_purpose(url, purpose)
+            assert whole.body == b"x" * 400 and whole.body_truncated is False
+    finally:
+        await backend.close()
+        await server.close()

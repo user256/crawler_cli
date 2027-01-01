@@ -25,7 +25,14 @@ from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
 from .authorisation import ScopeManifestDenied, ScopePurpose, describe_manifest
 from .destination_policy import DestinationRejection, destination_capabilities
-from .backends import AiohttpBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import (
+    AiohttpBackend,
+    ObscuraFetchBackend,
+    PlaywrightBackend,
+    RateLimiter,
+    build_backend,
+    fetch_purpose,
+)
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -983,7 +990,9 @@ class CrawlEngine:
                 # guarded path.  Legacy backends keep their prior behaviour for
                 # a plain max_response_bytes prefix; this feature must not
                 # silently change ordinary crawls.
-                body_opaque = response.body_truncated and response.body_truncation_reason is not None
+                # Leaving the rest of a sniffed binary unread is not a cut-off document.
+                cut_off = response.body_truncated and not response.body_sniffed
+                body_opaque = cut_off and response.body_truncation_reason is not None
                 if self.config.detect_challenges and not body_opaque:
                     response, challenge_kind = await self._handle_challenge(url, response)
                 if self._adaptive is not None and challenge_kind is None:
@@ -1150,7 +1159,7 @@ class CrawlEngine:
                         if self.config.capture_render_baseline and self.config.backend == "playwright"
                         else False
                     ),
-                    body_truncated=response.body_truncated,
+                    body_truncated=cut_off,
                     wire_bytes=response.wire_bytes,
                     decoded_bytes=response.decoded_bytes,
                     accounted_bytes=response.accounted_bytes,
@@ -1681,6 +1690,10 @@ class CrawlEngine:
 
     async def _fetch_unscoped(self, url: str, purpose: ConnectionPurpose):
         """Perform the backend fetch itself, after admission has been decided."""
+        with fetch_purpose(purpose):
+            return await self._fetch_from_backend(url, purpose)
+
+    async def _fetch_from_backend(self, url: str, purpose: ConnectionPurpose):
         if purpose in ("robots", "sitemap"):
             document_backend = self._get_document_backend()
             if document_backend is not None:

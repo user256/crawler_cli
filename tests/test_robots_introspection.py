@@ -413,12 +413,18 @@ async def test_fetch_robots_uses_effective_ua_and_proxy(monkeypatch):
 
     captured: dict = {}
 
+    class _Content:
+        def __init__(self) -> None:
+            self.chunks = [b"User-agent: *\nDisallow:\n"]
+
+        async def read(self, _size: int) -> bytes:
+            return self.chunks.pop() if self.chunks else b""
+
     class _Resp:
         status = 200
         headers = {}
-
-        async def text(self, **kwargs):
-            return "User-agent: *\nDisallow:\n"
+        charset = None
+        content = _Content()
 
         async def __aenter__(self):
             return self

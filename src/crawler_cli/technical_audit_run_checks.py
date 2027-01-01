@@ -411,10 +411,11 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         final = _int(entry.get("historical_status"))
         if initial is None:
             unknown("sitemap URL first response status unknown")
-        if initial is not None and 300 <= initial < 400:
+        # A 304 delivered nothing to judge: it is neither a redirect nor a broken page.
+        if initial is not None and 300 <= initial < 400 and initial != 304:
             add(url, f"redirects (HTTP {initial})")
-        elif final is None or final == 0:
-            unknown("sitemap URL has no saved status")
+        elif final is None or final in {0, 304}:
+            unknown("sitemap URL has no saved response")
         elif final != 200:
             add(url, f"returned HTTP {final} in the crawl")
         else:
@@ -431,7 +432,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         unknown("no live sample taken, so current responses are untested")
     for sample in samples:
         status = _int(sample.get("http_status"))
-        if sample.get("state") != "fetched" or status in {401, 403, 429} or (status or 0) >= 500:
+        if sample.get("state") != "fetched" or status in {304, 401, 403, 429} or (status or 0) >= 500:
             unknown("live sample could not be checked")
         elif status != 200:
             add(sample.get("url"), f"returns HTTP {status} live")
