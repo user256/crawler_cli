@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
+from .audit_html_signals import _base_url
 from .schema import _PARSER
 
 
@@ -45,10 +46,14 @@ def _rel_tokens(value: object) -> set[str]:
 
 
 def canonical_targets(url: str, html: str) -> list[str]:
-    """Return absolute canonical targets in document order from saved source."""
+    """Return absolute canonical targets in document order from saved source.
+
+    *url* is the URL that served the response; ``<base href>`` is honoured.
+    """
     soup = BeautifulSoup(html, _PARSER)
+    base = _base_url(soup, url)
     return [
-        urljoin(url, str(node.get("href", "")).strip())
+        urljoin(base, str(node.get("href", "")).strip())
         for node in soup.find_all("link")
         if "canonical" in _rel_tokens(node.get("rel")) and str(node.get("href", "")).strip()
     ]

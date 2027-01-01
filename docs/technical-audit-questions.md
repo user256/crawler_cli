@@ -790,7 +790,7 @@ Generated from [`src/crawler_cli/templates/technical-audit-questions.json`](../s
 **Does any page's HTTP Link canonical or X-Robots-Tag disagree with its HTML canonical or meta robots?**
 
 - Issue if: At least one page has a header canonical different from its HTML canonical, or header and meta robots with conflicting index/follow values.
-- Why it matters: When the header and the HTML disagree, Google may ignore both canonicals and applies the most restrictive robots directive, which can deindex a page by accident.
+- Why it matters: When the header and the HTML disagree, a search engine may ignore both canonicals, and the crawlers a robots directive names apply the most restrictive one, which can deindex a page by accident.
 - Group: crawl · Ticket: Error / High · Unit: pages
 - Needs: crawl
 - Runner: answered today (indexability-segmentation header/HTML canonical and robots conflicts)

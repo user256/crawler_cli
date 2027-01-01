@@ -141,10 +141,13 @@ top-level page.
   connection that is closed for being quiet loses nothing and is not counted. The
   proxy connects directly, so a render cannot be combined with another proxy,
   Obscura or a CDP endpoint, and an environment proxy is not used.
-- Configured authentication (set through the library; the command has no option
-  for it) is sent only to its configured domain, or the page's own origin, and is
-  dropped across redirects. Headers or cookies that are not tied to one origin are
-  refused. robots.txt is fetched without credentials.
+- Headers, cookies and credentials configured through the library (the command
+  has no options for them) follow the same rules as a `--js` crawl: credentials
+  stay on their own origin, other custom headers and domainless cookies follow a
+  redirect only within the first URL's registrable domain, and a scoped
+  User-Agent stays with a redirect. Probes and robots matching use the same
+  effective User-Agent. robots.txt is fetched without credentials, by the
+  engine's own guarded HTTP request and not through the browser or its proxy.
 
 Every record has a `state`. Only `answered` records carry the fields the
 answerers read. The others are `blocked` (403), `challenged`, `rate_limited`,

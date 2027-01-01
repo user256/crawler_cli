@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,11 @@ from crawler_cli.config import CrawlConfig
 from crawler_cli.current_site_files import collect_current_site_files, project_current_site_files
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.persistence import MemoryStore
-from crawler_cli.reports import _CRAWL_END_FIELDS, CrawlReports
+from crawler_cli.reports import EXTRACTION_ELIGIBILITY_SQL, _CRAWL_END_FIELDS, CrawlReports
 from crawler_cli.robots import _RobotsRules
 from crawler_cli.sitemap import discover_sitemap_paths
 from crawler_cli.technical_audit import audit_sheet_tables, build_technical_audit
+from crawler_cli.technical_audit_run_checks import _untested_status, untested_status_sql
 
 RUN = "run-1"
 _RECORD = {
@@ -661,7 +663,9 @@ def test_the_coverage_queries_never_carry_page_bodies_between_rows() -> None:
     assert re.findall(r"html_compressed(?! IS NOT NULL)", " ".join(queries)) == []
     assert "WITH " not in coverage
     # Without OFFSET 0 PostgreSQL inlines the lateral subqueries and re-parses headers per FILTER.
-    assert re.search(r"OFFSET 0\s*\)\s*served", coverage) and re.search(r"OFFSET 0\s*\)\s*parse", coverage)
+    assert re.search(r"OFFSET 0\s*\)\s*served", coverage)
+    # One population rule, evaluated once per statement.
+    assert coverage.count(EXTRACTION_ELIGIBILITY_SQL) == 1
 
 
 @pytest.mark.parametrize("initial", [200, 304])
@@ -722,3 +726,14 @@ def test_an_untested_first_response_is_not_judged_by_what_followed(initial) -> N
     page = {**_GOOD_PAGE, "initial_status_code": initial, "final_status_code": 404}
     check = _check(_site_audit(pages={_PAGE: page}), "sitemap-integrity")
     assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]
+
+
+def test_python_and_sql_agree_on_untested_statuses() -> None:
+    statuses = [None, *range(1000)]
+    with sqlite3.connect(":memory:") as db:
+        db.execute("CREATE TABLE responses (status INTEGER)")
+        db.executemany("INSERT INTO responses VALUES (?)", [(status,) for status in statuses])
+        rows = db.execute(f"SELECT status, {untested_status_sql('status')} FROM responses").fetchall()
+
+    assert {status: bool(untested) for status, untested in rows} == {s: _untested_status(s) for s in statuses}
+    assert untested_status_sql("s.final_status_code") in EXTRACTION_ELIGIBILITY_SQL

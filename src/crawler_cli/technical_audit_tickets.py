@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping
 from typing import SupportsIndex, SupportsInt
 from pathlib import Path
@@ -84,6 +85,10 @@ def build_ticket_register(audit: Mapping[str, object], language: Mapping[str, ob
             suffix = _render(shared.get("partial_suffix", ""), values)
             description = _append(description, suffix)
             notes = _append(notes, suffix)
+        if identifier == "indexability-segmentation" and check.get("tested_count") is not None:
+            coverage = f"{robots_parity_coverage(check)}."
+            description = _append(description, coverage)
+            notes = _append(notes, coverage)
         qualification = str(check.get("qualification") or "").split(":", 1)[0]
         qualification_note = _render(qualification_text.get(qualification, ""), values)
         notes = _append(notes, qualification_note)
@@ -103,6 +108,23 @@ def build_ticket_register(audit: Mapping[str, object], language: Mapping[str, ob
             }
         )
     return rows
+
+
+def robots_parity_coverage(check: Mapping[str, object]) -> str:
+    """The wording both ticket paths use for robots header/HTML coverage."""
+    return (
+        f"robots header/HTML parity: readable on {_integer(check.get('tested_count')):,} of "
+        f"{_integer(check.get('eligible_count')):,} eligible pages"
+    )
+
+
+def canonical_parity_coverage(check: Mapping[str, object]) -> str:
+    if check.get("parity_checked_count") is None:
+        return "canonical header/HTML parity: coverage not recorded"
+    return (
+        f"canonical header/HTML parity: checked on {_integer(check.get('parity_checked_count')):,} of "
+        f"{_integer(check.get('parity_eligible_count')):,} eligible pages"
+    )
 
 
 def ticketed_check_ids(audit: Mapping[str, object], language: Mapping[str, object]) -> set[str]:
@@ -158,10 +180,45 @@ def _placeholders(audit: Mapping[str, object], check: Mapping[str, object], evid
         "affected_pct": _share(affected, population),
         "unit": _unit_for(check),
         "sample_urls": "\n".join(_sample_urls(evidence)),
+        "crawler_scope": crawler_scope_summary(evidence),
+        **_conflict_consequence(evidence),
         "evidence_tab": str(check.get("detail_sheet", "Evidence")),
         "missing_evidence": str(check.get("required_evidence", "")),
         "qualification": str(check.get("qualification") or ""),
     }
+
+
+_ENGINE_NAMES = {"googlebot": "Google", "bingbot": "Bing"}
+
+
+def _conflict_consequence(evidence: object) -> dict[str, str]:
+    """Name only the search engines the affected declarations apply to."""
+    rows = evidence if isinstance(evidence, list) else []
+    scopes = {
+        scope
+        for row in rows
+        if isinstance(row, Mapping)
+        for scope in str(row.get("crawler_scope") or "").split(", ")
+        if scope
+    }
+    agents = sorted(scope.removesuffix(" only") for scope in scopes if scope != "all crawlers")
+    if "all crawlers" in scopes or not agents:
+        engines, google = "search engines", True
+    else:
+        engines = " and ".join(dict.fromkeys(_ENGINE_NAMES.get(agent.split("-")[0], agent) for agent in agents))
+        google = any(agent.startswith("googlebot") for agent in agents)
+    reference = "https://developers.google.com/search/docs/crawling-indexing/robots-meta-tag"
+    return {
+        "affected_engines": engines,
+        "robots_reference": f"Reference: {reference}" if google else "",
+    }
+
+
+def crawler_scope_summary(evidence: object) -> str:
+    """Count rows by the crawlers their contradiction applies to; blank for unscoped evidence."""
+    rows = evidence if isinstance(evidence, list) else []
+    counts = Counter(str(row["crawler_scope"]) for row in rows if isinstance(row, Mapping) and "crawler_scope" in row)
+    return "; ".join(f"{scope}: {count:,}" for scope, count in sorted(counts.items()))
 
 
 def _inline_evidence(identifier: str, check: Mapping[str, object], evidence: object) -> str:

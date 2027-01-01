@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from .config import CrawlConfig
@@ -16,7 +16,7 @@ from .indexability import directive_conflicts
 from .intent_signature import extract_main_text
 from .models import CrawlResult, ExtractedContent
 
-RENDER_COMPARISON_RULESET_VERSION = "crawler-cli/render-comparison-rules/2"
+RENDER_COMPARISON_RULESET_VERSION = "crawler-cli/render-comparison-rules/3"
 RenderObservationState = Literal["complete", "partial", "inconclusive", "failed"]
 RenderFindingSeverity = Literal["high", "medium", "low"]
 
@@ -407,20 +407,7 @@ def compare_rendered_result(result: CrawlResult) -> RenderParityComparison:
                 state,
             )
         )
-    conflicts = directive_conflicts(rendered.robots_directive_evidence)
-    if conflicts:
-        comparison.findings.append(
-            _finding(
-                "header_dom_conflict",
-                "high",
-                "robots_header",
-                "Explicit X-Robots-Tag and HTML meta robots declarations contradict one another.",
-                "Align HTTP X-Robots-Tag and HTML meta robots directives.",
-                conflicts,
-                conflicts,
-                state,
-            )
-        )
+    comparison.findings.extend(_directive_conflict_findings(rendered, state))
     if state == "partial":
         comparison.primary_summary = "partial"
     elif comparison.findings:
@@ -428,6 +415,39 @@ def compare_rendered_result(result: CrawlResult) -> RenderParityComparison:
             (item.code for item in comparison.findings if item.severity == "high"), comparison.findings[0].code
         )
     return comparison
+
+
+# Keyed by the channels that contradict each other.
+_DIRECTIVE_CONFLICT_KINDS = {
+    ("html_meta", "http_header"): ("header_dom_conflict", "robots_header", "X-Robots-Tag and HTML meta robots"),
+    ("html_meta",): ("meta_robots_conflict", "robots_meta", "HTML meta robots"),
+    ("http_header",): ("header_robots_conflict", "robots_header", "X-Robots-Tag"),
+}
+
+
+def _directive_conflict_findings(rendered: ExtractedContent, state: RenderObservationState) -> list[RenderFinding]:
+    grouped: dict[tuple[str, ...], list[dict[str, object]]] = {}
+    for conflict in directive_conflicts(rendered.robots_directive_evidence):
+        channels = set(cast("list[str]", conflict["channels"]))
+        key: tuple[str, ...] = tuple(channel for channel in ("html_meta", "http_header") if channel in channels)
+        grouped.setdefault(key, []).append(conflict)
+    findings = []
+    for key, conflicts in grouped.items():
+        code, component, sources = _DIRECTIVE_CONFLICT_KINDS[key]
+        scopes = ", ".join(sorted({str(conflict["crawler_scope"]) for conflict in conflicts}))
+        findings.append(
+            _finding(
+                code,
+                "high",
+                component,
+                f"Explicit {sources} declarations contradict one another ({scopes}).",
+                f"Make the {sources} declarations agree for each crawler.",
+                conflicts,
+                conflicts,
+                state,
+            )
+        )
+    return findings
 
 
 async def compare_rendered_page(engine: CrawlEngine, url: str) -> RenderParityComparison:

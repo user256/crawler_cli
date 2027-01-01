@@ -25,6 +25,8 @@ _RECORD_COUNTS = (
     "truncated_body_count",
 )
 _RECORD_FLAGS = ("resume", "interrupted")
+# Besides no status at all, below 200 and 500 up: responses that answer nothing.
+_UNTESTED_CODES = (304, 408, 429)
 
 
 @dataclass(slots=True)
@@ -244,10 +246,16 @@ def _check_crawl_record(
 def _untested_status(status: int | None) -> bool:
     """A response that says nothing about the page: none, 304, 408, 429 or 5xx.
 
-    Every current site-file check uses this one definition; run integrity counts
-    the same set in SQL.
+    The one definition: current site-file checks use it here, and stored-run
+    queries use :func:`untested_status_sql`.
     """
-    return status is None or status < 200 or status in {304, 408, 429} or status >= 500
+    return status is None or status < 200 or status in _UNTESTED_CODES or status >= 500
+
+
+def untested_status_sql(column: str) -> str:
+    """:func:`_untested_status` as a SQL condition on *column*; never NULL."""
+    codes = ", ".join(str(code) for code in _UNTESTED_CODES)
+    return f"(COALESCE({column}, 0) < 200 OR {column} IN ({codes}) OR {column} >= 500)"
 
 
 def current_site_checks(rows: Sequence[Mapping[str, object]] | None) -> dict[str, RunCheck]:

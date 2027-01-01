@@ -538,11 +538,8 @@ def test_an_undefined_content_ratio_is_not_clean(words: tuple[int, int]) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "setting", [{"proxy": "http://127.0.0.1:9"}, {"request_headers": {"Authorization": "x"}}, {"cookies": {"a": "b"}}]
-)
-async def test_render_refuses_settings_it_cannot_keep_on_one_origin(setting: dict) -> None:
-    engine = CrawlEngine(CrawlConfig(backend="playwright", **setting))
+async def test_render_refuses_to_run_behind_another_proxy() -> None:
+    engine = CrawlEngine(CrawlConfig(backend="playwright", proxy="http://127.0.0.1:9"))
     probe = audit_render_probes.PageProbe(mobile=False)
     with pytest.raises(ProbeInputError):
         await audit_render_probes.collect_render_observations(

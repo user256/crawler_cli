@@ -13,8 +13,8 @@ measurements, which the answerers count as untested.
 
 from __future__ import annotations
 
-import base64
 import contextlib
+import dataclasses
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -22,8 +22,19 @@ from ipaddress import ip_network
 from typing import Any
 from urllib.parse import urldefrag, urljoin, urlsplit
 
-from .auth import AuthConfig
 from .audit_observations import collection
+from .auth import AuthConfig
+from .backends import (
+    AiohttpBackend,
+    _CREDENTIAL_HEADERS,
+    _browser_auth_headers,
+    _merge_cookie_header,
+    _override_headers,
+    _RedirectChain,
+    _request_headers,
+    _without_headers,
+)
+from .config import CrawlConfig
 from .destination_policy import DestinationPolicy
 from .destination_proxy import CHECK_URL, PRIME_URL, USERNAME, DestinationProxy
 from .audit_probes import (
@@ -160,8 +171,10 @@ class PageProbe:
     trace exists to measure those resources. The destination guard applies to all.
 
     Every connection goes through a :class:`DestinationProxy`. Configured
-    credentials are added here, only for their own origin, and never carried
-    over a redirect.
+    headers, cookies and credentials are scoped as in any ``--js`` crawl: the
+    backend's interception adds them to what the browser requests itself. The
+    one request fulfilled here, the top-level navigation, takes them from the
+    same rules, carried across redirect hops from the first URL.
     """
 
     def __init__(self, *, mobile: bool) -> None:
@@ -171,8 +184,9 @@ class PageProbe:
         if mobile:
             self.context_options.update(is_mobile=True, has_touch=True)
         self.launch_args = _LAUNCH_ARGS
-        self.auth: AuthConfig | None = None
-        self.auth_origin: str | None = None
+        self.first_url: str | None = None
+        self.chain: _RedirectChain | None = None
+        self._config: Any = None
         self._proxy: DestinationProxy | None = None
         self._page: Any = None
         self.guard_error: str | None = None
@@ -194,6 +208,7 @@ class PageProbe:
 
     async def start(self, config: Any) -> None:
         """Start the guarding proxy; call before the browser context is created."""
+        self._config = config
         self._proxy = DestinationProxy(
             DestinationPolicy(
                 allow_private_network=config.allow_private_network,
@@ -292,19 +307,8 @@ class PageProbe:
         page.on("request", self.on_request)
         page.on("response", self.on_response)
 
-    def _credentials(self, url: str) -> dict[str, str]:
-        """Authorisation headers for *url*, empty unless it is on the configured origin."""
-        auth = self.auth
-        if auth is None or not auth.enabled or _origin(url) != self.auth_origin:
-            return {}
-        headers = {name.lower(): value for name, value in auth.auth_headers().items()}
-        basic = auth.basic_credentials() if auth.auth_type == "basic" else None
-        if basic:
-            headers["authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode()
-        return headers
-
     async def route(self, route: Any, request: Any) -> None:
-        """Admit one top-level navigation; add credentials only on their own origin."""
+        """Admit one top-level navigation and fulfil it; everything else falls through."""
         navigation = request.is_navigation_request()
         try:
             frame = request.frame
@@ -336,21 +340,32 @@ class PageProbe:
                 await route.fulfill(status=200, content_type="text/html", body="<!doctype html>")
             else:
                 await route.fulfill(response=response)
-        elif self._credentials(str(request.url)):
-            # A 3xx goes back to the browser, which follows it without the added headers.
-            try:
-                await route.fulfill(response=await self._fetch(route, request))
-            except Exception:
-                await route.abort("failed")
         else:
             await route.fallback()
 
     async def _fetch(self, route: Any, request: Any) -> Any:
-        """Send one request without following redirects."""
-        extra = self._credentials(str(request.url))
-        if not extra:
-            return await route.fetch(max_redirects=0)
-        return await route.fetch(max_redirects=0, headers={**request.headers, **extra})
+        """Send the top-level navigation without following redirects.
+
+        ``route.fetch`` leaves the browser, so the backend's interception does
+        not see it; the same header rules are applied here.
+        """
+        config, url = self._config, str(request.url)
+        scoped = _request_headers(config, url, self.chain)
+        auth = config.auth
+        if auth and auth.applies_to(url) and (self.chain is None or self.chain.credentials_allowed):
+            _override_headers(scoped, _browser_auth_headers(auth))
+        # Drop whatever the interception already wrote for this hop.
+        configured = {name.lower() for name in config.request_headers} | _CREDENTIAL_HEADERS
+        if auth:
+            configured |= {name.lower() for name in auth.custom_headers}
+        headers = _without_headers(dict(request.headers), configured)
+        cookie = next((value for name, value in scoped.items() if name.lower() == "cookie"), "")
+        if cookie:
+            # A Cookie header replaces the jar's, so keep what the browser holds.
+            jar = "; ".join(f"{item['name']}={item['value']}" for item in await self._page.context.cookies(url))
+            _override_headers(scoped, {"Cookie": _merge_cookie_header(jar, cookie)})
+        _override_headers(headers, scoped)
+        return await route.fetch(max_redirects=0, headers=headers)
 
     def on_request(self, request: Any) -> None:
         if request.resource_type in {"xhr", "fetch"}:
@@ -424,18 +439,27 @@ def select_render_pages(
     return selected, eligible
 
 
-def _auth_origin(auth: AuthConfig | None, url: str) -> str | None:
-    """The one origin credentials may reach: the configured domain, else the page's own."""
-    if auth is None:
-        return None
-    if not auth.domain:
-        return _origin(url)
-    return f"{urlsplit(url).scheme}://{auth.domain}".lower()
+def _robots_config(config: CrawlConfig) -> CrawlConfig:
+    """*config* for the render probes' robots.txt fetches: no credentials, only any User-Agent."""
+
+    def agent(headers: Mapping[str, str]) -> dict[str, str]:
+        return {name: value for name, value in headers.items() if name.lower() == "user-agent"}
+
+    auth = config.auth
+    scoped = agent(auth.custom_headers) if auth else {}
+    return dataclasses.replace(
+        config,
+        backend="aiohttp",
+        request_headers=agent(config.request_headers),
+        cookies={},
+        scoped_cookies=[],
+        auth=AuthConfig(custom_headers=scoped, domain=auth.domain) if auth and scoped else None,
+    )
 
 
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
-    probe.auth_origin = _auth_origin(probe.auth, url)
+    probe.first_url, probe.chain = url, _RedirectChain(url)
     current = url
     limits_before = probe.limit_counts
     probe.guard_error = None
@@ -454,6 +478,7 @@ async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | N
         if probe.next_url is None:
             break
         current = probe.next_url
+        probe.chain.visit(current)
     else:
         return "capped", "redirect_hop_limit", None
     if probe.document_replaced:
@@ -485,19 +510,15 @@ async def collect_render_observations(
     every page ``unavailable`` with the reason, and requests nothing.
     """
     config = engine.config
-    if config.request_headers or (config.cookies and not config.scoped_cookies):
-        raise ProbeInputError("render probes do not send headers or cookies that are not tied to one origin")
     if config.proxy or config.proxies or config.obscura_enabled or config.playwright_cdp_endpoint:
         raise ProbeInputError("render probes use their own guarding proxy and cannot run behind another one")
-    # The probe adds credentials itself, so no other part of the engine can send them elsewhere.
-    auth, config.auth = config.auth, None
-    probe.auth = auth if auth is not None and auth.enabled else None
+    # Without this, an unpinned robots.txt fetch carries the browser's credentials.
+    engine._document_backend = AiohttpBackend(_robots_config(config))
     try:
         await probe.start(config)
         return await _collect_renders(engine, probe, pages, eligible_count=eligible_count, max_pages=max_pages)
     finally:
         await probe.close()
-        config.auth = auth
 
 
 async def _collect_renders(

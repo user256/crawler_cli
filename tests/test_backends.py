@@ -75,8 +75,19 @@ class StubContext:
         self.init_scripts = getattr(self, "init_scripts", [])
         self.init_scripts.append(script)
 
+    async def new_cdp_session(self, page: StubPage) -> "StubCdpSession":
+        return StubCdpSession()
+
     async def close(self) -> None:
         self.closed = True
+
+
+class StubCdpSession:
+    def on(self, event: str, handler: object) -> None:
+        pass
+
+    async def send(self, method: str, params: dict | None = None) -> None:
+        pass
 
 
 class PersistentStubContext:
@@ -488,7 +499,7 @@ async def test_playwright_backend_adds_scoped_cookies_to_jar():
             playwright_network_idle_timeout_seconds=0.0,
             scoped_cookies=[
                 Cookie(name="a", value="1", domain="example.com", path="/", secure=True),
-                Cookie(name="hostonly", value="2"),  # no domain → skipped for jar
+                Cookie(name="hostonly", value="2"),  # no domain → added per request, not to the jar
             ],
         )
     )

@@ -1796,7 +1796,7 @@
       },
       "classification": "Error",
       "priority": "High",
-      "why": "When the header and the HTML disagree, Google may ignore both canonicals and applies the most restrictive robots directive, which can deindex a page by accident.",
+      "why": "When the header and the HTML disagree, a search engine may ignore both canonicals, and the crawlers a robots directive names apply the most restrictive one, which can deindex a page by accident.",
       "note": null,
       "sheet_answerable_was": null
     },
