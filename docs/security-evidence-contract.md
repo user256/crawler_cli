@@ -127,8 +127,8 @@ these. The limits are:
 **Credentials in site URLs.** A URL supplied by the operator with a user name
 or password (`https://user:password@host/`) is refused before anything is
 logged, stored or requested: seeds, URL lists, mapping CSVs and command-line
-URL options (including the host in `--robots-txt`, `--ua` and `--replace`) exit
-with code 2, and `crawl_open`, `crawl_list` and `crawl_many`
+URL options (including the host in `--robots-txt` and `--ua`, and a `--replace`
+side written as a URL) exit with code 2, and `crawl_open`, `crawl_list` and `crawl_many`
 raise `ValueError`. A run started by an earlier version with such a seed cannot
 be resumed or reused. Use `--auth-type basic` with `--auth-username` and
 `--auth-password-env`. URLs discovered on a site and third-party exports given

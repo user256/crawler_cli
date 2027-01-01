@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 import textwrap
 import threading
 import warnings
@@ -25,7 +26,14 @@ import pytest
 import crawler_cli
 from crawler_cli.__main__ import _build_parser
 from crawler_cli.cli_secrets import register_run_secrets
-from crawler_cli.redaction import SECRETS, RedactionPolicy, install_cli_redaction, scrub_text
+from crawler_cli.redaction import (
+    _KEY_VALUE_RE,
+    _URL_USERINFO_RE,
+    SECRETS,
+    RedactionPolicy,
+    install_cli_redaction,
+    scrub_text,
+)
 
 SECRET = "FAKEsecret7Qx9"
 
@@ -430,7 +438,7 @@ def test_no_parser_error_repeats_a_value(capsys: pytest.CaptureFixture[str]) -> 
         (["crawl", "--max-pages", SECRET], "argument --max-pages: invalid value"),
         (["crawl", "--auth-type", SECRET], "argument --auth-type: invalid choice (choose from "),
         (["crawl", f"--js={SECRET}"], "argument --js: invalid value"),
-        (["crawl", f"--auth={SECRET}"], "ambiguous option: --auth could match "),
+        (["crawl", f"--auth={SECRET}"], "ambiguous option (not shown); could match --auth-"),
         (["report", "--format", SECRET], "argument --format: invalid choice (choose from "),
         (["crawl", "--cookie"], "argument --cookie: expected one argument"),
         (["crawl", "http://h/", "--headr", SECRET], "2 arguments not recognised (not shown); did you mean --header?"),
@@ -506,6 +514,76 @@ def test_any_userinfo_in_a_url_is_redacted(text: str, expected: str) -> None:
 )
 def test_an_at_sign_outside_the_authority_is_left_alone(text: str) -> None:
     assert scrub_text(text, policy=RedactionPolicy(redact_emails_in_text=False)) == text
+
+
+TYPED = f"--auth-{SECRET}"
+
+
+def _errors(capsys: pytest.CaptureFixture[str], *argv: str) -> str:
+    with pytest.raises(SystemExit) as caught:
+        _build_parser().parse_args(list(argv))
+    assert caught.value.code == 2
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize("typed", ["--auth", "--auth-pass", "--auth-pass=" + SECRET])
+def test_an_ambiguous_option_is_not_echoed(capsys: pytest.CaptureFixture[str], typed: str) -> None:
+    err = _errors(capsys, "crawl", "http://h/", "--headr", typed)
+
+    assert "ambiguous option (not shown); could match --auth-" in err
+    assert SECRET not in err and f"{typed.partition('=')[0]} " not in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "shown"),
+    [
+        (["crawl", "--header"], "expected one argument"),
+        (["crawl", "--header", TYPED], "expected one argument"),
+        (["crawl", "--auth-type", SECRET], "invalid choice (choose from"),
+        (["crawl", "--auth-type", f"{SECRET} (choose from {SECRET}"], "invalid choice (choose from"),
+        (["crawl", "--max-pages", SECRET], "invalid value"),
+        (["crawl", "--max-pages", f"expected {SECRET}"], "invalid value"),
+        (["crawl", "--timeout", SECRET], "invalid value"),
+        (["crawl", f"--offsite={SECRET}"], "invalid value"),
+        (["crawl", f"--help={SECRET}"], "invalid value"),
+        ([SECRET, "--x"], "invalid choice (choose from"),
+        (["compare-urls", "--source-run", SECRET], ""),
+        (["technical-audit-observations", "--out", SECRET], "required"),
+    ],
+)
+def test_no_argparse_error_repeats_input(capsys: pytest.CaptureFixture[str], argv: list[str], shown: str) -> None:
+    err = _errors(capsys, *argv)
+
+    assert SECRET not in err
+    assert shown in err
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (r"""password="ab\"long-suffix" next""", 'password="[REDACTED]" next'),
+        (r"""secret='ab\'long-suffix' next""", "secret='[REDACTED]' next"),
+        (r"""token="ends-in-slash\\" next""", 'token="[REDACTED]" next'),
+        ('password="open, with spaces\nnext line', 'password="[REDACTED]\nnext line'),
+        (r"""password="ab\"open tail""", 'password="[REDACTED]'),
+        ('password="trailing\\', 'password="[REDACTED]'),
+    ],
+)
+def test_an_escaped_or_unclosed_quoted_value_is_redacted_whole(text: str, expected: str) -> None:
+    assert scrub_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a." * 32000, "a-" * 32000, "x://a:" * 8000, 'password="' + "\\" * 64000],
+    ids=["dots", "hyphens", "urls", "backslashes"],
+)
+def test_url_and_value_patterns_take_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    _URL_USERINFO_RE.sub("", text)
+    _KEY_VALUE_RE.sub("", text)
+
+    assert time.perf_counter() - started < 0.5  # quadratic: over 2 seconds
 
 
 def test_the_guard_stops_a_test_reaching_a_local_database(tmp_path: Path) -> None:

@@ -100,7 +100,7 @@ from .remap import Remap
 from .response_headers import ResponseHeaders
 from .reports import TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports, mark_heading_wrapping_links
 from .technical_audit import TECHNICAL_AUDIT_REPORTS, audit_sheet_tables, build_technical_audit
-from .url_arguments import SITE_ARGUMENTS
+from .url_arguments import SITE_ARGUMENTS, split_pair
 from .url_credentials import ADVICE, CredentialsInURLError, has_userinfo, host_and_port, refuse_userinfo
 from .technical_audit_tickets import (
     TicketLanguageError,
@@ -3273,7 +3273,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
             collections.append(collection_from_exposure_inventory(json.loads(Path(path).read_text(encoding="utf-8"))))
         robots = []
         for item in args.robots_txt or []:
-            host, separator, path = item.partition("=")
+            host, separator, path = split_pair(item)
             if not separator or not host or not path:
                 raise ObservationError(f"--robots-txt expects HOST=FILE, got {item!r}")
             robots.append({"host": host, "status": 200, "body": Path(path).read_text(encoding="utf-8")})
@@ -3283,7 +3283,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                     "robots-txt",
                     robots,
                     source="operator-saved robots.txt files",
-                    scope=f"{len(robots)} hosts: {', '.join(record['host'] for record in robots)}",
+                    scope=f"{len(robots)} hosts: {', '.join(str(record['host']) for record in robots)}",
                     coverage_state="complete",
                 )
             )
@@ -6021,15 +6021,14 @@ def _refuse_credential_urls(args: argparse.Namespace) -> None:
     """
 
     try:
-        for name, (label, urls_in) in SITE_ARGUMENTS.items():
+        for name, (label, carries_credentials) in SITE_ARGUMENTS.items():
             value = getattr(args, name, None)
             items = value if isinstance(value, list) else [value]
             for number, item in enumerate((item for item in items if isinstance(item, str)), start=1):
-                # ``--allowed-hosts`` is one comma-separated value: number its parts.
-                parts = urls_in(item)
                 if name == "allowed_hosts":
-                    refuse_userinfo(parts, label)
-                elif any(has_userinfo(part) for part in parts):
+                    # One comma-separated value: name the part.
+                    refuse_userinfo(item.split(","), label)
+                elif carries_credentials(item):
                     raise CredentialsInURLError(f"{label} number {number}")
         profile = Path(getattr(args, "site_profile", None) or "")
         if profile.is_file():

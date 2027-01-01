@@ -6,6 +6,7 @@ from ipaddress import IPv4Network, IPv6Network, ip_network
 from typing import TYPE_CHECKING, Literal
 
 from .auth import AuthConfig
+from .url_arguments import split_pair
 from .validators import (
     require_non_negative_float,
     require_non_negative_int,
@@ -696,7 +697,7 @@ def parse_ua_map(specs: list[str]) -> dict[str, str]:
     intent_overlap.py parse_ua_map:286). Raises ValueError on a malformed spec."""
     ua_map: dict[str, str] = {}
     for spec in specs:
-        domain, sep, ua = spec.partition("=")
+        domain, sep, ua = split_pair(spec)
         if not sep or not domain.strip() or not ua.strip():
             raise ValueError(f'--ua expects DOMAIN="User Agent", got {spec!r}')
         ua_map[domain.strip().lower()] = ua.strip()

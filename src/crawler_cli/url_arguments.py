@@ -7,34 +7,57 @@ choices or numbers need no entry.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
+from .url_credentials import has_userinfo
 
-def _whole(item: str) -> list[str]:
-    return [item]
-
-
-def _comma_list(item: str) -> list[str]:
-    return item.split(",")
+# A scheme or a leading ``//``; the bound keeps the match linear.
+_URL_PREFIX = re.compile(r"\s*(?:[a-zA-Z][a-zA-Z0-9+.\-]{0,31}:)?//")
 
 
-def _before_file(item: str) -> list[str]:
-    """``HOST=FILE``: every part before the last ``=``, so that no piece of a password passes."""
-    return item.split("=")[:-1] or [item]
+def split_pair(item: str) -> tuple[str, str, str]:
+    """Split ``NAME=VALUE`` as every command that takes one does: at the first ``=``."""
+    return item.partition("=")
 
 
-def _domain(item: str) -> list[str]:
-    """``DOMAIN=UA``: a User-Agent may hold an e-mail address after its first space."""
-    return _before_file(item.split(maxsplit=1)[0]) if item.strip() else []
+def _cut_userinfo(head: str, tail: str) -> bool:
+    """Whether the ``=`` that split an item fell inside a URL's userinfo.
+
+    Then *head* is an unfinished authority and *tail* starts with its ``@``.
+    """
+    authority = _URL_PREFIX.sub("", head, count=1)
+    start = re.split(r"[/?#\s]", tail, maxsplit=1)[0]
+    return not any(mark in authority for mark in "/?#") and "@" in start
 
 
-def _both_sides(item: str) -> list[str]:
-    return item.split("=")
+def _whole(item: str) -> bool:
+    return has_userinfo(item)
+
+
+def _comma_list(item: str) -> bool:
+    return any(has_userinfo(part) for part in item.split(","))
+
+
+def _host_value(item: str) -> bool:
+    """``HOST=FILE`` or ``DOMAIN=UA``: the host, including one cut at a ``=`` in its password."""
+    head, _, tail = split_pair(item)
+    # A plain host or file name may hold an "@" after the "="; only a head that
+    # has a scheme, "//" or ":" can be the start of "user:password".
+    return has_userinfo(head) or (":" in head or head.startswith("//")) and _cut_userinfo(head, tail)
+
+
+def _replacement(item: str) -> bool:
+    """``FROM=TO`` is literal text: only a side written as a URL is checked."""
+    head, _, tail = split_pair(item)
+    if any(_URL_PREFIX.match(side) and has_userinfo(side) for side in (head, tail)):
+        return True
+    return bool(_URL_PREFIX.match(head)) and _cut_userinfo(head, tail)
 
 
 # Hosts and URLs of the site being examined: userinfo is refused. Each entry is
-# the name shown in the refusal and how to find the URLs in one value.
-SITE_ARGUMENTS: dict[str, tuple[str, Callable[[str], list[str]]]] = {
+# the name shown in the refusal and whether one value carries credentials.
+SITE_ARGUMENTS: dict[str, tuple[str, Callable[[str], bool]]] = {
     "url": ("the URL argument", _whole),
     "seed_urls": ("--seed-url", _whole),
     "urls": ("--urls", _whole),
@@ -42,9 +65,9 @@ SITE_ARGUMENTS: dict[str, tuple[str, Callable[[str], list[str]]]] = {
     "site_host": ("--site-host", _whole),
     "allowed_hosts": ("--allowed-hosts", _comma_list),
     "label": ("--label", _whole),
-    "robots_txt": ("--robots-txt", _before_file),
-    "ua": ("--ua", _domain),
-    "replace": ("--replace", _both_sides),
+    "robots_txt": ("--robots-txt", _host_value),
+    "ua": ("--ua", _host_value),
+    "replace": ("--replace", _replacement),
 }
 
 # Files whose URLs are requested or stored: their readers refuse userinfo. The

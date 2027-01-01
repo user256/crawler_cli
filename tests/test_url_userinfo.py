@@ -188,7 +188,7 @@ def test_an_observation_host_with_userinfo_is_refused(
     ("argv", "named"),
     [
         (["crawl", "OK", "--ua", "BAD=bot/1.0"], "--ua number 1"),
-        (["compare", "a", "b", "--replace", "https://old.test=BAD"], "--replace number 1"),
+        (["compare", "a", "b", "--replace", "https://old.test=https://BAD"], "--replace number 1"),
         (["exposure-inventory", "--label", "BAD", "--scope-manifest", "m.json"], "--label number 1"),
     ],
 )
@@ -241,10 +241,45 @@ def test_every_argument_that_takes_text_is_classified() -> None:
 
 @pytest.mark.parametrize("dest", sorted(SITE_ARGUMENTS))
 def test_every_site_argument_is_refused(dest: str) -> None:
-    value = f"{USER}:{PASSWORD}@example.test"
+    value = f"https://{USER}:{PASSWORD}@example.test"
 
     with pytest.raises(ValueError, match="contains a user name"):
         _refuse_credential_urls(argparse.Namespace(**{dest: [value]}))
+
+
+@pytest.mark.parametrize(
+    ("dest", "value"),
+    [
+        ("replace", "old-contact=ops@example.com"),
+        ("replace", "mailto:a@old.test=mailto:a@new.test"),
+        ("replace", "https://old.test/?email=a@b.test=https://new.test/"),
+        ("replace", "@old=@new"),
+        ("robots_txt", "example.com=robots@backup=2024.txt"),
+        ("robots_txt", "example.com:8080=robots.txt"),
+        ("ua", "example.test=bot=1 (+ops@example.test)"),
+    ],
+)
+def test_an_at_sign_that_is_not_userinfo_is_accepted(dest: str, value: str) -> None:
+    _refuse_credential_urls(argparse.Namespace(**{dest: [value]}))
+
+
+@pytest.mark.parametrize(
+    ("dest", "value"),
+    [
+        ("robots_txt", "https://USER:pa=ss@h.test=robots.txt"),
+        ("robots_txt", "USER:pa=ss@h.test=robots.txt"),
+        ("robots_txt", "//USER:pa=ss@h.test=robots.txt"),
+        ("ua", "USER:pa=ss@h.test=bot/1.0"),
+        ("replace", "https://USER:pa=ss@old.test=https://new.test"),
+        ("replace", "//USER:pa=ss@old.test=//new.test"),
+        ("replace", "https://old.test=//USER:pa=ss@new.test"),
+    ],
+)
+def test_a_password_holding_an_equals_sign_is_refused(dest: str, value: str) -> None:
+    with pytest.raises(ValueError, match="contains a user name") as caught:
+        _refuse_credential_urls(argparse.Namespace(**{dest: [value.replace("USER", USER)]}))
+
+    assert USER not in str(caught.value)
 
 
 def test_a_resume_refusal_says_the_run_cannot_be_resumed(server: _Server, tmp_path: Path) -> None:

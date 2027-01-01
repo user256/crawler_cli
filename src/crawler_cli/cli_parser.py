@@ -8,24 +8,28 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import re
 from collections.abc import Iterator, Sequence
 from typing import Any, NoReturn
 
 # Messages that argparse builds from option names alone.
 _NAMES_ONLY = ("the following arguments are required: ", "one of the arguments ")
+# argparse's own reasons that hold no typed text, matched whole.
+_FIXED_REASON = re.compile(r"expected (?:one|at most one|at least one|\d+) arguments?|not allowed with argument \S+")
 
 
-def _safe_message(message: str) -> str:
+def _safe_message(message: str, known: set[str]) -> str:
     if message.startswith("unrecognized arguments: "):
         return "unrecognized arguments (not shown)"
     if message.startswith("ambiguous option: "):
-        typed, _, matches = message.removeprefix("ambiguous option: ").rpartition(" could match ")
-        return f"ambiguous option: {typed.partition('=')[0].split(' ')[0]} could match {matches}"
+        # Even the typed prefix may be a secret shaped like an option.
+        matches = message.rpartition(" could match ")[2].split(", ")
+        return f"ambiguous option (not shown); could match {', '.join(name for name in matches if name in known)}"
     if message.startswith(_NAMES_ONLY):
         return message
     if message.startswith("argument "):
         argument, _, reason = message.partition(": ")
-        if reason.startswith(("expected ", "not allowed with argument ")):
+        if _FIXED_REASON.fullmatch(reason):
             return message
         _, found, choices = reason.rpartition(" (choose from ")
         if reason.startswith("invalid choice: ") and found:
@@ -70,4 +74,4 @@ class SafeArgumentParser(argparse.ArgumentParser):
         return parsed
 
     def error(self, message: str) -> NoReturn:
-        super().error(_safe_message(message))
+        super().error(_safe_message(message, set(_option_names(self))))
