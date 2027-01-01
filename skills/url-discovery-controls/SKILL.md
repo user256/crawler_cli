@@ -71,6 +71,9 @@ truncated, or the anchor is not in it, as with a link added by JavaScript) the
 link is reported as follow state unknown, not as followed. A `--js` crawl saves
 the rendered HTML. An HTTP crawl that also rendered a page saved only the HTML
 from before rendering, so a `nofollow` anchor there is reported as unknown.
+An anchor without `nofollow` there is still reported as followed: crawlers take
+URLs from the initial HTML before running JavaScript, so adding `nofollow` by
+script later does not undo that discovery path.
 
 Robots directives count only when addressed to every bot or to `googlebot`. In
 `X-Robots-Tag`, any leading `name:` that is not a valued directive names a bot,
