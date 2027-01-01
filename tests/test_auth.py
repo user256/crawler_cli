@@ -218,7 +218,7 @@ def test_header_flag_builds_seed_scoped_custom_headers() -> None:
     auth = _build_auth(args)
 
     assert auth == AuthConfig(
-        domain="shop.example.com",
+        headers_domain="shop.example.com",
         custom_headers={"Signature-Agent": '"https://shopify.com"', "Signature": "sig1=:abc==:"},
     )
     assert auth.enabled

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from .adaptive_rate import format_pressure_summary
 from .archive import audit_archive_urls
+from .backends import seed_scope
 from .auth import AuthConfig, AuthType
 from .compare_urls import build_pair_rows, load_url_pairs, rows_failing
 from .compare_renders import (
@@ -362,8 +363,9 @@ def _build_auth(args: argparse.Namespace) -> AuthConfig | None:
         password=password,
         token=token,
         # Custom headers are scoped to the primary seed host so a per-domain
-        # credential is never offered to a third-party host.
-        domain=_primary_seed_host(args) if custom_headers else "",
+        # credential is never offered to a third-party host. The --auth-*
+        # credentials keep to the seeds' sites.
+        headers_domain=_primary_seed_host(args) if custom_headers else "",
         custom_headers=custom_headers,
     )
 
@@ -3199,7 +3201,8 @@ async def _collect_probe_observations(
     async def with_engine(engine_config: CrawlConfig, collect: Any) -> None:
         engine = CrawlEngine(engine_config)
         try:
-            collections.append(await collect(engine))
+            with seed_scope(seed_origins):
+                collections.append(await collect(engine))
         finally:
             await engine.close()
 
@@ -3402,7 +3405,7 @@ async def _run_technical_audit_observations(args: argparse.Namespace) -> int:
                     host = urlsplit(origin).netloc.lower()
                     reasons: list[str] = []
                     response = await probe_engine._bounded_fetch_response(
-                        f"{origin.rstrip('/')}/robots.txt", on_skip=reasons.append
+                        f"{origin.rstrip('/')}/robots.txt", on_skip=reasons.append, purpose="robots"
                     )
                     # Ticket 410: an unread file stays as an unknown record for its host.
                     # Ticket 423: an unread /llms.txt is unknown with its reason, never absent.
@@ -4746,7 +4749,9 @@ async def _run_compare_renders(args: argparse.Namespace) -> int:
         input_metadata = {"strata": _render_stratum_coverage(url_strata, selected)}
     engine = CrawlEngine(config)
     try:
-        comparisons = await compare_rendered_sample(engine, selected, max_concurrent=args.render_concurrency)
+        # Pages of a stored run keep that run's seeds.
+        with seed_scope(source_run.get("seed_urls", []) if source_run_id else selected):
+            comparisons = await compare_rendered_sample(engine, selected, max_concurrent=args.render_concurrency)
     except BaseException:
         if store is not None:
             await store.close()
@@ -5006,7 +5011,8 @@ async def _run_exposure_inventory(args: argparse.Namespace) -> int:
         async def fetch(url: str):
             return await engine.crawl(url)
 
-        evidence = await probe_candidates(resolutions, fetch, path=args.candidate_path)
+        with seed_scope(seeds):
+            evidence = await probe_candidates(resolutions, fetch, path=args.candidate_path)
     finally:
         await engine.close()
 

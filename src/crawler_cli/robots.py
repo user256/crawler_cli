@@ -13,12 +13,14 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from .authorisation import ScopeManifestDenied
 from .backends import (
     _GUARDED_ACCEPT_ENCODING,
     _decode_body,
     _proxy_url,
     _read_budgeted_body,
     _response_cap,
+    _robots_hop_scope,
     build_proxy_pool,
     fetch_purpose,
 )
@@ -452,7 +454,8 @@ class RobotsPolicyCache:
         hosts on this dedicated session.
         """
         parsed = urlparse(url)
-        robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
+        # Userinfo in a seed URL is a credential, and robots.txt gets none.
+        robots_url = f"{parsed.scheme}://{parsed.netloc.rsplit('@', 1)[-1]}/robots.txt"
         # The robots.txt document is an auxiliary URL class and takes the same
         # compiled authorisation decision as every other URL (ticket 148). A
         # denial here means no request is made; status 0 is reported so the
@@ -482,6 +485,16 @@ class RobotsPolicyCache:
                     guarded_response.headers,
                     guarded_response.status,
                 )
+            except ScopeManifestDenied as exc:
+                # A redirect left the manifest: unreachable, as for any failure.
+                logger.warning(
+                    "robots.txt at %s: scope_manifest_denied:%s on redirect to %s, which was not requested",
+                    robots_url,
+                    exc.reason,
+                    exc.url,
+                    extra={"event": "scope_manifest_denied", "url": exc.url, "reason": exc.reason},
+                )
+                return None, {}, 0
             except Exception as exc:
                 _log_robots_fetch_failure(robots_url, exc)
                 return None, {}, 0
@@ -491,7 +504,11 @@ class RobotsPolicyCache:
             # Decompression is done by the bounded reader, so the cap applies to decoded bytes.
             req_headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
             async with aiohttp.ClientSession(
-                timeout=timeout, auto_decompress=False, skip_auto_headers=("User-Agent",)
+                timeout=timeout,
+                auto_decompress=False,
+                skip_auto_headers=("User-Agent",),
+                cookie_jar=aiohttp.DummyCookieJar(),
+                middlewares=(_robots_hop_scope(self.config),),
             ) as session:
                 async with session.get(
                     robots_url,

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 from contextvars import ContextVar
+from dataclasses import dataclass
 import ipaddress
 from ipaddress import ip_address, ip_network
 import json
@@ -16,6 +16,8 @@ import time
 import zlib
 from abc import ABC, abstractmethod
 from email.message import Message
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -24,6 +26,7 @@ import aiohttp
 import brotli
 from curl_cffi.requests import AsyncSession, Cookies
 
+from .authorisation import ScopeManifestDenied
 from .config import CrawlConfig
 from .budget import BudgetReservation, RunBudget, RunBudgetExhausted
 from .cookies import Cookie, build_scoped_cookie_header
@@ -303,6 +306,17 @@ def fetch_purpose(purpose: str):
         _FETCH_PURPOSE.reset(token)
 
 
+def _for_robots() -> bool:
+    """Whether the current request reads robots.txt.
+
+    Such a request, and every redirect hop of it, carries the host's effective
+    User-Agent and the client's default headers, and nothing else configured:
+    no custom headers, cookies (jar or configured) or auth.  Every backend gets
+    its headers, Basic credentials and session here, so this is the one rule.
+    """
+    return _FETCH_PURPOSE.get() == "robots"
+
+
 def _response_cap(config: CrawlConfig) -> int:
     if _FETCH_PURPOSE.get() == "robots":
         return max(config.max_response_bytes, _ROBOTS_MIN_BYTES)
@@ -364,18 +378,210 @@ def _same_site(first_url: str, url: str) -> bool:
     return domain is not None and registrable_domain(host) == domain
 
 
+def _site_key(url: str) -> str:
+    """What ``_same_site`` compares: the registrable domain, or the host when it has none."""
+    host = (urlparse(url).hostname or "").rstrip(".")
+    if host.rsplit(".", 1)[-1].isdigit() or ":" in host:
+        return host
+    return registrable_domain(host) or host
+
+
+def _named_port(url: str) -> int | None:
+    """The port of *url*, or None for its scheme's own, so an https upgrade keeps it."""
+    parsed = urlparse(url)
+    return None if parsed.port == {"http": 80, "https": 443}.get(parsed.scheme.lower()) else parsed.port
+
+
+@dataclass(frozen=True)
+class SeedScope:
+    """Where one run's unscoped cookies and credentials may go.
+
+    *sites* pairs each seed's site with whether it was seeded over https;
+    *ports* holds the non-default ports the seeds named.
+    """
+
+    sites: frozenset[tuple[str, bool]] = frozenset()
+    ports: frozenset[tuple[str, int]] = frozenset()
+
+    @classmethod
+    def of(cls, seed_urls: Iterable[str]) -> SeedScope:
+        sites: dict[str, bool] = {}
+        ports: set[tuple[str, int]] = set()
+        for url in seed_urls:
+            key = _site_key(url)
+            if port := _named_port(url):
+                ports.add((key, port))
+            sites[key] = sites.get(key, False) or urlparse(url).scheme.lower() == "https"
+        return cls(frozenset(sites.items()), frozenset(ports))
+
+
+class _Run:
+    """One run: its scope, and the resource pools it has used."""
+
+    def __init__(self, scope: SeedScope) -> None:
+        self.scope = scope
+        self.pools: set[_ScopePool] = set()
+        self.ended = False
+
+    def end(self) -> None:
+        self.ended = True
+        for pool in self.pools:
+            pool.release(self.scope)
+        self.pools.clear()
+
+
+# Held by the run, never on the caller's config: tasks a run starts inherit it,
+# and concurrent runs each see their own. None means no run: a backend used directly.
+_RUN: ContextVar[_Run | None] = ContextVar("crawler_run", default=None)
+
+
+def _current_scope() -> SeedScope | None:
+    run = _RUN.get()
+    return None if run is None else run.scope
+
+
+@contextlib.contextmanager
+def _holding_run(run: _Run | None):
+    """For callbacks that do not inherit the fetch's context."""
+    token = _RUN.set(run)
+    try:
+        yield
+    finally:
+        _RUN.reset(token)
+
+
+@contextlib.contextmanager
+def seed_scope(seed_urls: Iterable[str]):
+    """Make the fetches inside this block one run, seeded with *seed_urls*.
+
+    The outermost block decides, so following a redirect or probing a variant
+    from inside it never widens the run. With no URLs, nothing unscoped is sent.
+
+    Each scope gets its own HTTP client or browser context. Runs of one engine
+    that are going at once with equal seeds share it, and so the cookies the
+    site set (an idle one is also kept for the next such run); use a separate
+    engine to isolate them.
+    """
+    if _RUN.get() is not None:
+        yield
+        return
+    run = _Run(SeedScope.of(seed_urls))
+    try:
+        with _holding_run(run):
+            yield
+    finally:
+        run.end()
+
+
+class _ScopePool:
+    """One client or browser context per run scope.
+
+    It stays while any run with that scope is going. Of the idle ones only the
+    most recently used is kept, so repeated calls for one site still reuse it.
+    The None key belongs to direct backend use and is never dropped.
+    """
+
+    def __init__(self, dispose: Callable[[Any], Awaitable[object]]) -> None:
+        self.items: dict[SeedScope | None, Any] = {}  # least recently used first
+        self._runs: Counter[SeedScope] = Counter()
+        self._dispose = dispose
+        self._closing: set[asyncio.Task] = set()
+
+    def use(self, scope: SeedScope | None) -> Any:
+        """The resource for *scope*, if there is one; the current run now holds it."""
+        run = _RUN.get()
+        if run is not None and not run.ended and self not in run.pools:
+            run.pools.add(self)
+            self._runs[run.scope] += 1
+        item = self.items.pop(scope, None)
+        if item is not None:
+            self.items[scope] = item
+        return item
+
+    def release(self, scope: SeedScope) -> None:
+        self._runs[scope] -= 1
+        if self._runs[scope] > 0:
+            return
+        del self._runs[scope]
+        idle = [key for key in self.items if key is not None and key not in self._runs]
+        for key in idle[:-1]:
+            task = asyncio.get_running_loop().create_task(self._discard(self.items.pop(key)))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+
+    async def _discard(self, item: Any) -> None:
+        with contextlib.suppress(Exception):
+            await self._dispose(item)
+
+    async def close(self) -> None:
+        items = list(self.items.values())
+        self.items.clear()
+        for item in items:
+            await self._discard(item)
+        await asyncio.gather(*self._closing)
+
+
+def _seed_site_reaches(url: str) -> bool:
+    """Whether a cookie or credential with no scope of its own may go to *url*."""
+    scope = _current_scope()
+    if scope is None:
+        return True
+    secure = dict(scope.sites).get(_site_key(url))
+    return secure is not None and not (secure and urlparse(url).scheme.lower() == "http")
+
+
+def _auth_port_allowed(url: str, chain: _RedirectChain | None) -> bool:
+    """Unscoped credentials also stay off ports the seeds did not name.
+
+    A cookie ignores ports, an ``Authorization`` value does not: the scheme's
+    own port and a seed's are allowed, and without seeds (direct backend use) a
+    redirect must keep the first URL's.
+    """
+    port = _named_port(url)
+    if port is None:
+        return True
+    if (scope := _current_scope()) is not None:
+        return (_site_key(url), port) in scope.ports
+    return chain is None or port == _named_port(chain.first_url)
+
+
+def _authorization(config: CrawlConfig, url: str, chain: _RedirectChain | None) -> str:
+    """The ``Authorization`` that the ``--auth-*`` credentials add to one request.
+
+    With an explicit domain: that host, and across redirects only the first
+    origin.  Without one they follow the domainless-cookie rule, narrowed by
+    ``_auth_port_allowed``.
+    """
+    auth = config.auth
+    if not auth:
+        return ""
+    if auth.domain:
+        allowed = auth.applies_to_domain(url) and (chain is None or chain.credentials_allowed)
+    else:
+        if chain is None:
+            allowed = _seed_site_reaches(url) and _auth_port_allowed(url, chain)
+        else:
+            allowed = chain.auth_allowed(url)
+    return auth.authorization() if allowed else ""
+
+
 class _RedirectChain:
     """What may still be sent along one redirect chain; ``visit`` every hop in order.
 
     Custom headers stop for the rest of the chain once it leaves the first
     URL's registrable domain, or reaches http after any https hop. Credentials
     go only to the exact origin first requested, and never to http after https.
+    Whatever is dropped on a hop is not restored on a later one.
     """
 
     def __init__(self, first_url: str) -> None:
         self.first_url = first_url
         self.custom_allowed = True
         self.credentials_allowed = True
+        self._domainless = True
+        self._auth = True
+        self._headers_held = False
+        self._headers_left = False
         self._seen_https = False
         self.visit(first_url)
 
@@ -385,7 +591,25 @@ class _RedirectChain:
         self._seen_https = self._seen_https or secure
         if downgraded or not _same_site(self.first_url, url):
             self.custom_allowed = False
-        self.credentials_allowed = not downgraded and _origin(url) == _origin(self.first_url)
+        self.credentials_allowed = (
+            self.credentials_allowed and not downgraded and _origin(url) == _origin(self.first_url)
+        )
+
+    def domainless_allowed(self, url: str) -> bool:
+        """Whether domainless cookies go with the hop to *url*; once dropped, never restored."""
+        self._domainless = self._domainless and self.custom_allowed and _seed_site_reaches(url)
+        return self._domainless
+
+    def auth_allowed(self, url: str) -> bool:
+        """Whether ``--auth-*`` credentials without a domain go with the hop to *url*."""
+        self._auth = self._auth and self.custom_allowed and _seed_site_reaches(url) and _auth_port_allowed(url, self)
+        return self._auth
+
+    def header_scope(self, applies: bool) -> bool:
+        """*applies*, until the chain has been in the ``--header`` scope and left it."""
+        self._headers_left = self._headers_left or (self._headers_held and not applies)
+        self._headers_held = self._headers_held or applies
+        return applies and not self._headers_left
 
 
 def _custom_header_names(config: CrawlConfig) -> set[str]:
@@ -415,10 +639,10 @@ def _cookie_header(config: CrawlConfig, url: str, chain: _RedirectChain | None) 
     """Configured cookies for one request.
 
     A cookie with a domain matches by its own rules (ticket 048). A domainless
-    one (``--cookie name=value``) goes to every URL requested directly, but
-    within a redirect chain follows the custom-header rule.
+    one (``--cookie name=value``) goes only to the seeds' registrable domains,
+    and within a redirect chain also follows the custom-header rule.
     """
-    follow = chain is None or chain.custom_allowed
+    follow = _seed_site_reaches(url) if chain is None else chain.domainless_allowed(url)
     return build_scoped_cookie_header([cookie for cookie in _all_cookies(config) if cookie.domain or follow], url)
 
 
@@ -458,27 +682,21 @@ def _merge_header_cookie(header: str, cookies: str) -> str:
     return _merge_cookie_header("; ".join(by_name.values()), cookies)
 
 
-def _browser_auth_headers(auth: Any) -> dict[str, str]:
-    """*auth*'s headers, Basic included, for requests whose headers are written by hand."""
-    headers = auth.auth_headers()
-    basic = auth.basic_credentials()
-    if basic:
-        headers["Authorization"] = "Basic " + base64.b64encode(":".join(basic).encode()).decode("ascii")
-    return headers
-
-
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
     """Headers for a request to *url*; *chain* is given when it belongs to a redirect chain."""
     headers = _user_agent_headers(config, url)
+    if _for_robots():
+        return headers
     _override_headers(headers, config.request_headers)
     # Scoped cookies (ticket 048) take precedence over the flat map (ticket 028).
     cookie_value = _cookie_header(config, url, chain)
     auth = config.auth
     if auth:
         credentials = chain is None or chain.credentials_allowed
-        if auth.applies_to(url) and credentials:
-            _override_headers(headers, auth.auth_headers())
-        elif auth.applies_to(url) or (chain is not None and auth.applies_to(chain.first_url)):
+        applies = auth.applies_to(url) if chain is None else chain.header_scope(auth.applies_to(url))
+        if applies and credentials:
+            _override_headers(headers, auth.custom_headers)
+        elif applies or (chain is not None and auth.applies_to(chain.first_url)):
             # A redirect off the credential origin: only non-credential headers go on.
             _override_headers(headers, _without_headers(auth.custom_headers, _CREDENTIAL_HEADERS))
     if chain is not None:
@@ -487,6 +705,9 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
             headers = _without_headers(headers, _CREDENTIAL_HEADERS)
         if not chain.custom_allowed:
             headers = _without_headers(headers, _custom_header_names(config))
+    authorization = _authorization(config, url, chain)
+    if authorization:
+        _override_headers(headers, {"Authorization": authorization})
     # Whatever Cookie header is still in scope for this hop joins the cookies.
     header_cookie = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
     merged = _merge_header_cookie(header_cookie, cookie_value)
@@ -505,17 +726,9 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
 _GUARDED_ACCEPT_ENCODING = "gzip, deflate, br"
 
 
-def _guarded_request_headers(
-    config: CrawlConfig, url: str, *, minimal: bool, chain: _RedirectChain | None = None
-) -> dict[str, str]:
-    """Headers for one policy-pinned request.
-
-    ``minimal`` reproduces the robots.txt hardening documented on
-    ``RobotsPolicyCache._fetch_robots_txt``: crawl-target cookies,
-    Authorization, and ``request_headers`` are intentionally omitted so site
-    credentials are never sent while resolving a robots policy.
-    """
-    headers = _user_agent_headers(config, url) if minimal else _request_headers(config, url, chain)
+def _guarded_request_headers(config: CrawlConfig, url: str, *, chain: _RedirectChain | None = None) -> dict[str, str]:
+    """Headers for one policy-pinned request."""
+    headers = _request_headers(config, url, chain)
     headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
     return headers
 
@@ -550,14 +763,15 @@ def _playwright_proxy(config: CrawlConfig) -> dict[str, str] | None:
     return proxy_setting
 
 
-def _basic_auth(config: CrawlConfig, url: str):
-    if config.auth and config.auth.applies_to(url):
-        creds = config.auth.basic_credentials()
-        if creds:
-            import aiohttp
+def _robots_hop_scope(config: CrawlConfig):
+    """aiohttp middleware giving every robots.txt redirect hop its own host's User-Agent."""
 
-            return aiohttp.BasicAuth(creds[0], creds[1])
-    return None
+    async def scope(request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType):
+        request.headers.popall("User-Agent", None)
+        request.headers.update(_user_agent_headers(config, str(request.url)))
+        return await handler(request)
+
+    return scope
 
 
 def _decode_body(body: bytes, content_type: str | None) -> str:
@@ -994,6 +1208,8 @@ class AiohttpBackend(FetchBackend):
     def __init__(self, config: CrawlConfig) -> None:
         super().__init__(config)
         self._session: aiohttp.ClientSession | None = None
+        self._scoped = _ScopePool(lambda session: session.close())
+        self._robots_session: aiohttp.ClientSession | None = None
         self._ssl_context: ssl.SSLContext | None = None
         # Set per CrawlEngine run.  Direct backend users retain the legacy
         # unlimited behaviour unless they explicitly attach a RunBudget.
@@ -1051,13 +1267,22 @@ class AiohttpBackend(FetchBackend):
         _context: aiohttp.TraceConfigCtx,
         params: aiohttp.TraceRequestRedirectParams,
     ) -> None:
-        """Validate literal redirect targets before aiohttp opens the next hop."""
-        location = params.response.headers.get("Location")
+        """Refuse a redirect target before aiohttp opens the next hop."""
+        # aiohttp also follows the obsolete URI header.
+        location = params.response.headers.get("Location") or params.response.headers.get("URI")
         if location:
-            self._guard_request_url(urljoin(str(params.response.url), location))
+            target = urljoin(str(params.response.url), location)
+            self._guard_request_url(target)
+            # As in the pinned path, an out-of-scope hop is refused before it
+            # is requested (ticket 148).
+            if self.config.scope_predicate is not None:
+                self.config.scope_predicate.require(target, purpose="redirect")
 
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
+        robots = _for_robots()
+        scope = _current_scope()
+        session = self._robots_session if robots else self._cached_session(scope)
+        if session is None or session.closed:
             timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
             policy = self._destination_policy()
             connector = aiohttp.TCPConnector(
@@ -1071,19 +1296,36 @@ class AiohttpBackend(FetchBackend):
             trace = aiohttp.TraceConfig()
 
             trace.on_request_redirect.append(self._guard_redirect)
-            self._session = aiohttp.ClientSession(
+            session = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
                 trace_configs=[trace],
+                # robots.txt neither sends nor keeps cookies.
+                cookie_jar=aiohttp.DummyCookieJar() if robots else None,
                 # With no configured User-Agent, send none rather than aiohttp's own.
                 skip_auto_headers=("User-Agent",),
             )
-        return self._session
+            if robots:
+                self._robots_session = session
+            elif scope is None:
+                self._session = session
+            else:
+                self._scoped.items[scope] = session
+        return session
+
+    def _cached_session(self, scope: SeedScope | None) -> aiohttp.ClientSession | None:
+        """The client for *scope*: a run with other seeds never sees its cookie jar."""
+        return self._session if scope is None else self._scoped.use(scope)
 
     def _redirect_header_kwargs(self, first_url: str) -> dict[str, Any]:
         """Re-scope configured headers on every hop aiohttp follows by itself."""
+        if _for_robots():
+            return {"middlewares": (_robots_hop_scope(self.config),)}
         names = _custom_header_names(self.config)
         configured = [*self.config.request_headers, *(self.config.auth.custom_headers if self.config.auth else ())]
+        authorization = self.config.auth.authorization() if self.config.auth else ""
+        if authorization:
+            configured.append("Authorization")
         carries_credentials = any(name.lower() in _CREDENTIAL_HEADERS for name in configured)
         if not (names or carries_credentials or self.config.cookies or self.config.scoped_cookies):
             return {}
@@ -1095,24 +1337,27 @@ class AiohttpBackend(FetchBackend):
             for name in names:
                 request.headers.popall(name, None)
             computed = _request_headers(self.config, url, chain)
-            for name, value in computed.items():
-                if name.lower() in names:
-                    request.headers[name] = value
+            if authorization:
+                # Decided afresh for each hop, like the Cookie below.
+                request.headers.popall("Authorization", None)
             if not chain.credentials_allowed:
                 # Not left to aiohttp: releases within our pin drop only
                 # Authorization, and it removes one spelling of a header.
                 for name in _CREDENTIAL_HEADERS:
                     request.headers.popall(name, None)
+            for name, value in computed.items():
+                if name.lower() in names or name.lower() == "authorization":
+                    request.headers[name] = value
             # aiohttp carries the first request's Cookie along, whatever the
             # path, so rebuild it for each hop and merge the session jar back.
             request.headers.popall("Cookie", None)
             cookie = next((value for name, value in computed.items() if name.lower() == "cookie"), "")
             if cookie:
                 request.headers["Cookie"] = cookie
-            if self._session is not None:
+            if (session := self._cached_session(_current_scope())) is not None:
                 # A configured value wins over one the site set.
                 taken = _cookie_names(cookie)
-                stored = self._session.cookie_jar.filter_cookies(request.url)
+                stored = session.cookie_jar.filter_cookies(request.url)
                 request.update_cookies({name: morsel for name, morsel in stored.items() if name not in taken})
             return await handler(request)
 
@@ -1122,7 +1367,6 @@ class AiohttpBackend(FetchBackend):
         self._guard_request_url(url)
         session = await self._get_session()
         headers = _request_headers(self.config, url)
-        auth = _basic_auth(self.config, url)
         proxy = self._select_proxy(url)
         started = time.monotonic()
         try:
@@ -1131,11 +1375,14 @@ class AiohttpBackend(FetchBackend):
                 headers=headers,
                 allow_redirects=self.config.follow_redirects,
                 ssl=self._get_ssl_context(),
-                auth=auth,
                 proxy=proxy,
                 **self._redirect_header_kwargs(url),
             )
             response = await response_cm.__aenter__()
+        except ScopeManifestDenied:
+            # The proxy delivered the redirect; the refusal is ours.
+            self._report_proxy(proxy, ok=True)
+            raise
         except Exception:
             self._report_proxy(proxy, ok=False)
             raise
@@ -1209,17 +1456,13 @@ class AiohttpBackend(FetchBackend):
         requested_url = url
         current_url = url
         current_purpose = purpose
-        # A robots.txt resolution stays credential-free across its redirects.
-        minimal_headers = purpose == "robots"
         redirect_chain: list[dict[str, object]] = []
         chain = _RedirectChain(url)
         max_redirects = 10
         for _ in range(max_redirects + 1):
             pinned = await policy.authorize(current_url, current_purpose)
             validate_pinned_connection(current_url, pinned)
-            result, location = await self._fetch_pinned(
-                current_url, pinned, requested_url, minimal_headers=minimal_headers, chain=chain
-            )
+            result, location = await self._fetch_pinned(current_url, pinned, requested_url, chain=chain)
             if not self.config.follow_redirects or result.status not in {301, 302, 303, 307, 308}:
                 result.redirect_chain = redirect_chain
                 return result
@@ -1243,7 +1486,6 @@ class AiohttpBackend(FetchBackend):
         pinned: PinnedConnection,
         requested_url: str,
         *,
-        minimal_headers: bool = False,
         chain: _RedirectChain | None = None,
     ) -> tuple[FetchResponse, str | None]:
         """Open one connection whose resolver can return only *pinned.address*."""
@@ -1269,12 +1511,9 @@ class AiohttpBackend(FetchBackend):
             ) as session:
                 async with session.get(
                     url,
-                    headers=_guarded_request_headers(self.config, url, minimal=minimal_headers, chain=chain),
+                    headers=_guarded_request_headers(self.config, url, chain=chain),
                     allow_redirects=False,
                     ssl=self._get_ssl_context(),
-                    auth=None
-                    if minimal_headers or (chain is not None and not chain.credentials_allowed)
-                    else _basic_auth(self.config, url),
                 ) as response:
                     ttfb = time.monotonic() - started
                     header_map = ResponseHeaders(response.headers.items())
@@ -1312,9 +1551,11 @@ class AiohttpBackend(FetchBackend):
                 await self._run_budget.settle(reservation)
 
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-            self._session = None
+        for session in (self._session, self._robots_session):
+            if session is not None and not session.closed:
+                await session.close()
+        self._session = self._robots_session = None
+        await self._scoped.close()
 
 
 def _browser_url_denied(url: str, policy: DestinationPolicy) -> bool:
@@ -1402,9 +1643,17 @@ class CurlCffiBackend(FetchBackend):
     def __init__(self, config: CrawlConfig) -> None:
         super().__init__(config)
         self._session: AsyncSession | None = None
+        self._scoped = _ScopePool(lambda session: session.close())
+        self._robots_session: AsyncSession | None = None
 
     async def _get_session(self) -> AsyncSession:
-        if self._session is None:
+        robots = _for_robots()
+        scope = _current_scope()
+        if robots:
+            session = self._robots_session
+        else:
+            session = self._session if scope is None else self._scoped.use(scope)
+        if session is None:
             session_kwargs: dict[str, object] = {
                 "verify": self.config.verify_ssl,
             }
@@ -1416,17 +1665,21 @@ class CurlCffiBackend(FetchBackend):
                     session_kwargs["proxy_auth"] = tuple(self.config.proxy_auth.split(":", 1))
             if self.config.curl_impersonate and self.config.curl_impersonate != "none":
                 session_kwargs["impersonate"] = self.config.curl_impersonate
-            self._session = AsyncSession(**session_kwargs)
-        return self._session
+            if robots:
+                # robots.txt neither sends nor keeps cookies.
+                session_kwargs["discard_cookies"] = True
+                session = self._robots_session = AsyncSession(**session_kwargs)
+            elif scope is None:
+                session = self._session = AsyncSession(**session_kwargs)
+            else:
+                session = self._scoped.items[scope] = AsyncSession(**session_kwargs)
+        return session
 
     _MAX_REDIRECTS = 30
 
     async def _open(self, session: AsyncSession, url: str, chain: _RedirectChain) -> tuple[Any, str | None]:
         """Open one hop (no redirect following); return the streamed response and its proxy."""
         headers = _request_headers(self.config, url, chain)
-        auth = None
-        if chain.credentials_allowed and self.config.auth and self.config.auth.applies_to(url):
-            auth = self.config.auth.basic_credentials()
         # Per-request proxy only when a pool is active; otherwise the session's
         # single proxy is already bound in _get_session.
         request_proxy = self._proxy_pool.select(url) if self._proxy_pool is not None else None
@@ -1444,7 +1697,6 @@ class CurlCffiBackend(FetchBackend):
             response = await session.get(
                 url,
                 headers=headers,
-                auth=auth,
                 timeout=self.config.timeout_seconds,
                 allow_redirects=False,
                 stream=True,
@@ -1549,10 +1801,12 @@ class CurlCffiBackend(FetchBackend):
         )
 
     async def close(self) -> None:
-        if self._session is not None:
-            with contextlib.suppress(Exception):
-                await self._session.close()
-            self._session = None
+        for session in (self._session, self._robots_session):
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    await session.close()
+        self._session = self._robots_session = None
+        await self._scoped.close()
 
 
 def _linux_descendant_pids(root_pid: int) -> set[int]:
@@ -1601,6 +1855,15 @@ def _browser_like_descendants(root_pid: int) -> set[int]:
     return matches
 
 
+@dataclass
+class _ContextSlot:
+    context: Any = None
+    owns: bool = True
+    requests: int = 0
+    recycle: bool = False
+    pages: int = 0
+
+
 class PlaywrightBackend(FetchBackend):
     """Playwright backend with bounded context reuse and explicit shutdown."""
 
@@ -1622,6 +1885,9 @@ class PlaywrightBackend(FetchBackend):
         self._context_request_count = 0
         self._context_recycle_requested = False
         self._active_pages = 0
+        # A context per run scope. The ``_context*`` fields describe the one last
+        # used; ``_load_slot`` and ``_store_slot`` move a scope's in and out.
+        self._slots = _ScopePool(self._close_slot)
         self._baseline_browser_pids: set[int] = set()
         self._tracked_browser_pids: set[int] = set()
         self._managed_obscura_proc: asyncio.subprocess.Process | None = None
@@ -1648,17 +1914,20 @@ class PlaywrightBackend(FetchBackend):
         # in the browser's jar, which would send it again whenever a chain came
         # back; and the site's Set-Cookie would replace one that does.
         configured_cookies = _all_cookies(self.config)
-        domain_cookies = [cookie for cookie in configured_cookies if cookie.domain]
         auth = self.config.auth if self.config.auth and self.config.auth.enabled else None
         if not configured and not auth and not configured_cookies:
             return
-        auth_netloc, auth_headers = "", {}
+        auth_netloc: str = ""
+        auth_headers: dict[str, str] = {}
         if auth:
-            auth_netloc = (auth.domain or urlparse(url).netloc).lower()
-            auth_headers = _browser_auth_headers(auth)
+            auth_netloc = (auth.headers_domain or auth.domain or urlparse(url).netloc).lower()
+            auth_headers = auth.custom_headers
+        own = auth.authorization() if auth else ""
 
         session = await context.new_cdp_session(page)
-        chains: dict[str, tuple[_RedirectChain, dict[str, str], list[Cookie]]] = {}
+        chains: dict[str, tuple[_RedirectChain, dict[str, str]]] = {}
+        # The protocol's callbacks do not run in the fetch's context.
+        run = _RUN.get()
         policy = self._destination_policy()
 
         def decide(event: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -1673,21 +1942,24 @@ class PlaywrightBackend(FetchBackend):
                 send = dict(configured) if crawled else {}
                 if auth and urlparse(target).netloc.lower() == auth_netloc:
                     _override_headers(send, auth_headers)
-                # Cookies with a domain are matched again at every hop, so a
-                # chain that starts elsewhere still gets them; domainless ones
-                # only start from the crawled origin.
-                entry = (_RedirectChain(target), send, configured_cookies if crawled else domain_cookies)
+                entry = (_RedirectChain(target), send)
             chains[event["requestId"]] = entry
             params: dict[str, Any] = {"requestId": event["requestId"]}
             # The guard's context route never sees a redirect hop; this does.
             if policy is not None and _browser_request_denied(target, policy):
                 return "Fetch.failRequest", {**params, "errorReason": "BlockedByClient"}
-            chain, send, cookies = entry
-            allowed_cookies = [cookie for cookie in cookies if cookie.domain or chain.custom_allowed]
-            cookie_header = build_scoped_cookie_header(allowed_cookies, target)
-            if send or cookie_header:
+            chain, send = entry
+            cookie_header = _cookie_header(self.config, target, chain)
+            if send or cookie_header or own:
                 replaced = {name.lower() for name in send} - {"cookie"}
                 headers = _without_headers(request["headers"], replaced)
+                if own:
+                    # Chromium carries an earlier hop's overrides forward.
+                    headers = {
+                        name: value
+                        for name, value in headers.items()
+                        if name.lower() != "authorization" or value != own
+                    }
                 header_cookie = ""
                 for name, value in send.items():
                     lowered = name.lower()
@@ -1703,6 +1975,9 @@ class PlaywrightBackend(FetchBackend):
                         header_cookie = value
                     else:
                         _override_headers(headers, {name: value})
+                authorization = _authorization(self.config, target, chain)
+                if authorization:
+                    _override_headers(headers, {"Authorization": authorization})
                 # An overridden Cookie replaces the jar's, so keep what Chromium put there.
                 jar = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
                 merged = _merge_cookie_header(jar, _merge_header_cookie(header_cookie, cookie_header))
@@ -1713,7 +1988,9 @@ class PlaywrightBackend(FetchBackend):
 
         async def on_paused(event: dict[str, Any]) -> None:
             try:
-                await session.send(*decide(event))
+                with _holding_run(run):
+                    command = decide(event)
+                await session.send(*command)
             except Exception:
                 # A refused command (an invalid header value, say) must not
                 # leave the request paused. The request may also be gone
@@ -1878,7 +2155,8 @@ class PlaywrightBackend(FetchBackend):
             # one. Obscura's docs prescribe `browser.contexts()[0] || newContext()`;
             # calling new_context() against Obscura yields a context whose pages
             # never navigate, which surfaces as "0 crawled" / connect wedges.
-            existing = self._browser.contexts
+            ours = [slot.context for slot in self._slots.items.values() if slot.owns]
+            existing = [context for context in self._browser.contexts if context not in ours]
             if existing:
                 self._context = existing[0]
                 self._owns_context = False
@@ -1907,12 +2185,50 @@ class PlaywrightBackend(FetchBackend):
             float(inp) if isinstance(inp, (int, float)) else None,
         )
 
+    def _shares_one_context(self) -> bool:
+        """A persistent profile or borrowed context is the operator's own, used by every run."""
+        return self._persistent_context or (self._cdp_connected and not self._owns_context)
+
+    def _load_slot(self, slot: _ContextSlot) -> None:
+        self._context, self._owns_context = slot.context, slot.owns
+        self._context_request_count, self._context_recycle_requested = slot.requests, slot.recycle
+
+    def _store_slot(self, slot: _ContextSlot) -> None:
+        slot.context, slot.owns = self._context, self._owns_context
+        slot.requests, slot.recycle = self._context_request_count, self._context_recycle_requested
+
+    async def _slot_locked(self) -> _ContextSlot:
+        """The current run's context, created if it has none."""
+        shared = self._shares_one_context()
+        scope = None if shared else _current_scope()
+        slot = self._slots.use(scope)
+        if slot is None:
+            slot = _ContextSlot()
+            # The context made at startup goes to whoever asks first.
+            if self._slots.items or (self._context is None and self._browser is not None):
+                self._context, self._context_request_count, self._context_recycle_requested = None, 0, False
+                await self._create_context_locked()
+            self._store_slot(slot)
+            self._slots.items[scope] = slot
+        return slot
+
+    async def _recycle_slot_locked(self, slot: _ContextSlot) -> None:
+        self._load_slot(slot)
+        try:
+            await self._recycle_context_locked()
+        finally:
+            self._store_slot(slot)
+
+    async def _close_slot(self, slot: _ContextSlot) -> None:
+        if slot.owns and slot.context is not None:
+            await slot.context.close()
+
     async def _recycle_context_locked(self) -> None:
         # A borrowed CDP context (an operator's own Chrome, or Obscura's default
         # context) is the same object before and after a "recycle", so recycling
         # would only stack another guard route, cookie set and init script onto
         # it. Treat it like a persistent profile: reset the counters, keep it.
-        if self._persistent_context or (self._cdp_connected and not self._owns_context):
+        if self._shares_one_context():
             self._context_request_count = 0
             self._context_recycle_requested = False
             return
@@ -2077,18 +2393,21 @@ class PlaywrightBackend(FetchBackend):
     async def fetch(self, url: str) -> FetchResponse:
         async with self._lock:
             await self._ensure_started()
-            if self._context_recycle_requested and self._active_pages == 0:
-                await self._recycle_context_locked()
-            context = self._context
+            slot = await self._slot_locked()
+            if slot.recycle and slot.pages == 0:
+                await self._recycle_slot_locked(slot)
+            context = slot.context
             assert context is not None
+            slot.pages += 1
+            slot.requests += 1
             self._active_pages += 1
-            self._context_request_count += 1
             if (
                 not self._persistent_context
                 and self.config.max_requests_per_context > 0
-                and self._context_request_count >= self.config.max_requests_per_context
+                and slot.requests >= self.config.max_requests_per_context
             ):
-                self._context_recycle_requested = True
+                slot.recycle = True
+            self._load_slot(slot)
 
         page = None
         try:
@@ -2315,8 +2634,9 @@ class PlaywrightBackend(FetchBackend):
                     await page.close()
             async with self._lock:
                 self._active_pages = max(0, self._active_pages - 1)
-                if self._context_recycle_requested and self._active_pages == 0:
-                    await self._recycle_context_locked()
+                slot.pages -= 1
+                if slot.recycle and slot.pages == 0:
+                    await self._recycle_slot_locked(slot)
 
     async def _kill_tracked_browser_processes(self) -> None:
         candidate_pids = set(self._tracked_browser_pids)
@@ -2347,6 +2667,7 @@ class PlaywrightBackend(FetchBackend):
 
     async def close(self) -> None:
         try:
+            await self._slots.close()
             if self._context:
                 # Don't close a context borrowed from a CDP server (Obscura's
                 # single default context); just drop our reference. browser.close()

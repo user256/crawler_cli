@@ -167,4 +167,4 @@ def test_headers_file_with_multi_host_csv_and_no_seed_is_refused(tmp_path):
     csv_path.write_text("url\nhttps://a.test/x\nhttps://a.test/y\n", encoding="utf-8")
     args = _build_parser().parse_args(["crawl", "--csv-file", str(csv_path), "--header", "Signature: s"])
     auth = _build_auth(args)
-    assert auth.domain == "a.test" and not auth.applies_to("https://b.test/")
+    assert auth.headers_domain == "a.test" and not auth.applies_to("https://b.test/")

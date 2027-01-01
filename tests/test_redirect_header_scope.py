@@ -23,6 +23,7 @@ from crawler_cli.backends import (
     AiohttpBackend,
     CurlCffiBackend,
     _guarded_request_headers,
+    fetch_purpose,
     _RedirectChain,
 )
 from crawler_cli.config import CrawlConfig
@@ -166,7 +167,7 @@ def test_guarded_path_scopes_library_credentials(hops, custom, credentials):
     chain = _RedirectChain(hops[0])
     for hop in hops[1:]:
         chain.visit(hop)
-    headers = _guarded_request_headers(config, hops[-1], minimal=False, chain=chain)
+    headers = _guarded_request_headers(config, hops[-1], chain=chain)
     assert ("X-API-Key" in headers) is custom
     assert _sent_credentials(headers) == (set(CREDENTIALS) if credentials else set())
 
@@ -331,7 +332,7 @@ def test_guarded_path_scopes_domainless_cookies(hops, expected):
     for hop in hops[1:]:
         chain.visit(hop)
     config = CrawlConfig(scoped_cookies=cookies)
-    assert _guarded_request_headers(config, hops[-1], minimal=False, chain=chain).get("Cookie") == expected
+    assert _guarded_request_headers(config, hops[-1], chain=chain).get("Cookie") == expected
 
 
 @pytest.mark.asyncio
@@ -414,7 +415,7 @@ async def test_configured_cookie_wins_over_the_sites_set_cookie(backend_name, do
 )
 def test_one_configured_cookie_is_sent_per_name(cookies, url, expected):
     config = CrawlConfig(scoped_cookies=[Cookie(name=n, value=v, domain=d, path=p) for n, v, d, p in cookies])
-    assert _guarded_request_headers(config, url, minimal=False)["Cookie"] == f"a={expected}"
+    assert _guarded_request_headers(config, url)["Cookie"] == f"a={expected}"
 
 
 @pytest.mark.asyncio
@@ -493,7 +494,7 @@ def test_guarded_path_merges_header_cookie_by_name(hop, expected):
     config = _cli_config("http://site.test/", *MIXED_COOKIES)
     chain = _RedirectChain("http://site.test/")
     chain.visit(hop)
-    assert _pairs(_guarded_request_headers(config, hop, minimal=False, chain=chain).get("Cookie")) == expected
+    assert _pairs(_guarded_request_headers(config, hop, chain=chain).get("Cookie")) == expected
 
 
 ROBOTS = "User-agent: MyBot\nDisallow: /private\nCrawl-delay: 7\n\nUser-agent: *\nDisallow: /star\n"
@@ -550,16 +551,17 @@ async def test_robots_uses_the_header_user_agent_that_pages_send(robots_site, tm
     assert agents["/robots.txt"] == agents["/page"] == "MyBot/1"
 
 
-@pytest.mark.parametrize("minimal", [True, False])
-def test_guarded_requests_carry_the_header_user_agent_only_to_its_host(minimal):
+@pytest.mark.parametrize("purpose", ["robots", "initial"])
+def test_guarded_requests_carry_the_header_user_agent_only_to_its_host(purpose):
     config = _cli_config(
         "http://site.test/", "--impersonate", "chrome", "--header", "user-agent: MyBot/1", "--header", "X-Key: k"
     )
-    own = _guarded_request_headers(config, "http://site.test/robots.txt", minimal=minimal)
-    other = _guarded_request_headers(config, "http://other.test/robots.txt", minimal=minimal)
+    with fetch_purpose(purpose):
+        own = _guarded_request_headers(config, "http://site.test/robots.txt")
+        other = _guarded_request_headers(config, "http://other.test/robots.txt")
 
     assert [value for name, value in own.items() if name.lower() == "user-agent"] == ["MyBot/1"]
-    assert ("X-Key" in own) is not minimal
+    assert ("X-Key" in own) is (purpose != "robots")
     assert not [name for name in other if name.lower() in {"user-agent", "x-key"}]
     # Without an explicit value an impersonated run keeps matching only "*".
     assert config.effective_user_agent("http://other.test/") == ""

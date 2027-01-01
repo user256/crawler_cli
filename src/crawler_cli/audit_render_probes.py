@@ -14,7 +14,6 @@ measurements, which the answerers count as untested.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -23,18 +22,18 @@ from typing import Any
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from .audit_observations import collection
-from .auth import AuthConfig
 from .backends import (
-    AiohttpBackend,
     _CREDENTIAL_HEADERS,
-    _browser_auth_headers,
+    _RUN,
+    _Run,
+    _holding_run,
     _merge_cookie_header,
     _override_headers,
     _RedirectChain,
     _request_headers,
     _without_headers,
+    seed_scope,
 )
-from .config import CrawlConfig
 from .destination_policy import DestinationPolicy
 from .destination_proxy import CHECK_URL, PRIME_URL, USERNAME, DestinationProxy
 from .audit_probes import (
@@ -332,6 +331,7 @@ class PageProbe:
         self.launch_args = _LAUNCH_ARGS
         self.first_url: str | None = None
         self.chain: _RedirectChain | None = None
+        self._run: _Run | None = None
         self._config: Any = None
         self._proxy: DestinationProxy | None = None
         self._page: Any = None
@@ -429,6 +429,8 @@ class PageProbe:
     async def attach(self, page: Any) -> None:
         self.reset()
         self._page = page
+        # Route handlers do not run in the fetch's context.
+        self._run = _RUN.get()
         # Context level, so a popup's first request is seen as well.
         await page.context.unroute("**/*", self.route)
         if self._proxy is not None:
@@ -497,10 +499,9 @@ class PageProbe:
         not see it; the same header rules are applied here.
         """
         config, url = self._config, str(request.url)
-        scoped = _request_headers(config, url, self.chain)
+        with _holding_run(self._run):
+            scoped = _request_headers(config, url, self.chain)
         auth = config.auth
-        if auth and auth.applies_to(url) and (self.chain is None or self.chain.credentials_allowed):
-            _override_headers(scoped, _browser_auth_headers(auth))
         # Drop whatever the interception already wrote for this hop.
         configured = {name.lower() for name in config.request_headers} | _CREDENTIAL_HEADERS
         if auth:
@@ -586,26 +587,13 @@ def select_render_pages(
     return selected, eligible
 
 
-def _robots_config(config: CrawlConfig) -> CrawlConfig:
-    """*config* for the render probes' robots.txt fetches: no credentials, only any User-Agent."""
-
-    def agent(headers: Mapping[str, str]) -> dict[str, str]:
-        return {name: value for name, value in headers.items() if name.lower() == "user-agent"}
-
-    auth = config.auth
-    scoped = agent(auth.custom_headers) if auth else {}
-    return dataclasses.replace(
-        config,
-        backend="aiohttp",
-        request_headers=agent(config.request_headers),
-        cookies={},
-        scoped_cookies=[],
-        auth=AuthConfig(custom_headers=scoped, domain=auth.domain) if auth and scoped else None,
-    )
-
-
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
+    with seed_scope([url]):
+        return await _render_hops(engine, probe, url)
+
+
+async def _render_hops(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     probe.first_url, probe.chain = url, _RedirectChain(url)
     current = url
     limits_before = probe.limit_counts
@@ -659,8 +647,6 @@ async def collect_render_observations(
     config = engine.config
     if config.proxy or config.proxies or config.obscura_enabled or config.playwright_cdp_endpoint:
         raise ProbeInputError("render probes use their own guarding proxy and cannot run behind another one")
-    # Without this, an unpinned robots.txt fetch carries the browser's credentials.
-    engine._document_backend = AiohttpBackend(_robots_config(config))
     try:
         await probe.start(config)
         return await _collect_renders(engine, probe, pages, eligible_count=eligible_count, max_pages=max_pages)
