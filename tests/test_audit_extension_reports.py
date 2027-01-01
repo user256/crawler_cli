@@ -55,17 +55,17 @@ async def test_near_duplicates_excludes_exact_hashes_and_sorts_by_distance():
             {
                 "url": "https://e.test/a",
                 "content_hash_sha256": "a",
-                "content_hash_simhash": simhash_to_signed(simhash64(first)),
+                "content_main_simhash": simhash_to_signed(simhash64(first)),
             },
             {
                 "url": "https://e.test/a-copy",
                 "content_hash_sha256": "a",
-                "content_hash_simhash": simhash_to_signed(simhash64(first)),
+                "content_main_simhash": simhash_to_signed(simhash64(first)),
             },
             {
                 "url": "https://e.test/b",
                 "content_hash_sha256": "b",
-                "content_hash_simhash": simhash_to_signed(simhash64(near)),
+                "content_main_simhash": simhash_to_signed(simhash64(near)),
             },
         ]
     )
@@ -98,3 +98,35 @@ async def test_internal_authority_accepts_asyncpg_json_text():
     )
     rows = {row["url"]: row for row in await reports.internal_authority()}
     assert rows["https://e.test/b"]["unique_inlinks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_image_issues_summary_groups_by_image_and_issue():
+    """B7: one row per image and issue, with the number of pages it appears on."""
+    row = {"issue": "missing_alt_attribute", "width": 10, "height": 10}
+    reports = StubReports(
+        [
+            {**row, "source_url": "https://e.test/b", "image_url": "https://e.test/logo.png"},
+            {**row, "source_url": "https://e.test/a", "image_url": "https://e.test/logo.png"},
+            {**row, "source_url": "https://e.test/a", "image_url": "https://e.test/logo.png", "xpath": "/x[2]"},
+            {**row, "source_url": "https://e.test/a", "image_url": "https://e.test/one.png"},
+        ]
+    )
+    assert await reports.image_issues_summary() == [
+        {
+            "image_url": "https://e.test/logo.png",
+            "issue": "missing_alt_attribute",
+            "page_count": 2,
+            "example_page": "https://e.test/a",
+            "width": 10,
+            "height": 10,
+        },
+        {
+            "image_url": "https://e.test/one.png",
+            "issue": "missing_alt_attribute",
+            "page_count": 1,
+            "example_page": "https://e.test/a",
+            "width": 10,
+            "height": 10,
+        },
+    ]

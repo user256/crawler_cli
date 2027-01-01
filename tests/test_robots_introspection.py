@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from crawler_cli.robots import (
@@ -265,7 +267,7 @@ async def test_5xx_robots_marks_failed_and_disallows(monkeypatch):
 
     monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
     decision = await cache.check("https://example.com/page")
-    assert cache.cache.is_failed("example.com") is True
+    assert cache.cache.is_failed("https://example.com") is True
     assert decision.allowed is False
     assert decision.matched_rule == "robots.txt unreachable"
     # Subsequent checks stay disallowed without re-fetch.
@@ -282,7 +284,7 @@ async def test_network_error_marks_failed_and_disallows(monkeypatch):
 
     monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
     assert await cache.is_allowed("https://example.com/page") is False
-    assert cache.cache.is_failed("example.com") is True
+    assert cache.cache.is_failed("https://example.com") is True
 
 
 # ---------------------------------------------------------------------------
@@ -497,3 +499,53 @@ async def test_fetch_robots_uses_proxy_pool(monkeypatch):
 
     await cache._fetch_robots_txt("https://example.com/")
     assert captured[0] in {"http://a.proxy:1", "http://b.proxy:1"}
+
+
+@pytest.mark.asyncio
+async def test_policy_cache_keeps_schemes_and_sitemap_sources_separate(monkeypatch):
+    cache = RobotsPolicyCache(CrawlConfig(respect_robots_txt=True))
+    fetched = []
+
+    async def fake_fetch(url):
+        fetched.append(url)
+        if url.startswith("http://"):
+            return "User-agent: *\nAllow: /\nSitemap: http://example.com/http.xml\n", {}, 200
+        return "User-agent: *\nDisallow: /private\nSitemap: https://example.com/https.xml\n", {}, 200
+
+    monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
+    assert await cache.is_allowed("http://example.com/private") is True
+    assert await cache.is_allowed("https://example.com/private") is False
+    assert await cache.sitemaps("http://example.com/private") == ["http://example.com/http.xml"]
+    assert await cache.sitemaps("https://example.com/private") == ["https://example.com/https.xml"]
+    assert fetched == ["http://example.com/private", "https://example.com/private"]
+
+
+@pytest.mark.asyncio
+async def test_failed_robots_origin_does_not_poison_other_scheme(monkeypatch):
+    cache = RobotsPolicyCache(CrawlConfig(respect_robots_txt=True))
+
+    async def fake_fetch(url):
+        if url.startswith("http://"):
+            return None, {}, 503
+        return "User-agent: *\nAllow: /\n", {}, 200
+
+    monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
+    assert await cache.is_allowed("http://example.com/page") is False
+    assert await cache.is_allowed("https://example.com/page") is True
+
+
+@pytest.mark.asyncio
+async def test_concurrent_failed_robots_fetch_happens_once_per_origin(monkeypatch):
+    cache = RobotsPolicyCache(CrawlConfig(respect_robots_txt=True))
+    calls = 0
+
+    async def fake_fetch(url):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        return None, {}, 503
+
+    monkeypatch.setattr(cache, "_fetch_robots_txt", fake_fetch)
+    results = await asyncio.gather(*(cache.is_allowed("https://example.com/page") for _ in range(5)))
+    assert results == [False] * 5
+    assert calls == 1

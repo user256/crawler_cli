@@ -32,6 +32,9 @@ class FakeStore:
 class FakeReports:
     instances: list["FakeReports"] = []
 
+    async def feature_not_collected(self, feature):
+        return None
+
     def __init__(self, store, run_id=None) -> None:
         self.store = store
         self.run_id = run_id
@@ -197,6 +200,10 @@ class FakeReports:
 
     async def image_issues(self):
         self.calls.append(("image-issues", {}))
+        return []
+
+    async def image_issues_summary(self):
+        self.calls.append(("image-issues-summary", {}))
         return []
 
     async def internal_link_quality(self):

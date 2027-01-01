@@ -254,6 +254,10 @@ class CrawlConfig:
     column (ticket 026). Typed as ``list`` to avoid a config→extract import cycle."""
     cms_detection: bool = False
     analytics_detection: bool = False
+    follow_asset_links: bool = False
+    """When False (the default), ``<a href>`` links to static assets (images,
+    CSS/JS, fonts, audio/video) are recorded as discovered but not fetched as
+    pages (B5). Documents such as PDFs are still crawled."""
     skip_amp_variants: bool = False
     """When True, AMP-shaped discovered URLs (a ``/amp`` path tail or an
     ``amp=1`` query param) are not enqueued at discovery time, so no crawl
@@ -660,3 +664,46 @@ def parse_ua_map(specs: list[str]) -> dict[str, str]:
             raise ValueError(f'--ua expects DOMAIN="User Agent", got {spec!r}')
         ua_map[domain.strip().lower()] = ua.strip()
     return ua_map
+
+
+# Path suffixes of static assets that are never HTML pages (B5). Documents a
+# search engine can index (PDF, DOCX, ...) are deliberately absent.
+STATIC_ASSET_EXTENSIONS = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".avif",
+    ".svg",
+    ".ico",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".css",
+    ".js",
+    ".mjs",
+    ".map",
+    ".json",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".mp4",
+    ".webm",
+    ".mov",
+    ".m4v",
+    ".mp3",
+    ".wav",
+    ".ogg",
+    ".m4a",
+)
+
+
+def is_static_asset_url(url: str) -> bool:
+    """True when *url*'s path names a static asset (query and case ignored)."""
+    from urllib.parse import urlparse
+
+    return urlparse(url).path.lower().endswith(STATIC_ASSET_EXTENSIONS)

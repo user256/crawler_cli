@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Iterable
 from urllib.parse import urljoin, urlparse
 
@@ -99,12 +100,44 @@ def _rel_tokens(value: object) -> list[str]:
     return []
 
 
+_LEADING_DIGITS = re.compile(r"[\t\n\f\r ]*\+?([0-9]+)")
+
+
+def in_template(tag: Tag) -> bool:
+    """True when *tag* sits inside a ``<template>`` element, whose content is never rendered."""
+    return tag.find_parent("template") is not None
+
+
+def normalize_empty_path(url: str) -> str:
+    """Give an http(s) URL with no path the root path: ``https://h`` -> ``https://h/`` (B3).
+
+    The two forms are the same resource; storing both splits the homepage
+    into two pages, one of which then looks like an orphan.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.path:
+        return parsed._replace(path="/").geturl()
+    return url
+
+
 def _positive_int(value: object) -> int | None:
-    try:
-        parsed = int(str(value))
-    except (TypeError, ValueError):
+    """Parse an HTML dimension attribute the way browsers do (B1).
+
+    The HTML "rules for parsing non-negative integers" read leading digits and
+    ignore the rest, so ``width="1125.0"`` is 1125 and ``"100px"`` is 100.
+    """
+    if value is None:
         return None
+    match = _LEADING_DIGITS.match(str(value))
+    if not match:
+        return None
+    parsed = int(match.group(1))
     return parsed if parsed > 0 else None
+
+
+def _dimension_invalid(*values: object) -> bool:
+    """True when a present width/height is not a plain whole number (``"1125.0"``)."""
+    return any(value is not None and not str(value).strip().isdigit() for value in values)
 
 
 def _split_link_header(value: str, separator: str) -> list[str]:
@@ -162,6 +195,7 @@ def extract_image_references(soup: BeautifulSoup, base_url: str) -> list[ImageRe
             "alt_present": alt_present,
             "width": _positive_int(image.get("width")),
             "height": _positive_int(image.get("height")),
+            "dimension_invalid": _dimension_invalid(image.get("width"), image.get("height")),
             "loading": str(image.get("loading", "")).strip().lower() or None,
             "xpath": generate_xpath(image),
         }
@@ -201,6 +235,9 @@ def extract_image_references(soup: BeautifulSoup, base_url: str) -> list[ImageRe
                     alt_present=alt_present,
                     width=_positive_int(fallback.get("width")) if fallback else None,
                     height=_positive_int(fallback.get("height")) if fallback else None,
+                    dimension_invalid=(
+                        _dimension_invalid(fallback.get("width"), fallback.get("height")) if fallback else False
+                    ),
                     loading=str(fallback.get("loading", "")).strip().lower() or None if fallback else None,
                     xpath=xpath,
                 )
@@ -458,6 +495,9 @@ def extract_links(
     links: list[DiscoveredLink] = []
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
+        if in_template(anchor):
+            # <template> content is inert: never rendered, not a link (B6).
+            continue
         raw_href = anchor["href"].strip()
         original_href = urljoin(base_url, raw_href)
         parsed = urlparse(original_href)
@@ -466,7 +506,7 @@ def extract_links(
         link_host = parsed.netloc.lower()
         if effective_allowed is not None and link_host not in effective_allowed:
             continue
-        normalized = parsed._replace(fragment="").geturl()
+        normalized = normalize_empty_path(parsed._replace(fragment="").geturl())
         if normalized in seen:
             continue
         seen.add(normalized)

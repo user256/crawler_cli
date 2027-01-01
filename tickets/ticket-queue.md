@@ -43,7 +43,10 @@ complete. Probe-producer follow-ups in that ticket remain open.
 - `427` `done` [Let the live probes use the crawl's transport, identity and pace options](./ticket-427-probe-engine-transport-options.md) — **P2, 419 live QA D3.**
 - `428` `done` [Dropdowns on every ticket row, and a workbook that reports actual issues only](./ticket-428-sheets-dropdowns-and-issue-only-workbook.md) — **P2.** User request after the 420 live run; verified live on both copy paths 2026-10-07.
 
-Next unreserved ticket number is **429**.
+- `429` `in review` [--js crawls report every URL as blocked by robots](./ticket-429-js-robots-fetched-through-browser.md) — **P1.** robots.txt and sitemaps went through the browser page path. Builder: Claude (Opus 5.5); Codex gpt-5.6-terra QA PASS WITH NOTES (round 3). Live `--js` rerun pending a Chromium install.
+- `430` `proposed` [technical-audit leaves four run-level checks unavailable on every run](./ticket-430-technical-audit-run-level-collectors.md) — **P2.** Collectors dropped by PR #118; also records that the 2026-11-20 orphan count came from a stale checkout.
+
+Next unreserved ticket number is **431**.
 
 Earlier positions below are historical.
 
@@ -764,6 +767,7 @@ existing-ticket reuse and review finding coverage.
 - `397` `done` [Collect empty-anchor facts in the shared stored-HTML pass, bounded per page](./ticket-397-integration-empty-anchor-single-pass.md) — **P1, integration QA fix. Merged in #118 (`b69f7c7`).**
 - `398` `done` [Make Q88 match its registry entry and keep untemplated pages in scope](./ticket-398-integration-q88-registry-alignment.md) — **P2, integration QA fix. Merged in #118 (`b69f7c7`).**
 - `399` `proposed` [Stream A follow-ups found in integration QA](./ticket-399-integration-stream-a-followups.md) — **P3, integration QA.**
+- `400` `done` [crawler_cli: make onboarding artifacts self-describing](./ticket-400-onboarding-artifact-contract.md) — **P1:** emit companion run-metadata sidecar (.meta.json) for saved .ndjson artifacts with matching run ID, checksum, timestamps, completion state, and limits; preserve backwards-compatible reading of prior .json artifacts.
 
 Deferred lanes remain below.
 
@@ -867,6 +871,7 @@ reuses either range; the next unreserved number after both lineages is **410**.
 - `407` `proposed` [Register publisher review nits](./ticket-407-register-review-nits.md) — **P3.**
 - `408` `proposed` [Port the question runner and stream collectors onto master's audit contract](./ticket-408-port-question-runner-onto-master-contract.md) — **P1:** the `feature/technical-audit-183` lineage cannot merge textually; per-check port with the Rainbet evidence matrix.
 - `409` `merged; follow-ups open` [Replace the old technical audit with the three-stream audit](./ticket-409-new-audit-replaces-old.md) — **P0:** PR #118 merged; deletion and saved Rainbet replay complete. Missing probe producers remain follow-up work.
+- `431` `merged` [Crawler zero: Milroy's false positives B1–B12](./ticket-431-crawler-zero-milroys.md) — **P1:** report-correctness fixes found on a signed Shopify crawl.
 
 ### Skills (2026-11-30)
 

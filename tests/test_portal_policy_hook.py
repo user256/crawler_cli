@@ -1001,3 +1001,45 @@ async def test_corrupt_brotli_body_is_opaque() -> None:
     assert result.body_truncated is True
     assert result.body_truncation_reason == "incomplete_content_encoding"
     assert result.skip_reason == "body_truncated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("truncated", [True, False])
+async def test_guarded_robots_completeness_controls_authorization(truncated: bool) -> None:
+    policy = RecordingPolicy()
+    requests = []
+
+    async def robots(_request: web.Request) -> web.Response:
+        requests.append("robots")
+        text = "User-agent: *\nAllow: /\n"
+        if truncated:
+            text += "# padding\n" * 30 + "Disallow: /page\n"
+        return web.Response(text=text)
+
+    async def page(_request: web.Request) -> web.Response:
+        requests.append("page")
+        return web.Response(text="<html>page</html>", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/robots.txt", robots)
+    app.router.add_get("/page", page)
+    runner, base = await _start_app(app)
+    target = f"{base.replace('127.0.0.1', 'localhost')}/page"
+    engine = CrawlEngine(
+        CrawlConfig(
+            portal_connection_policy=policy,
+            max_response_bytes=48,
+            max_concurrency=1,
+            rate_limit_per_second=0,
+            challenge_escalate_to_browser=False,
+            discover_sitemaps=True,
+        )
+    )
+    try:
+        result = await engine.crawl(target)
+    finally:
+        await engine.close()
+        await runner.cleanup()
+    assert "robots" in requests
+    assert ("page" in requests) is not truncated
+    assert (result.skip_reason == "robots_txt_disallow") is truncated
