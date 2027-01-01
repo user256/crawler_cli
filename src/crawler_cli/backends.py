@@ -16,6 +16,7 @@ import time
 import zlib
 from abc import ABC, abstractmethod
 from email.message import Message
+from collections.abc import Iterable
 from typing import Any
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
@@ -24,6 +25,7 @@ import aiohttp
 import brotli
 from curl_cffi.requests import AsyncSession, Cookies
 
+from .authorisation import ScopeManifestDenied
 from .config import CrawlConfig
 from .budget import BudgetReservation, RunBudget, RunBudgetExhausted
 from .cookies import Cookie, build_scoped_cookie_header
@@ -303,6 +305,17 @@ def fetch_purpose(purpose: str):
         _FETCH_PURPOSE.reset(token)
 
 
+def _for_robots() -> bool:
+    """Whether the current request reads robots.txt.
+
+    Such a request, and every redirect hop of it, carries the host's effective
+    User-Agent and the client's default headers, and nothing else configured:
+    no custom headers, cookies (jar or configured) or auth.  Every backend gets
+    its headers, Basic credentials and session here, so this is the one rule.
+    """
+    return _FETCH_PURPOSE.get() == "robots"
+
+
 def _response_cap(config: CrawlConfig) -> int:
     if _FETCH_PURPOSE.get() == "robots":
         return max(config.max_response_bytes, _ROBOTS_MIN_BYTES)
@@ -364,6 +377,24 @@ def _same_site(first_url: str, url: str) -> bool:
     return domain is not None and registrable_domain(host) == domain
 
 
+def _site_key(url: str) -> str:
+    """What ``_same_site`` compares: the registrable domain, or the host when it has none."""
+    host = (urlparse(url).hostname or "").rstrip(".")
+    if host.rsplit(".", 1)[-1].isdigit() or ":" in host:
+        return host
+    return registrable_domain(host) or host
+
+
+def limit_cookies_to_seeds(config: CrawlConfig, seed_urls: Iterable[str]) -> None:
+    """Keep domainless cookies within the seeds' sites; the run's first seeds decide."""
+    if config.cookie_sites is None:
+        config.cookie_sites = {_site_key(url) for url in seed_urls}
+
+
+def _domainless_cookies_reach(config: CrawlConfig, url: str) -> bool:
+    return config.cookie_sites is None or _site_key(url) in config.cookie_sites
+
+
 class _RedirectChain:
     """What may still be sent along one redirect chain; ``visit`` every hop in order.
 
@@ -415,10 +446,11 @@ def _cookie_header(config: CrawlConfig, url: str, chain: _RedirectChain | None) 
     """Configured cookies for one request.
 
     A cookie with a domain matches by its own rules (ticket 048). A domainless
-    one (``--cookie name=value``) goes to every URL requested directly, but
-    within a redirect chain follows the custom-header rule.
+    one (``--cookie name=value``) goes only to the seeds' registrable domains
+    (``cookie_sites``), and within a redirect chain also follows the
+    custom-header rule.
     """
-    follow = chain is None or chain.custom_allowed
+    follow = (chain is None or chain.custom_allowed) and _domainless_cookies_reach(config, url)
     return build_scoped_cookie_header([cookie for cookie in _all_cookies(config) if cookie.domain or follow], url)
 
 
@@ -470,6 +502,8 @@ def _browser_auth_headers(auth: Any) -> dict[str, str]:
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
     """Headers for a request to *url*; *chain* is given when it belongs to a redirect chain."""
     headers = _user_agent_headers(config, url)
+    if _for_robots():
+        return headers
     _override_headers(headers, config.request_headers)
     # Scoped cookies (ticket 048) take precedence over the flat map (ticket 028).
     cookie_value = _cookie_header(config, url, chain)
@@ -505,17 +539,9 @@ def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None
 _GUARDED_ACCEPT_ENCODING = "gzip, deflate, br"
 
 
-def _guarded_request_headers(
-    config: CrawlConfig, url: str, *, minimal: bool, chain: _RedirectChain | None = None
-) -> dict[str, str]:
-    """Headers for one policy-pinned request.
-
-    ``minimal`` reproduces the robots.txt hardening documented on
-    ``RobotsPolicyCache._fetch_robots_txt``: crawl-target cookies,
-    Authorization, and ``request_headers`` are intentionally omitted so site
-    credentials are never sent while resolving a robots policy.
-    """
-    headers = _user_agent_headers(config, url) if minimal else _request_headers(config, url, chain)
+def _guarded_request_headers(config: CrawlConfig, url: str, *, chain: _RedirectChain | None = None) -> dict[str, str]:
+    """Headers for one policy-pinned request."""
+    headers = _request_headers(config, url, chain)
     headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
     return headers
 
@@ -550,14 +576,26 @@ def _playwright_proxy(config: CrawlConfig) -> dict[str, str] | None:
     return proxy_setting
 
 
-def _basic_auth(config: CrawlConfig, url: str):
-    if config.auth and config.auth.applies_to(url):
-        creds = config.auth.basic_credentials()
-        if creds:
-            import aiohttp
+def _basic_credentials(config: CrawlConfig, url: str) -> tuple[str, str] | None:
+    if _for_robots() or not (config.auth and config.auth.applies_to(url)):
+        return None
+    return config.auth.basic_credentials()
 
-            return aiohttp.BasicAuth(creds[0], creds[1])
-    return None
+
+def _basic_auth(config: CrawlConfig, url: str):
+    creds = _basic_credentials(config, url)
+    return aiohttp.BasicAuth(*creds) if creds else None
+
+
+def _robots_hop_scope(config: CrawlConfig):
+    """aiohttp middleware giving every robots.txt redirect hop its own host's User-Agent."""
+
+    async def scope(request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType):
+        request.headers.popall("User-Agent", None)
+        request.headers.update(_user_agent_headers(config, str(request.url)))
+        return await handler(request)
+
+    return scope
 
 
 def _decode_body(body: bytes, content_type: str | None) -> str:
@@ -994,6 +1032,7 @@ class AiohttpBackend(FetchBackend):
     def __init__(self, config: CrawlConfig) -> None:
         super().__init__(config)
         self._session: aiohttp.ClientSession | None = None
+        self._robots_session: aiohttp.ClientSession | None = None
         self._ssl_context: ssl.SSLContext | None = None
         # Set per CrawlEngine run.  Direct backend users retain the legacy
         # unlimited behaviour unless they explicitly attach a RunBudget.
@@ -1051,13 +1090,21 @@ class AiohttpBackend(FetchBackend):
         _context: aiohttp.TraceConfigCtx,
         params: aiohttp.TraceRequestRedirectParams,
     ) -> None:
-        """Validate literal redirect targets before aiohttp opens the next hop."""
-        location = params.response.headers.get("Location")
+        """Refuse a redirect target before aiohttp opens the next hop."""
+        # aiohttp also follows the obsolete URI header.
+        location = params.response.headers.get("Location") or params.response.headers.get("URI")
         if location:
-            self._guard_request_url(urljoin(str(params.response.url), location))
+            target = urljoin(str(params.response.url), location)
+            self._guard_request_url(target)
+            # As in the pinned path, an out-of-scope hop is refused before it
+            # is requested (ticket 148).
+            if self.config.scope_predicate is not None:
+                self.config.scope_predicate.require(target, purpose="redirect")
 
     async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
+        robots = _for_robots()
+        session = self._robots_session if robots else self._session
+        if session is None or session.closed:
             timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
             policy = self._destination_policy()
             connector = aiohttp.TCPConnector(
@@ -1071,17 +1118,25 @@ class AiohttpBackend(FetchBackend):
             trace = aiohttp.TraceConfig()
 
             trace.on_request_redirect.append(self._guard_redirect)
-            self._session = aiohttp.ClientSession(
+            session = aiohttp.ClientSession(
                 timeout=timeout,
                 connector=connector,
                 trace_configs=[trace],
+                # robots.txt neither sends nor keeps cookies.
+                cookie_jar=aiohttp.DummyCookieJar() if robots else None,
                 # With no configured User-Agent, send none rather than aiohttp's own.
                 skip_auto_headers=("User-Agent",),
             )
-        return self._session
+            if robots:
+                self._robots_session = session
+            else:
+                self._session = session
+        return session
 
     def _redirect_header_kwargs(self, first_url: str) -> dict[str, Any]:
         """Re-scope configured headers on every hop aiohttp follows by itself."""
+        if _for_robots():
+            return {"middlewares": (_robots_hop_scope(self.config),)}
         names = _custom_header_names(self.config)
         configured = [*self.config.request_headers, *(self.config.auth.custom_headers if self.config.auth else ())]
         carries_credentials = any(name.lower() in _CREDENTIAL_HEADERS for name in configured)
@@ -1136,6 +1191,10 @@ class AiohttpBackend(FetchBackend):
                 **self._redirect_header_kwargs(url),
             )
             response = await response_cm.__aenter__()
+        except ScopeManifestDenied:
+            # The proxy delivered the redirect; the refusal is ours.
+            self._report_proxy(proxy, ok=True)
+            raise
         except Exception:
             self._report_proxy(proxy, ok=False)
             raise
@@ -1209,17 +1268,13 @@ class AiohttpBackend(FetchBackend):
         requested_url = url
         current_url = url
         current_purpose = purpose
-        # A robots.txt resolution stays credential-free across its redirects.
-        minimal_headers = purpose == "robots"
         redirect_chain: list[dict[str, object]] = []
         chain = _RedirectChain(url)
         max_redirects = 10
         for _ in range(max_redirects + 1):
             pinned = await policy.authorize(current_url, current_purpose)
             validate_pinned_connection(current_url, pinned)
-            result, location = await self._fetch_pinned(
-                current_url, pinned, requested_url, minimal_headers=minimal_headers, chain=chain
-            )
+            result, location = await self._fetch_pinned(current_url, pinned, requested_url, chain=chain)
             if not self.config.follow_redirects or result.status not in {301, 302, 303, 307, 308}:
                 result.redirect_chain = redirect_chain
                 return result
@@ -1243,7 +1298,6 @@ class AiohttpBackend(FetchBackend):
         pinned: PinnedConnection,
         requested_url: str,
         *,
-        minimal_headers: bool = False,
         chain: _RedirectChain | None = None,
     ) -> tuple[FetchResponse, str | None]:
         """Open one connection whose resolver can return only *pinned.address*."""
@@ -1269,12 +1323,10 @@ class AiohttpBackend(FetchBackend):
             ) as session:
                 async with session.get(
                     url,
-                    headers=_guarded_request_headers(self.config, url, minimal=minimal_headers, chain=chain),
+                    headers=_guarded_request_headers(self.config, url, chain=chain),
                     allow_redirects=False,
                     ssl=self._get_ssl_context(),
-                    auth=None
-                    if minimal_headers or (chain is not None and not chain.credentials_allowed)
-                    else _basic_auth(self.config, url),
+                    auth=None if chain is not None and not chain.credentials_allowed else _basic_auth(self.config, url),
                 ) as response:
                     ttfb = time.monotonic() - started
                     header_map = ResponseHeaders(response.headers.items())
@@ -1312,9 +1364,10 @@ class AiohttpBackend(FetchBackend):
                 await self._run_budget.settle(reservation)
 
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-            self._session = None
+        for session in (self._session, self._robots_session):
+            if session is not None and not session.closed:
+                await session.close()
+        self._session = self._robots_session = None
 
 
 def _browser_url_denied(url: str, policy: DestinationPolicy) -> bool:
@@ -1402,9 +1455,12 @@ class CurlCffiBackend(FetchBackend):
     def __init__(self, config: CrawlConfig) -> None:
         super().__init__(config)
         self._session: AsyncSession | None = None
+        self._robots_session: AsyncSession | None = None
 
     async def _get_session(self) -> AsyncSession:
-        if self._session is None:
+        robots = _for_robots()
+        session = self._robots_session if robots else self._session
+        if session is None:
             session_kwargs: dict[str, object] = {
                 "verify": self.config.verify_ssl,
             }
@@ -1416,17 +1472,20 @@ class CurlCffiBackend(FetchBackend):
                     session_kwargs["proxy_auth"] = tuple(self.config.proxy_auth.split(":", 1))
             if self.config.curl_impersonate and self.config.curl_impersonate != "none":
                 session_kwargs["impersonate"] = self.config.curl_impersonate
-            self._session = AsyncSession(**session_kwargs)
-        return self._session
+            if robots:
+                # robots.txt neither sends nor keeps cookies.
+                session_kwargs["discard_cookies"] = True
+                session = self._robots_session = AsyncSession(**session_kwargs)
+            else:
+                session = self._session = AsyncSession(**session_kwargs)
+        return session
 
     _MAX_REDIRECTS = 30
 
     async def _open(self, session: AsyncSession, url: str, chain: _RedirectChain) -> tuple[Any, str | None]:
         """Open one hop (no redirect following); return the streamed response and its proxy."""
         headers = _request_headers(self.config, url, chain)
-        auth = None
-        if chain.credentials_allowed and self.config.auth and self.config.auth.applies_to(url):
-            auth = self.config.auth.basic_credentials()
+        auth = _basic_credentials(self.config, url) if chain.credentials_allowed else None
         # Per-request proxy only when a pool is active; otherwise the session's
         # single proxy is already bound in _get_session.
         request_proxy = self._proxy_pool.select(url) if self._proxy_pool is not None else None
@@ -1549,10 +1608,11 @@ class CurlCffiBackend(FetchBackend):
         )
 
     async def close(self) -> None:
-        if self._session is not None:
-            with contextlib.suppress(Exception):
-                await self._session.close()
-            self._session = None
+        for session in (self._session, self._robots_session):
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    await session.close()
+        self._session = self._robots_session = None
 
 
 def _linux_descendant_pids(root_pid: int) -> set[int]:
@@ -1683,7 +1743,8 @@ class PlaywrightBackend(FetchBackend):
             if policy is not None and _browser_request_denied(target, policy):
                 return "Fetch.failRequest", {**params, "errorReason": "BlockedByClient"}
             chain, send, cookies = entry
-            allowed_cookies = [cookie for cookie in cookies if cookie.domain or chain.custom_allowed]
+            domainless = chain.custom_allowed and _domainless_cookies_reach(self.config, target)
+            allowed_cookies = [cookie for cookie in cookies if cookie.domain or domainless]
             cookie_header = build_scoped_cookie_header(allowed_cookies, target)
             if send or cookie_header:
                 replaced = {name.lower() for name in send} - {"cookie"}

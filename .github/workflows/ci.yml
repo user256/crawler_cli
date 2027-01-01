@@ -275,7 +275,7 @@ jobs:
         run: >-
           pytest -x -q --tb=short --run-playwright-smoke
           -m playwright_smoke
-          tests/test_playwright_smoke.py tests/contract/test_security_proofs.py
+          tests/test_playwright_smoke.py tests/contract/test_security_proofs.py tests/test_robots_credentials_and_scope.py
 
   lint:
     name: "Lint & typecheck"

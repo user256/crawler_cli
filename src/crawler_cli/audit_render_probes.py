@@ -14,7 +14,6 @@ measurements, which the answerers count as untested.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -23,9 +22,7 @@ from typing import Any
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from .audit_observations import collection
-from .auth import AuthConfig
 from .backends import (
-    AiohttpBackend,
     _CREDENTIAL_HEADERS,
     _browser_auth_headers,
     _merge_cookie_header,
@@ -34,7 +31,6 @@ from .backends import (
     _request_headers,
     _without_headers,
 )
-from .config import CrawlConfig
 from .destination_policy import DestinationPolicy
 from .destination_proxy import CHECK_URL, PRIME_URL, USERNAME, DestinationProxy
 from .audit_probes import (
@@ -441,24 +437,6 @@ def select_render_pages(
     return selected, eligible
 
 
-def _robots_config(config: CrawlConfig) -> CrawlConfig:
-    """*config* for the render probes' robots.txt fetches: no credentials, only any User-Agent."""
-
-    def agent(headers: Mapping[str, str]) -> dict[str, str]:
-        return {name: value for name, value in headers.items() if name.lower() == "user-agent"}
-
-    auth = config.auth
-    scoped = agent(auth.custom_headers) if auth else {}
-    return dataclasses.replace(
-        config,
-        backend="aiohttp",
-        request_headers=agent(config.request_headers),
-        cookies={},
-        scoped_cookies=[],
-        auth=AuthConfig(custom_headers=scoped, domain=auth.domain) if auth and scoped else None,
-    )
-
-
 async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | None, Any]:
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
     probe.first_url, probe.chain = url, _RedirectChain(url)
@@ -514,8 +492,6 @@ async def collect_render_observations(
     config = engine.config
     if config.proxy or config.proxies or config.obscura_enabled or config.playwright_cdp_endpoint:
         raise ProbeInputError("render probes use their own guarding proxy and cannot run behind another one")
-    # Without this, an unpinned robots.txt fetch carries the browser's credentials.
-    engine._document_backend = AiohttpBackend(_robots_config(config))
     try:
         await probe.start(config)
         return await _collect_renders(engine, probe, pages, eligible_count=eligible_count, max_pages=max_pages)

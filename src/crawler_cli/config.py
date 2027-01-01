@@ -393,6 +393,12 @@ class CrawlConfig:
     this single predicate, and the engine calls it again at the redirect
     boundary. Nothing else re-derives origin or path scope."""
 
+    cookie_sites: set[str] | None = None
+    """Registrable domains (or hosts) that cookies without a domain may be sent to.
+
+    ``None`` leaves them unlimited, for direct backend use; the engine sets it
+    from the first seeds it is given."""
+
     def __post_init__(self) -> None:
         # Every configured header enters here, so each name is held once.
         self.request_headers = _unique_headers(self.request_headers)
