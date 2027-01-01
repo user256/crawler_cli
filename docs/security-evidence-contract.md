@@ -101,6 +101,20 @@ messages, positional and structured arguments, structured extras, and
 exception tracebacks attached to a record. Error messages for missing
 credentials name the source field or environment variable, never the value.
 
+The `crawler-cli` command applies this to its whole process: every log record,
+uncaught tracebacks, and anything printed to stdout or stderr. The run's own
+secrets (configured headers, cookies, basic and bearer credentials, and proxy
+and database passwords, from flags, files or the environment) are registered
+and removed wherever they appear. The limits are:
+
+- a secret shorter than eight characters is not registered, so it is removed
+  only where its name or position gives it away (a URL's user info, an
+  `Authorization` value, `password=...`);
+- stdout carries report data, so only registered secrets are removed from it;
+- output written directly by a browser or other child process is not filtered;
+- importing `crawler_cli` changes nothing. A library caller installs
+  `install_log_redaction` and registers its own secrets.
+
 **Connection strings and proxies.** Database DSNs and proxy URLs are rendered
 without credentials everywhere, via `sanitize_dsn` and `sanitize_proxy_url`.
 

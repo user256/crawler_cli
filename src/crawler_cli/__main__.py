@@ -86,7 +86,16 @@ from .accept_language_audit import (
 from .exit_codes import EXIT_FAILURE, EXIT_FINDINGS, EXIT_SUCCESS, EXIT_VALIDATION, resolve_crawl_exit_code
 from .intent_signature import DEFAULT_THIN_SIGNATURE_WORDS
 from .persistence import AsyncpgStore, MemoryStore, database_name_from_dsn
-from .redaction import CorrelationDigest, SECRETS, project_url, scrub_text
+from .cli_secrets import register_cookie, register_header, register_proxy, register_run_secrets, register_url_secrets
+from .redaction import (
+    CorrelationDigest,
+    REDACTED,
+    SECRETS,
+    project_url,
+    redact_traceback,
+    redacted_process_output,
+    scrub_text,
+)
 from .remap import Remap
 from .response_headers import ResponseHeaders
 from .reports import TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports, mark_heading_wrapping_links
@@ -136,12 +145,12 @@ def _build_dsn(args: argparse.Namespace) -> str:
     # exception message, or a saved artifact. Use ``sanitize_dsn`` whenever a
     # DSN has to be displayed.
     if getattr(args, "postgres_dsn", None):
-        _register_dsn_secret(args.postgres_dsn)
+        register_url_secrets(args.postgres_dsn, label="postgres-password")
         return args.postgres_dsn
     for prefix in ("CRAWLER_CLI", "PostgreSQLCrawler"):
         dsn = os.environ.get(f"{prefix}_POSTGRES_DSN")
         if dsn:
-            _register_dsn_secret(dsn)
+            register_url_secrets(dsn, label="postgres-password")
             return dsn
     host = args.postgres_host or _env_or_default("CRAWLER_CLI", "POSTGRES_HOST", "localhost")
     port = args.postgres_port or _env_or_default("CRAWLER_CLI", "POSTGRES_PORT", "5432")
@@ -153,23 +162,6 @@ def _build_dsn(args: argparse.Namespace) -> str:
     safe_password = _urlquote(password, safe="")
     SECRETS.register(password, label="postgres-password")
     return f"postgresql://{safe_user}:{safe_password}@{host}:{port}/{dbname}"
-
-
-def _register_dsn_secret(dsn: str) -> None:
-    """Register the password embedded in a DSN as a literal secret (ticket 153)."""
-    from urllib.parse import unquote, urlsplit
-
-    try:
-        netloc = urlsplit(dsn).netloc
-    except ValueError:
-        return
-    if "@" not in netloc:
-        return
-    userinfo = netloc.rsplit("@", 1)[0]
-    _user, separator, password = userinfo.partition(":")
-    if separator and password:
-        SECRETS.register(unquote(password), label="postgres-password")
-        SECRETS.register(password, label="postgres-password")
 
 
 _STORE_ENV_PREFIXES = ("CRAWLER_CLI", "PostgreSQLCrawler")
@@ -223,7 +215,9 @@ def _resolve_secret_sources(*, value: str, env_var: str, file_path: str, label: 
     if file_path:
         path = Path(file_path)
         try:
-            return path.read_text(encoding="utf-8").rstrip("\r\n")
+            secret = path.read_text(encoding="utf-8").rstrip("\r\n")
+            SECRETS.register(secret, label=label)
+            return secret
         except OSError as exc:
             raise ValueError(f"Unable to read --{label}-file {file_path!r}: {exc}") from exc
     return value
@@ -245,6 +239,8 @@ def _parse_header_line(line: str, *, source: str) -> tuple[str, str]:
     name, sep, value = line.partition(":")
     name = name.strip()
     value = value.strip()
+    # Registered before validation: the error below quotes the line.
+    register_header(name, value) if sep else SECRETS.register(line, label="request-header")
     if not sep or not name:
         raise ValueError(f"{source}: expected 'Name: Value', got {line!r}")
     if any(ch.isspace() for ch in name) or "\n" in value or "\r" in value:
@@ -346,8 +342,6 @@ def _build_auth(args: argparse.Namespace) -> AuthConfig | None:
             return None
     if not auth_type and (username or token):
         auth_type = "basic" if username else "bearer"
-    for value in custom_headers.values():
-        SECRETS.register(value, label="request-header")
     # Ticket 153: register the literal credential values so every scrubber can
     # remove them verbatim from logs, exceptions and artifacts. The registry is
     # in-memory only and never renders the values it holds.
@@ -712,6 +706,8 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
         else:
             # CLI --cookie pairs override file values on name collision.
             cookies.update(parse_cookie_pairs(args.cookies))
+    for value in [*cookies.values(), *(cookie.value for cookie in scoped_cookies)]:
+        register_cookie(value)
 
     # Proxy pool (ticket 045): one URL per line, blanks and #comments skipped.
     proxies: list[str] = []
@@ -720,6 +716,7 @@ def _build_config(args: argparse.Namespace) -> CrawlConfig:
             line = line.strip()
             if line and not line.startswith("#"):
                 proxies.append(line)
+                register_proxy(line)
 
     # Resolve proxy mode (ticket 072): explicit flag wins; otherwise default to
     # gateway when only a single --proxy is given (no list), else list.
@@ -5794,10 +5791,25 @@ async def _dispatch(args: argparse.Namespace) -> int:
     return 2
 
 
+def _without_values(unknown: list[str]) -> list[str]:
+    """Rejected arguments without flag values: a mistyped flag may carry a secret."""
+    shown: list[str] = []
+    for token in unknown:
+        if token.startswith("-"):
+            flag, separator, _value = token.partition("=")
+            shown.append(f"{flag}={REDACTED}" if separator else flag)
+        else:
+            follows_flag = bool(shown) and shown[-1].startswith("-") and "=" not in shown[-1]
+            shown.append(REDACTED if follows_flag else token)
+    return shown
+
+
 def main() -> None:
     argv = _normalize_argv(sys.argv[1:])
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(_without_values(unknown))}")
     if args.command in {None, "crawl"} and not getattr(args, "command", None):
         args.command = "crawl"
 
@@ -5809,19 +5821,23 @@ def main() -> None:
         level = logging.WARNING
     else:
         level = logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-    )
-
-    try:
-        sys.exit(asyncio.run(_dispatch(args)))
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(EXIT_VALIDATION)
-    except KeyboardInterrupt:
-        sys.exit(130)
+    with redacted_process_output():
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        )
+        register_run_secrets(args, os.environ)
+        try:
+            sys.exit(asyncio.run(_dispatch(args)))
+        except ValueError as exc:
+            print(f"Error: {scrub_text(str(exc))}", file=sys.stderr)
+            sys.exit(EXIT_VALIDATION)
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except Exception as exc:  # noqa: BLE001 - the traceback must be scrubbed
+            sys.stderr.write(redact_traceback(exc))
+            sys.exit(1)
 
 
 if __name__ == "__main__":
