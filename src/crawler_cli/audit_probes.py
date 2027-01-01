@@ -36,6 +36,7 @@ from .destination_policy import (
 from .extract import extract_links, extract_page_data
 from .redaction import redact_url_without_digest
 from .technical_audit_evidence import _profile_value
+from .url_credentials import CredentialsInURLError, has_userinfo
 
 MAX_HOSTS = 25
 MAX_UTILITY_PATHS = 100
@@ -356,6 +357,9 @@ def load_utility_policy(path: str | Path) -> list[tuple[str, str, str | None]]:
         for value in values:
             item = value if isinstance(value, dict) else {"path": value}
             target, marker = item.get("path"), item.get("protected_content_marker")
+            # Before the errors below, which quote the entry.
+            if isinstance(target, str) and has_userinfo(target):
+                raise CredentialsInURLError(f"utility path policy {path_class!r} entry {len(entries) + 1}")
             if not isinstance(target, str) or not target.startswith(("/", "http://", "https://")):
                 raise ProbeInputError(f"utility path entries need a /path or an absolute URL, got {value!r}")
             if marker is not None and (not isinstance(marker, str) or not marker):

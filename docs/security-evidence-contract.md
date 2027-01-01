@@ -101,6 +101,41 @@ messages, positional and structured arguments, structured extras, and
 exception tracebacks attached to a record. Error messages for missing
 credentials name the source field or environment variable, never the value.
 
+The `crawler-cli` command covers its logs, tracebacks and error messages:
+every log record, uncaught exceptions (including those in threads and unretrieved
+asyncio tasks), Python warnings, the command's own messages on stderr, and the
+status messages on stdout that quote an exception or a URL. Argument errors never
+repeat a value that was typed. Unknown arguments are only counted, with the
+closest option the command defines as a suggestion. The run's own secrets (configured
+headers, cookies, basic and bearer credentials, and proxy and database passwords,
+from flags, files or the environment) are registered and removed from all of
+these. The limits are:
+
+- **report output is not altered.** Data written to stdout or to files (JSON,
+  CSV, JSONL, HTML, sitemaps) follows the rules for that artifact, not these, and
+  may contain whatever the crawl recorded, including userinfo in a URL that the
+  site itself published;
+- a secret shorter than eight characters is not registered, so it is removed
+  only where its name or position gives it away (a URL's user info, an
+  `Authorization` value, `password=...`);
+- ordinary request headers such as `User-Agent` and `Accept-Language` are not
+  treated as secrets;
+- output written directly by a browser or other child process is not filtered;
+- importing `crawler_cli` changes nothing. A library caller installs
+  `install_log_redaction` and registers its own secrets.
+
+**Credentials in site URLs.** A URL supplied by the operator with a user name
+or password (`https://user:password@host/`) is refused before anything is
+logged, stored or requested: seeds, URL lists, mapping CSVs and command-line
+URL options (including the host in `--robots-txt` and `--ua`, and a `--replace`
+side written as a URL) exit with code 2, and `crawl_open`, `crawl_list` and `crawl_many`
+raise `ValueError`. A run started by an earlier version with such a seed cannot
+be resumed or reused. Use `--auth-type basic` with `--auth-username` and
+`--auth-password-env`. URLs discovered on a site and third-party exports given
+to `reconcile-sources` or `import-backlinks` are not refused, proxy URLs and
+database DSNs are unaffected, and `web.archive.org` is sent only a host and
+port.
+
 **Connection strings and proxies.** Database DSNs and proxy URLs are rendered
 without credentials everywhere, via `sanitize_dsn` and `sanitize_proxy_url`.
 

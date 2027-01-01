@@ -4,9 +4,20 @@ import csv
 from itertools import chain
 from pathlib import Path
 
+from .url_credentials import CredentialsInURLError, has_userinfo
 
-def load_urls_from_csv(path: str | Path, *, column: str = "url") -> list[str]:
-    """Load crawl URLs from a CSV file or plain newline-delimited list."""
+
+def _refuse(url: str, path: Path, row: int, refuse: bool) -> None:
+    if refuse and has_userinfo(url):
+        raise CredentialsInURLError(f"{path} line {row}")
+
+
+def load_urls_from_csv(path: str | Path, *, column: str = "url", refuse_credentials: bool = False) -> list[str]:
+    """Load crawl URLs from a CSV file or plain newline-delimited list.
+
+    ``refuse_credentials`` rejects the whole file if a URL has userinfo; set it
+    for a list of URLs to request, not for exports of a site's own URLs.
+    """
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"CSV file not found: {file_path}")
@@ -23,6 +34,7 @@ def load_urls_from_csv(path: str | Path, *, column: str = "url") -> list[str]:
         column_index = headers.index(column)
         for row in reader:
             value = (row[column_index] if len(row) > column_index else "").strip()
+            _refuse(value, file_path, reader.line_num, refuse_credentials)
             if value:
                 urls.append(value)
         return urls
@@ -30,12 +42,13 @@ def load_urls_from_csv(path: str | Path, *, column: str = "url") -> list[str]:
     for row in chain((first_row,), reader):
         value = ",".join(row).strip()
         if value and not value.startswith("#"):
+            _refuse(value, file_path, reader.line_num, refuse_credentials)
             urls.append(value)
     return urls
 
 
 def load_labelled_urls_from_csv(
-    path: str | Path, *, column: str = "url", label_column: str = "template"
+    path: str | Path, *, column: str = "url", label_column: str = "template", refuse_credentials: bool = False
 ) -> list[tuple[str, str | None]]:
     """Load crawl URLs with an optional operator-supplied template label.
 
@@ -55,13 +68,16 @@ def load_labelled_urls_from_csv(
     first_row = next(reader, [])
     headers = [header.strip() for header in first_row]
     if column not in headers or label_column not in headers:
-        return [(url, None) for url in load_urls_from_csv(file_path, column=column)]
+        return [
+            (url, None) for url in load_urls_from_csv(file_path, column=column, refuse_credentials=refuse_credentials)
+        ]
 
     url_index = headers.index(column)
     label_index = headers.index(label_column)
     labelled: list[tuple[str, str | None]] = []
     for row in reader:
         url = (row[url_index] if len(row) > url_index else "").strip()
+        _refuse(url, file_path, reader.line_num, refuse_credentials)
         if not url:
             continue
         label = (row[label_index] if len(row) > label_index else "").strip()

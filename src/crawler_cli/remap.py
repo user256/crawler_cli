@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .url_arguments import split_pair
+
 from .hashing import (
     normalize_html_for_hashing,
     sha256_of_normalized,
@@ -42,7 +44,7 @@ class Remap:
         for spec in specs or []:
             if "=" not in spec:
                 raise ValueError(f"Invalid --replace spec (expected FROM=TO): {spec!r}")
-            frm, to = spec.split("=", 1)
+            frm, _, to = split_pair(spec)
             if not frm:
                 raise ValueError(f"Invalid --replace spec (empty FROM): {spec!r}")
             replacements.append((frm, to))

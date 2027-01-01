@@ -24,6 +24,7 @@ from urllib.parse import urlsplit, urlunsplit
 from .comparison import DEFAULT_SIMHASH_THRESHOLD, content_comparison
 from .models import CrawlResult
 from .remap import Remap
+from .url_credentials import CredentialsInURLError, has_userinfo
 
 # Redirect verdicts (ticket 122). Ordered by the precedence applied below.
 REDIRECT_OK = "redirect_ok"
@@ -172,9 +173,13 @@ def load_url_pairs(
     seen: set[str] = set()
     skipped = 0
     reasons: list[str] = []
-    for line_no, row in enumerate(reader, start=2):
+    for row in reader:
+        line_no = reader.line_num  # the physical line, counting blank ones
         source = (row.get(source_column) or "").strip()
         target = (row.get(target_column) or "").strip()
+        # Before the skip reasons below, which quote the source URL.
+        if has_userinfo(source) or has_userinfo(target):
+            raise CredentialsInURLError(f"{file_path} line {line_no}")
         if not source:
             skipped += 1
             reasons.append(f"line {line_no}: empty source")

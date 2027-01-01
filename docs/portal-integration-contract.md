@@ -135,8 +135,8 @@ Proven upstream (aiohttp + curl_cffi backends):
 - **Guarded linked-JavaScript discovery**: `--portal-url-policy` does not cover
   subresource requests, so `--discover-js-urls` scans inline JavaScript only in
   guarded runs. The portal must not assume linked-bundle evidence is complete.
-- **URL-embedded credentials** (`https://user:pass@host/`) are not scrubbed
-  from logs/artifacts; the portal must not construct such URLs.
+- **URL-embedded credentials** (`https://user:pass@host/`) are refused with exit
+  code 2; the portal must pass credentials through the `--auth-*` options.
 
 ## Portal HTTP policy hook (0.2.2)
 

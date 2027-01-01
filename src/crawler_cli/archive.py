@@ -13,6 +13,7 @@ from ipaddress import ip_network
 from .backends import _GuardedResolver, _override_headers
 from .config import CrawlConfig
 from .destination_policy import DestinationPolicy
+from .url_credentials import host_and_port
 
 
 @dataclass(slots=True)
@@ -209,8 +210,8 @@ async def discover_historical_urls(
     force_https: bool = False,
     force_www: bool = False,
 ) -> list[str]:
-    netloc = urlparse(domain_or_url).netloc or domain_or_url
-    query_domain = netloc.lower().strip()
+    # archive.org is a third party: only the host and port, never userinfo.
+    query_domain = host_and_port(domain_or_url)
     if not query_domain:
         return []
     # archive.org is a third party: of the crawled site's headers it gets only User-Agent.
@@ -264,6 +265,7 @@ async def audit_archive_urls(
     from .persistence import AsyncpgStore
 
     assert isinstance(store, AsyncpgStore)
+    domain = host_and_port(domain)  # also names the output files
     archive_urls = await discover_historical_urls(
         domain,
         config,
