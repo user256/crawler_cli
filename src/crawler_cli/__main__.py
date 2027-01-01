@@ -1249,7 +1249,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         help="curl_cffi only: browser TLS/HTTP fingerprint to present (e.g. chrome, safari, "
         "firefox). Pass 'none' to disable. For authorised measurement of how a CDN or origin "
         "treats a browser-like client; not a bypass kit. When set, the User-Agent is not "
-        "overridden unless --custom-ua is also given.",
+        "overridden unless --custom-ua is also given, and robots.txt is matched against the "
+        "'*' group only; --custom-ua sets the token.",
     )
     parser.add_argument(
         "--custom-ua",
@@ -1726,8 +1727,9 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="'Name: Value'",
         help="Extra request header to send on requests to the primary seed host (repeatable). "
-        "Not sent to robots.txt or to requests addressed to other hosts; like --custom-ua, it is "
-        "carried across a redirect hop by the HTTP client. Use for pre-issued crawler credentials "
+        "Not sent to robots.txt or to requests addressed to other hosts; a redirect keeps it only "
+        "within the registrable domain first requested and never from https to http (User-Agent "
+        "is always kept). Use for pre-issued crawler credentials "
         "such as Shopify Web Bot Auth Signature, Signature-Input and Signature-Agent headers.",
     )
     auth.add_argument(
@@ -5217,7 +5219,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         metavar="TARGET",
         help="curl_cffi only: browser TLS/HTTP fingerprint for probes (e.g. firefox). Implies "
-        "--http-backend curl_cffi. Pass a matching --custom-ua: Cloudflare blocks a mismatched one.",
+        "--http-backend curl_cffi. Pass a matching --custom-ua: Cloudflare blocks a mismatched one. "
+        "Without it robots.txt is matched against the '*' group only; --custom-ua sets the token.",
     )
     probe_transport.add_argument(
         "--custom-ua",
