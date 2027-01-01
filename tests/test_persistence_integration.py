@@ -2405,16 +2405,18 @@ async def test_indexability_report_counts_each_final_document_once(store):
     site = "https://e.test"
     html = "<html><body>ok</body></html>"
     await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
-    for requested, final, status in (
-        ("new", "new", 200),
-        ("old", "new", 200),
-        ("failed", "failed", 304),
-        ("to-failed", "failed", 200),
-        ("also-to-failed", "failed", 200),
-        ("broken", "broken", 500),
-        ("to-broken", "broken", 200),
-        ("one-of-two", "unstored", 200),
-        ("two-of-two", "unstored", 200),
+    # In order: a redirect that carried content also writes the final URL's
+    # snapshot, which a later direct fetch of that URL overwrites.
+    for requested, final, status, extracted in (
+        ("new", "new", 200, True),
+        ("old", "new", 200, True),
+        ("to-failed", "failed", 200, True),
+        ("also-to-failed", "failed", 200, True),
+        ("failed", "failed", 304, False),
+        ("to-broken", "broken", 200, True),
+        ("broken", "broken", 500, False),
+        ("one-of-two", "unstored", 200, False),
+        ("two-of-two", "unstored", 200, False),
     ):
         await store.persist(
             CrawlResult(
@@ -2424,7 +2426,7 @@ async def test_indexability_report_counts_each_final_document_once(store):
                 headers={"content-type": "text/html"},
                 content_type="text/html",
                 fetch_backend="test",
-                extracted=extract_page_data(html, f"{site}/{final}", {}),
+                extracted=extract_page_data(html, f"{site}/{final}", {}) if extracted else None,
                 raw_html=html,
             )
         )
