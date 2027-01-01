@@ -547,3 +547,25 @@ def test_segmentation_counts_come_from_the_content_type_population():
     check = _segmentation(audit)
     assert (check["eligible_count"], check["tested_count"], check["excluded_count"]) == (3, 2, 1)
     assert (check["denominator"], check["row_count"], check["coverage_state"]) == (2, 0, "partial")
+
+
+def test_header_html_parity_takes_findings_from_the_eligible_population():
+    """/old redirects to /new: the stored HTML of both is the one document."""
+    page = {"content_extracted": True, "directive_evidence": CLEAN, "html_stored": True}
+    audit = build_technical_audit(
+        crawl_run_id="run-1",
+        reports={
+            "indexability": [
+                {**page, "url": "https://e.test/old", "needs_extraction": False},
+                {**page, "url": "https://e.test/new", "needs_extraction": True},
+            ],
+            "stored-html": [
+                {"url": f"https://e.test/{path}", "kind": "html-header-canonical-mismatch"} for path in ("old", "new")
+            ],
+        },
+        run_context={"completion_state": "complete", "parsed_html_count": 1, "stored_html_count": 2},
+    )
+    answer, _tickets = _parity(audit)
+
+    assert [row["url"] for row in answer["rows"]] == ["https://e.test/new"]
+    assert answer["coverage"] == _coverage(1, 1, 1)

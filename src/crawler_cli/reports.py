@@ -43,44 +43,47 @@ HTML_RESPONSE_SQL = (
     "NOT EXISTS (SELECT 1 FROM jsonb_each_text(COALESCE(s.headers_json, '{}'::jsonb)) header "
     "WHERE lower(header.key) = 'content-type' AND header.value !~* 'html')"
 )
-# Whether a snapshot is a served HTML document that needs parsing, by response
-# content type.  Same definition as the crawl-coverage counts of ticket 430.
-EXTRACTION_ELIGIBLE_JOINS = """
-    CROSS JOIN LATERAL (
-        SELECT lower(btrim(split_part(COALESCE((
-                   SELECT h.value FROM jsonb_each_text(
-                       CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
-                   ) h WHERE lower(h.key) = 'content-type' LIMIT 1
-               ), ''), ';', 1))) AS media_type,
-               EXISTS (
-                   SELECT 1 FROM jsonb_each_text(
-                       CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
-                   ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
-               ) AS declared_empty
-    ) served
-    -- Redirect hops are judged on the response they led to; an unlabelled body
-    -- may be HTML unless its status is an answer in itself.
-    CROSS JOIN LATERAL (
-        SELECT (
-            COALESCE(s.final_status_code, 0) >= 200
-            AND s.final_status_code NOT IN (204, 205, 304)
-            AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
-            AND NOT (
-                COALESCE(s.final_url_id, s.url_id) <> s.url_id
-                AND EXISTS (
-                    SELECT 1 FROM page_run_snapshots t
-                    WHERE t.run_id = s.run_id AND t.url_id = s.final_url_id
-                )
-            )
-            AND (
-                served.media_type IN ('text/html', 'application/xhtml+xml')
-                OR (
-                    served.media_type = '' AND NOT served.declared_empty
-                    AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
-                )
-            )
-        ) AS needs_extraction
-    ) parse
+# Which snapshots of run $1 are HTML documents that need parsing, by response
+# content type (the definition of ticket 430's crawl-coverage counts).  Join on
+# url_id.  Each final document counts once: its own snapshot when that holds a
+# 2xx HTML response, else a redirected row that does.
+EXTRACTION_ELIGIBILITY_SQL = """
+    SELECT url_id,
+           html AND ROW_NUMBER() OVER (
+               PARTITION BY document_id
+               ORDER BY html DESC, successful DESC, (url_id = document_id) DESC, url_id
+           ) = 1 AS needs_extraction
+    FROM (
+        SELECT s.url_id, COALESCE(s.final_url_id, s.url_id) AS document_id, response.html,
+               response.html AND s.final_status_code BETWEEN 200 AND 299 AS successful
+        FROM page_run_snapshots s
+        CROSS JOIN LATERAL (
+            SELECT lower(btrim(split_part(COALESCE((
+                       SELECT h.value FROM jsonb_each_text(
+                           CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
+                       ) h WHERE lower(h.key) = 'content-type' LIMIT 1
+                   ), ''), ';', 1))) AS media_type,
+                   EXISTS (
+                       SELECT 1 FROM jsonb_each_text(
+                           CASE WHEN jsonb_typeof(s.headers_json) = 'object' THEN s.headers_json ELSE '{}'::jsonb END
+                       ) h WHERE lower(h.key) = 'content-length' AND btrim(h.value) = '0'
+                   ) AS declared_empty
+        ) served
+        -- An unlabelled body may be HTML unless its status is an answer in itself.
+        CROSS JOIN LATERAL (
+            SELECT COALESCE(s.final_status_code, 0) >= 200
+                   AND s.final_status_code NOT IN (204, 205, 304)
+                   AND COALESCE(s.final_status_code, 0) NOT BETWEEN 300 AND 399
+                   AND (
+                       served.media_type IN ('text/html', 'application/xhtml+xml')
+                       OR (
+                           served.media_type = '' AND NOT served.declared_empty
+                           AND COALESCE(s.final_status_code, 0) NOT IN (401, 403, 404, 410)
+                       )
+                   ) AS html
+        ) response
+        WHERE s.run_id = $1
+    ) candidate
 """
 # The snapshot is the page itself, not a redirect to another URL.
 NOT_REDIRECTED_SQL = "(s.final_url_id IS NULL OR s.final_url_id = s.url_id)"
@@ -812,7 +815,7 @@ class CrawlReports:
                    {evidence_field} AS directive_evidence,
                    parse.needs_extraction, s.html_compressed IS NOT NULL AS html_stored
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
-            {EXTRACTION_ELIGIBLE_JOINS}
+            JOIN ({EXTRACTION_ELIGIBILITY_SQL}) parse ON parse.url_id = s.url_id
             WHERE s.run_id = $1
               -- Indexability is a page question: leave images and other
               -- non-HTML responses out (B5).

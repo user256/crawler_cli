@@ -603,3 +603,14 @@ async def test_browser_rebuilds_a_path_scoped_cookie_for_each_hop(redirect_site)
 
     assert seen["127.0.0.1", "/old"]["cookie"] == "p=1"
     assert seen["127.0.0.1", "/dir/new"]["cookie"] == "hop=1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["", "127.0.0.1"], ids=["cli-cookie", "domain-cookie"])
+async def test_browser_configured_cookie_wins_over_the_sites_set_cookie(redirect_site, domain):
+    base, seen = redirect_site
+    # The server answers /old with Set-Cookie: hop=1.
+    await _browser_fetch(f"{base}/old", scoped_cookies=[Cookie(name="hop", value="secret", domain=domain)])
+
+    assert seen["127.0.0.1", "/old"]["cookie"] == "hop=secret"
+    assert seen["127.0.0.1", "/dir/new"]["cookie"] == "hop=secret"

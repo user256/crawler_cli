@@ -969,8 +969,16 @@ def _record_parity_coverage(
         tested_count=tested,
         excluded_count=len(eligible_rows) - tested,
     )
+    # Header/HTML findings come from the same population as their coverage.
+    eligible_urls = {row.get("url") for row in eligible_rows}
+    canonical = by_id["canonical-declarations"]
+    canonical["parity_evidence"] = [
+        row
+        for row in cast("list[dict[str, object]]", canonical["evidence"])
+        if row.get("kind") == "html-header-canonical-mismatch" and row.get("url") in eligible_urls
+    ]
     if all("html_stored" in row for row in eligible_rows):
-        by_id["canonical-declarations"].update(
+        canonical.update(
             parity_checked_count=sum(row["html_stored"] is True for row in eligible_rows),
             parity_eligible_count=len(eligible_rows),
         )

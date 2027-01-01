@@ -358,3 +358,38 @@ async def test_path_scoped_cookie_does_not_follow_a_redirect_out_of_its_path(bac
         await backend.close()
         await runner.cleanup()
     assert seen == {"/private": "p=1", "/public": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+@pytest.mark.parametrize("domain", ["", "localhost"], ids=["cli-cookie", "domain-cookie"])
+async def test_configured_cookie_wins_over_the_sites_set_cookie(backend_name, domain):
+    seen: list[str] = []
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        seen[:] = request.headers.getall("Cookie", [])
+        if request.path == "/set":
+            response = web.HTTPFound("/next")
+            response.set_cookie("session", "expired")
+            response.set_cookie("other", "1")
+            raise response
+        return web.Response(text="ok", content_type="text/html")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    # A named host: aiohttp stores no cookies for an IP address.
+    base = f"http://localhost:{runner.addresses[0][1]}"
+    config = _cli_config(base, "--http-backend", backend_name)
+    config.scoped_cookies = [Cookie(name="session", value="secret", domain=domain)]
+    backend = (AiohttpBackend if backend_name == "aiohttp" else CurlCffiBackend)(config)
+    try:
+        for path in ("/set", "/later"):
+            await backend.fetch(base + path)
+            pairs = [pair.strip() for header in seen for pair in header.split(";")]
+            assert sorted(pairs) == ["other=1", "session=secret"], path
+    finally:
+        await backend.close()
+        await runner.cleanup()

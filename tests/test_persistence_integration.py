@@ -2396,3 +2396,43 @@ async def test_indexability_report_marks_which_responses_need_parsing(store):
         "https://e.test/unchanged": False,
     }
     assert rows["https://e.test/page"]["html_stored"] is True
+
+
+@pytest.mark.asyncio
+async def test_indexability_report_counts_each_final_document_once(store):
+    """A redirect to a failed snapshot stays eligible; one to a 2xx HTML snapshot does not."""
+    run_id = "eligibility-redirect-run"
+    site = "https://e.test"
+    html = "<html><body>ok</body></html>"
+    await store.create_crawl_run(run_id, seed_urls=[], config_hash="eligibility", config={})
+    for requested, final, status in (
+        ("new", "new", 200),
+        ("old", "new", 200),
+        ("failed", "failed", 304),
+        ("to-failed", "failed", 200),
+        ("also-to-failed", "failed", 200),
+        ("broken", "broken", 500),
+        ("to-broken", "broken", 200),
+        ("one-of-two", "unstored", 200),
+        ("two-of-two", "unstored", 200),
+    ):
+        await store.persist(
+            CrawlResult(
+                requested_url=f"{site}/{requested}",
+                final_url=f"{site}/{final}",
+                status=status,
+                headers={"content-type": "text/html"},
+                content_type="text/html",
+                fetch_backend="test",
+                extracted=extract_page_data(html, f"{site}/{final}", {}),
+                raw_html=html,
+            )
+        )
+
+    rows = await CrawlReports(store, run_id=run_id).indexability_reasons()
+    eligible = {row["url"].removeprefix(f"{site}/") for row in rows if row["needs_extraction"]}
+    assert len(eligible) == 4
+    assert "new" in eligible and "old" not in eligible
+    assert "failed" not in eligible and len(eligible & {"to-failed", "also-to-failed"}) == 1
+    assert "broken" not in eligible and "to-broken" in eligible
+    assert len(eligible & {"one-of-two", "two-of-two"}) == 1

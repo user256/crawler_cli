@@ -485,13 +485,7 @@ def _header_html_parity(audit: Json, question: Json, profile: Json | None) -> Ev
     # This question is header versus HTML; contradictions within one channel
     # stay in the segmentation check.
     robots_rows = _cross_channel_rows(robots.get("evidence") or [])
-    canonical_rows = _distinct_by_url(
-        [
-            dict(row)
-            for row in canonical.get("evidence") or []
-            if str(row.get("kind", "")) == "html-header-canonical-mismatch"
-        ]
-    )
+    canonical_rows = _distinct_by_url([dict(row) for row in canonical.get("parity_evidence") or []])
     rows = _merge_by_url(robots_rows, canonical_rows)
     # The two comparisons cover different pages, so there is no combined share.
     coverage_text = f"{robots_parity_coverage(robots)}; {canonical_parity_coverage(canonical)}."

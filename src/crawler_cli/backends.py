@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from contextvars import ContextVar
 import ipaddress
 from ipaddress import ip_address, ip_network
 import json
@@ -20,7 +21,7 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 import brotli
-from curl_cffi.requests import AsyncSession
+from curl_cffi.requests import AsyncSession, Cookies
 
 from .config import CrawlConfig
 from .budget import BudgetReservation, RunBudget, RunBudgetExhausted
@@ -389,11 +390,27 @@ def _cookie_header(config: CrawlConfig, url: str, chain: _RedirectChain | None) 
     return build_scoped_cookie_header([cookie for cookie in _all_cookies(config) if cookie.domain or follow], url)
 
 
-def _merge_cookie_header(jar: str, extra: str) -> str:
-    """Append the *extra* pairs whose names the browser's own *jar* header lacks."""
-    held = {pair.split("=", 1)[0].strip() for pair in jar.split(";")}
-    added = [pair.strip() for pair in extra.split(";") if pair.strip()]
-    return "; ".join(filter(None, [jar, *(pair for pair in added if pair.split("=", 1)[0] not in held)]))
+def _cookie_names(header: str) -> set[str]:
+    return {pair.split("=", 1)[0].strip() for pair in header.split(";") if pair.strip()}
+
+
+def _merge_cookie_header(jar: str, configured: str) -> str:
+    """One ``Cookie`` value: the *jar* pairs, with *configured* ones replacing same names."""
+    taken = _cookie_names(configured)
+    kept = [pair.strip() for pair in jar.split(";") if pair.strip() and pair.split("=", 1)[0].strip() not in taken]
+    return "; ".join(filter(None, [*kept, configured]))
+
+
+# Names the current curl request sends itself, so the session jar must not.
+_CONFIGURED_COOKIE_NAMES: ContextVar[frozenset[str]] = ContextVar("configured_cookie_names", default=frozenset())
+
+
+class _SessionCookies(Cookies):
+    """curl_cffi's session jar, minus the names configured for this request."""
+
+    def get_cookies_for_curl(self, request: Any) -> list[Any]:
+        taken = _CONFIGURED_COOKIE_NAMES.get()
+        return [morsel for morsel in super().get_cookies_for_curl(request) if morsel.name not in taken]
 
 
 def _request_headers(config: CrawlConfig, url: str, chain: _RedirectChain | None = None) -> dict[str, str]:
@@ -1023,7 +1040,10 @@ class AiohttpBackend(FetchBackend):
             if cookie:
                 request.headers["Cookie"] = cookie
             if self._session is not None:
-                request.update_cookies(self._session.cookie_jar.filter_cookies(request.url))
+                # A configured value wins over one the site set.
+                taken = _cookie_names(cookie)
+                stored = self._session.cookie_jar.filter_cookies(request.url)
+                request.update_cookies({name: morsel for name, morsel in stored.items() if name not in taken})
             return await handler(request)
 
         return {"middlewares": (scope,)}
@@ -1337,6 +1357,13 @@ class CurlCffiBackend(FetchBackend):
         get_kwargs: dict[str, object] = {}
         if request_proxy is not None:
             get_kwargs["proxy"] = request_proxy
+        # A configured value wins over one the site set: keep the jar's copy off
+        # this request, so the name is sent once.
+        jar = getattr(session, "cookies", None)
+        if isinstance(jar, Cookies) and not isinstance(jar, _SessionCookies):
+            session._cookies = _SessionCookies(jar.jar)
+        configured = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
+        names = _CONFIGURED_COOKIE_NAMES.set(frozenset(_cookie_names(configured)))
         try:
             response = await session.get(
                 url,
@@ -1350,6 +1377,8 @@ class CurlCffiBackend(FetchBackend):
         except Exception:
             self._report_proxy(request_proxy, ok=False)
             raise
+        finally:
+            _CONFIGURED_COOKIE_NAMES.reset(names)
         return response, request_proxy
 
     async def fetch(self, url: str) -> FetchResponse:
@@ -1527,15 +1556,17 @@ class PlaywrightBackend(FetchBackend):
         hop while the browser still navigates natively, so the final URL,
         document base and redirect evidence are the real ones. A Playwright
         route sees only the first request of a chain. Does nothing when there
-        is neither auth, a domainless cookie nor a configured header besides
+        is neither auth, a configured cookie nor a configured header besides
         User-Agent.
         """
         configured = _without_headers(dict(self.config.request_headers), {"user-agent"})
-        # Domainless cookies cannot live in the browser's jar: it scopes by
-        # host and would send them again whenever a chain came back.
-        domainless = _domainless_cookies(self.config)
+        # Cookies are written per request as well. A domainless one cannot live
+        # in the browser's jar, which would send it again whenever a chain came
+        # back; and the site's Set-Cookie would replace one that does.
+        configured_cookies = _all_cookies(self.config)
+        domain_cookies = [cookie for cookie in configured_cookies if cookie.domain]
         auth = self.config.auth if self.config.auth and self.config.auth.enabled else None
-        if not configured and not auth and not domainless:
+        if not configured and not auth and not configured_cookies:
             return
         auth_netloc, auth_headers = "", {}
         if auth:
@@ -1563,8 +1594,9 @@ class PlaywrightBackend(FetchBackend):
                 send = dict(configured) if crawled else {}
                 if auth and urlparse(target).netloc.lower() == auth_netloc:
                     _override_headers(send, auth_headers)
-                cookies = domainless if crawled else []
-                entry = (_RedirectChain(target), send, cookies) if send or cookies else None
+                cookies = configured_cookies if crawled else domain_cookies
+                wanted = send or (crawled and cookies) or any(cookie.matches(target) for cookie in cookies)
+                entry = (_RedirectChain(target), send, cookies) if wanted else None
             chains[event["requestId"]] = entry
             params: dict[str, Any] = {"requestId": event["requestId"]}
             # The guard's context route never sees a redirect hop; this does.
@@ -1589,8 +1621,8 @@ class PlaywrightBackend(FetchBackend):
                         extra.append(value)
                     else:
                         _override_headers(headers, {name: value})
-                if chain.custom_allowed:
-                    extra.append(build_scoped_cookie_header(cookies, target))
+                allowed_cookies = [cookie for cookie in cookies if cookie.domain or chain.custom_allowed]
+                extra.append(build_scoped_cookie_header(allowed_cookies, target))
                 # An overridden Cookie replaces the jar's, so keep what Chromium put there.
                 jar = next((value for name, value in headers.items() if name.lower() == "cookie"), "")
                 merged = _merge_cookie_header(jar, "; ".join(filter(None, extra)))
@@ -1686,7 +1718,7 @@ class PlaywrightBackend(FetchBackend):
         Playwright requires either a ``url`` or an explicit ``domain``+``path``.
         Cookies without a domain (the ``--cookie name=value`` form) are skipped
         here; ``_scope_browser_headers`` adds them to requests to the crawled
-        origin.
+        origin, and lets every configured value win over the jar's.
         """
         payload: list[dict[str, object]] = []
         for cookie in self.config.scoped_cookies:
