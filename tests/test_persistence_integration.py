@@ -2226,6 +2226,24 @@ async def test_list_crawl_persists_run_scoped_snapshots(store: AsyncpgStore) -> 
 
 
 @pytest.mark.asyncio
+async def test_indexability_report_returns_saved_directive_declarations(store: AsyncpgStore) -> None:
+    """Ticket 184: the audit decides conflicts from declarations, not the allow/deny booleans."""
+    url = "https://directives.example/"
+    pages = {url: "<html><head><meta name='robots' content='noindex'></head><body>a</body></html>"}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=False, respect_robots_txt=False, csv_urls=list(pages)),
+        store=store,
+    )
+    engine.backend = FakeBackend(pages)
+    await engine.crawl_open([], run_id="directive-run")
+    [row] = await CrawlReports(store, run_id="directive-run").indexability_reasons()
+    assert (row["html_meta_allows"], row["http_header_allows"]) == (False, True)
+    assert row["directive_evidence"] == [
+        {"channel": "html_meta", "user_agent": "*", "raw_value": "noindex", "directives": ["noindex"]}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_bare_host_seed_is_flagged_as_seed_in_orphans(store: AsyncpgStore) -> None:
     """QA P3: the run keeps ``https://host`` but the page is ``https://host/``; it is still the seed."""
     pages = {"https://seedflag.example/": "<html><body>alone</body></html>"}

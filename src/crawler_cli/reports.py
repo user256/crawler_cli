@@ -763,11 +763,14 @@ class CrawlReports:
                  AND table_name = 'page_run_snapshots'"""
         )
         has_extraction_state = any(row["column_name"] == "content_extracted" for row in column_rows)
+        has_evidence = any(row["column_name"] == "indexability_evidence_json" for row in column_rows)
         extraction_field = "s.content_extracted" if has_extraction_state else "NULL::BOOLEAN"
-        return await self._fetch(
+        evidence_field = "s.indexability_evidence_json" if has_evidence else "NULL::JSONB"
+        rows = await self._fetch(
             f"""
             SELECT u.url, s.html_meta_allows, s.http_header_allows, s.overall_indexable,
-                   {extraction_field} AS content_extracted
+                   {extraction_field} AS content_extracted,
+                   {evidence_field} AS directive_evidence
             FROM page_run_snapshots s JOIN urls u ON u.id = s.url_id
             WHERE s.run_id = $1
               -- Indexability is a page question: leave images and other
@@ -777,6 +780,7 @@ class CrawlReports:
             """,
             run_id,
         )
+        return [{**row, "directive_evidence": _json_value(row.get("directive_evidence"))} for row in rows]
 
     async def _stored_html_pass(self) -> dict[str, list[dict[str, object]]]:
         """Scan the run's stored HTML once for every stored-source report.

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+import json
 from pathlib import Path
 import re
 
+import pytest
+
+from crawler_cli.extract import extract_page_data
+from crawler_cli.reports import CrawlReports
 from crawler_cli.technical_audit import (
     TECHNICAL_AUDIT_CHECK_CONTRACT,
     audit_sheet_tables,
@@ -47,12 +53,17 @@ def test_audit_is_stable_and_never_calls_candidate_checks_healthy():
                 "html_meta_allows": True,
                 "http_header_allows": False,
                 "content_extracted": True,
+                "directive_evidence": [
+                    {"channel": "html_meta", "user_agent": "*", "raw_value": "index", "directives": ["index"]},
+                    {"channel": "http_header", "user_agent": "*", "raw_value": "noindex", "directives": ["noindex"]},
+                ],
             },
             {
                 "url": "https://example.test/b",
                 "html_meta_allows": True,
                 "http_header_allows": True,
                 "content_extracted": True,
+                "directive_evidence": [],
             },
         ],
         "tracking-parameter-links": [
@@ -249,3 +260,94 @@ def test_passing_search_and_inventory_checks_publish_no_tested_evidence_tab():
     listed = {row[0] for row in tables["Overview"][1:]}
     assert checks["rendered-robots-links"]["title"] not in listed
     assert checks["supplied-search-evidence"]["title"] not in listed
+
+
+def _indexability_audit(*evidence: object) -> dict[str, object]:
+    """Audit saved rows whose booleans disagree, as a meta-only noindex page's do."""
+    rows = [
+        {
+            "url": f"https://e.test/{index}",
+            "content_extracted": True,
+            "html_meta_allows": False,
+            "http_header_allows": True,
+            "directive_evidence": item,
+        }
+        for index, item in enumerate(evidence)
+    ]
+    return build_technical_audit(
+        crawl_run_id="run-1",
+        reports={"indexability": rows, "stored-html": []},
+        run_context={"completion_state": "complete", "parsed_html_count": len(rows)},
+    )
+
+
+def _segmentation(audit):
+    return next(check for check in audit["checks"] if check["id"] == "indexability-segmentation")
+
+
+def _declared(html: str, header: str | None = None) -> str:
+    """Evidence as stored: extracted from a response, then JSON text as asyncpg returns JSONB."""
+    headers = {"X-Robots-Tag": header} if header else {}
+    extracted = extract_page_data(html, "https://e.test/", headers)
+    return json.dumps([asdict(item) for item in extracted.robots_directive_evidence])
+
+
+NOINDEX = '<meta name="robots" content="noindex">'
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        _declared(NOINDEX),
+        _declared("<html></html>", "noindex"),
+        _declared("<html></html>"),
+        _declared(NOINDEX, "noindex"),
+        _declared('<meta name="bingbot" content="index">', "googlebot: noindex"),
+    ],
+    ids=["meta-only", "header-only", "absent", "matching", "different-agents"],
+)
+def test_one_sided_or_matching_directives_are_not_a_conflict(evidence):
+    audit = _indexability_audit(evidence)
+    assert (_segmentation(audit)["status"], _segmentation(audit)["evidence"]) == ("pass", [])
+    assert audit["audit_log"] == []
+
+
+@pytest.mark.parametrize("header", ["noindex", "none", "googlebot: noindex"])
+def test_explicit_contradiction_keeps_both_declarations(header):
+    audit = _indexability_audit(_declared('<meta name="robots" content="index">', header))
+    check = _segmentation(audit)
+    assert check["status"] == "finding"
+    declarations = check["evidence"][0]["conflicts"][0]["declarations"]
+    assert [item["channel"] for item in declarations] == ["html_meta", "http_header"]
+    agent = "googlebot" if header.startswith("googlebot") else "*"
+    assert [item["user_agent"] for item in declarations] == ["*", agent]
+    explanation = audit["audit_log"][0]["Explanation"]
+    assert "HTML meta (*): index" in explanation and f"X-Robots-Tag ({agent}): " in explanation
+
+
+@pytest.mark.parametrize("evidence", [None, "not json", [{"channel": "html_meta"}]])
+def test_booleans_without_usable_declarations_are_unknown(evidence):
+    for audit in (_indexability_audit(evidence), _indexability_audit(_declared(NOINDEX), evidence)):
+        assert (_segmentation(audit)["status"], _segmentation(audit)["evidence"]) == ("unavailable", [])
+        assert audit["audit_log"] == []
+
+
+def test_a_conflict_beside_unknown_pages_is_reported_as_partial_coverage():
+    check = _segmentation(_indexability_audit(_declared('<meta name="robots" content="index">', "noindex"), None))
+    assert (check["status"], check["coverage_state"], check["row_count"]) == ("finding", "partial", 1)
+
+
+@pytest.mark.asyncio
+async def test_indexability_report_decodes_saved_declarations():
+    class Reports(CrawlReports):
+        async def _run_id(self):
+            return "run-1"
+
+        async def _fetch(self, query, *args):
+            if "information_schema" in query:
+                return [{"column_name": "content_extracted"}, {"column_name": "indexability_evidence_json"}]
+            assert "s.indexability_evidence_json AS directive_evidence" in query
+            return [{"url": "https://e.test/", "directive_evidence": _declared(NOINDEX)}]
+
+    rows = await Reports(None).indexability_reasons()
+    assert rows[0]["directive_evidence"][0]["directives"] == ["noindex"]

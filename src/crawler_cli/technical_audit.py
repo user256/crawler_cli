@@ -12,7 +12,10 @@ from collections.abc import Collection, Mapping, Sequence
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import json
+from typing import cast
 
+from .indexability import directive_conflicts
+from .models import RobotsDirectiveEvidence
 from .schema import JSON_LD_PARSER_MODE, _PARSER
 
 
@@ -451,13 +454,7 @@ def build_technical_audit(
     completion_state = str(context.get("completion_state", "unavailable"))
 
     indexability_rows = [row for row in rows["indexability"] if row.get("content_extracted") is True]
-    indexability_conflicts = [
-        row
-        for row in indexability_rows
-        if row.get("html_meta_allows") is not None
-        and row.get("http_header_allows") is not None
-        and row.get("html_meta_allows") != row.get("http_header_allows")
-    ]
+    indexability_conflicts, indexability_unknown = _indexability_conflicts(indexability_rows)
     schema_defects = [row for row in rows["schema-compatibility"] if row.get("is_valid") is False]
     link_failures = _link_target_failures(rows["internal-link-quality"])
     locale_signature_count = _optional_int(context.get("locale_signature_count"))
@@ -614,10 +611,12 @@ def build_technical_audit(
             "Index conflicts",
             indexability_conflicts,
             "finding",
-            "HTML and HTTP indexing directives disagree on the same saved response.",
-            available=source_coverage["indexability"]["available"] is True,
+            "Explicit index and noindex declarations contradict each other for the same crawler on a saved response.",
+            # The stored allow/deny booleans read an absent directive as allowed,
+            # so a page without declaration evidence is unknown, never clean.
+            available=source_coverage["indexability"]["available"] is True and not indexability_unknown,
             denominator=parsed_html_count,
-            completion_state=completion_state,
+            completion_state="partial" if indexability_unknown else completion_state,
         ),
         _check(
             "internal-link-targets",
@@ -1048,13 +1047,67 @@ def _action(*, problem: str, url: object, explanation: str, fix: str, impact: st
     }
 
 
+def _indexability_conflicts(
+    rows: Sequence[Mapping[str, object]],
+) -> tuple[list[dict[str, object]], int]:
+    """Return pages with explicit directive conflicts and the count lacking usable evidence."""
+
+    findings: list[dict[str, object]] = []
+    unknown = 0
+    for row in rows:
+        declarations = _directive_evidence(row.get("directive_evidence"))
+        if declarations is None:
+            unknown += 1
+            continue
+        conflicts = directive_conflicts(declarations)
+        if conflicts:
+            finding = {key: value for key, value in row.items() if key != "directive_evidence"}
+            findings.append({**finding, "conflicts": conflicts})
+    return findings, unknown
+
+
+def _directive_evidence(value: object) -> list[RobotsDirectiveEvidence] | None:
+    """Decode saved declarations; ``None`` when absent or undecodable, ``[]`` when none were declared."""
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(value, list):
+        return None
+    declarations: list[RobotsDirectiveEvidence] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            return None
+        channel, agent, raw = item.get("channel"), item.get("user_agent"), item.get("raw_value")
+        directives = item.get("directives")
+        if channel not in ("html_meta", "http_header") or not isinstance(agent, str) or not isinstance(raw, str):
+            return None
+        if not isinstance(directives, list) or not all(isinstance(token, str) for token in directives):
+            return None
+        declarations.append(RobotsDirectiveEvidence(channel, agent, raw, directives))
+    return declarations
+
+
+def _declaration_summary(row: Mapping[str, object]) -> str:
+    """Name each contradicting declaration's source, crawler scope and value."""
+
+    summaries: dict[str, None] = {}
+    for conflict in cast("list[dict[str, list[dict[str, str]]]]", row.get("conflicts", [])):
+        for item in conflict["declarations"]:
+            source = "HTML meta" if item["channel"] == "html_meta" else "X-Robots-Tag"
+            summaries[f"{source} ({item['user_agent']}): {item['raw_value']}"] = None
+    return "; ".join(summaries)
+
+
 def _indexability_actions(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
     return [
         _action(
             problem="Conflicting indexability directives",
             url=row.get("url", ""),
-            explanation="The saved HTML meta and HTTP header directives disagree.",
-            fix="Choose one intended indexability state and make header and HTML directives agree.",
+            explanation=f"Explicit directives contradict each other. {_declaration_summary(row)}.",
+            fix="Choose one intended indexability state and make every declaration for that crawler agree.",
             impact="Conflicting signals can lead to unintended indexation handling.",
             evidence="indexability-segmentation",
         )

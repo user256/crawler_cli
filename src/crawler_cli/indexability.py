@@ -17,7 +17,7 @@ def directive_conflicts(evidence: Iterable[RobotsDirectiveEvidence]) -> list[dic
     declarations = list(evidence)
     conflicts: list[dict[str, object]] = []
     for left in declarations:
-        left_directives = set(left.directives)
+        left_directives = _indexing_tokens(left)
         if "index" in left_directives and "noindex" in left_directives:
             conflicts.append(_conflict(left, left))
 
@@ -25,7 +25,7 @@ def directive_conflicts(evidence: Iterable[RobotsDirectiveEvidence]) -> list[dic
         for right in declarations[index + 1 :]:
             if not _scopes_overlap(left.user_agent, right.user_agent):
                 continue
-            left_directives, right_directives = set(left.directives), set(right.directives)
+            left_directives, right_directives = _indexing_tokens(left), _indexing_tokens(right)
             contradictory = ("index" in left_directives and "noindex" in right_directives) or (
                 "noindex" in left_directives and "index" in right_directives
             )
@@ -50,6 +50,14 @@ def _conflict(left: RobotsDirectiveEvidence, right: RobotsDirectiveEvidence) -> 
         ],
         "effective_indexing": "noindex",
     }
+
+
+def _indexing_tokens(declaration: RobotsDirectiveEvidence) -> set[str]:
+    tokens = set(declaration.directives)
+    # ``none`` is shorthand for ``noindex, nofollow``.
+    if "none" in tokens:
+        tokens.add("noindex")
+    return tokens
 
 
 def _scopes_overlap(left: str, right: str) -> bool:
