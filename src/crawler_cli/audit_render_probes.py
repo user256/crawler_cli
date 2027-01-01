@@ -139,14 +139,15 @@ _OVERLAY_SCRIPT = r"""
     const alpha = color.match(/(?:rgba\([^,]+,[^,]+,[^,]+,|\/)\s*([\d.]+)(%?)\s*\)$/);
     return !alpha || Number(alpha[1]) / (alpha[2] ? 100 : 1) >= 0.05;
   };
+  const pseudoPaints = (node) => ['::before', '::after'].some((pseudo) => {
+    const part = getComputedStyle(node, pseudo);
+    return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part);
+  });
   const paints = memo((node) => {
     if (REPLACED.test(node.localName) || node.ownerSVGElement || node.matches(':modal')) return true;
     const style = getComputedStyle(node);
     if (visible(style) || (style.backdropFilter && style.backdropFilter !== 'none')) return true;
-    return ['::before', '::after'].some((pseudo) => {
-      const part = getComputedStyle(node, pseudo);
-      return part.content !== 'none' && ['absolute', 'fixed'].includes(part.position) && visible(part);
-    });
+    return pseudoPaints(node);
   });
   const opacity = memo((node) => {
     let value = 1;
@@ -205,7 +206,7 @@ _OVERLAY_SCRIPT = r"""
   const want = (node) => {
     if (!paints(node)) return;
     // A pseudo-element or a modal's backdrop can reach beyond the element's box.
-    const box = node.matches(':modal') || !visible(getComputedStyle(node))
+    const box = node.matches(':modal') || pseudoPaints(node) || !visible(getComputedStyle(node))
       ? {left: 0, top: 0, right: innerWidth, bottom: innerHeight} : node.getBoundingClientRect();
     const first = Math.max(0, Math.floor(box.top * rows / innerHeight));
     const last = Math.min(rows, Math.ceil(box.bottom * rows / innerHeight));
@@ -271,7 +272,8 @@ _OVERLAY_SCRIPT = r"""
   for (const [node, found] of layers) {
     const text = textOf(node);
     // A thin bar along the top is a header even without the markup for one.
-    // A taller painted box showing only its top edge is not such a bar.
+    // A taller painted box showing only its top edge is not such a bar. Settled: a clear
+    // backdrop wrapper's remaining strip may be dropped; what covers the rest is over half.
     const tall = paints(node) && node.getBoundingClientRect().height > innerHeight * 0.2;
     if (!tall && found.top === 0 && found.bottom <= rows * 0.2 && !COOKIE.test(text) && !AGE.test(text)) continue;
     covered += found.cells;

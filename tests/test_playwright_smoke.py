@@ -1395,6 +1395,13 @@ _OVERLAY_CASES: list[tuple[str, float, str | None]] = [
     (f'<div style="{_FULL_CLEAR};background:#fff"><main>App</main></div>', 0.0, None),
     # A card's own header is part of the card.
     (f'<div style="{_CARD}"><header style="height:80px">We use cookies</header></div>', _CARD_SHARE, "cookie-consent"),
+    # A painted dialog that dims the page with its own pseudo-element.
+    (
+        "<style>#d::before{content:'';position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:-1}</style>"
+        '<div id=d style="position:fixed;left:16px;top:398px;width:358px;height:430px;background:#fff">Cookies</div>',
+        1.0,
+        "cookie-consent",
+    ),
     # 10340 of 20678 points: just above half, where rounding would lose the finding.
     (
         '<div style="position:fixed;left:0;right:0;bottom:0;height:420px;background:#eee">Offer</div>'
