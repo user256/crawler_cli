@@ -17,23 +17,30 @@ from crawler_cli.archive import discover_historical_urls
 from crawler_cli.backends import (
     AiohttpBackend,
     CurlCffiBackend,
-    _browser_redirect_headers,
     _guarded_request_headers,
-    _within_redirect_scope,
+    _RedirectChain,
 )
 from crawler_cli.config import CrawlConfig
+from test_crawler_zero_redirects import _backend
 
 HOSTS = ("site.test", "www.site.test", "other.test")
 SENT = ("X-API-Key", "Authorization", "User-Agent")
 
 
+class Seen(dict):
+    def __init__(self):
+        super().__init__()
+        self.raw = {}
+
+
 @pytest_asyncio.fixture
-async def server() -> AsyncIterator[tuple[int, dict[str, tuple[str | None, ...]]]]:
-    seen: dict[str, tuple[str | None, ...]] = {}
+async def server() -> AsyncIterator[tuple[int, Seen]]:
+    seen = Seen()
 
     async def handler(request: web.Request) -> web.StreamResponse:
         host = request.host.rsplit(":", 1)[0]
         seen[host] = tuple(request.headers.get(name) for name in SENT)
+        seen.raw[host] = dict(request.headers)
         target = request.query.get("to")
         if target:
             raise web.HTTPFound(f"http://{target}:{request.url.port}/")
@@ -65,6 +72,12 @@ def local_dns(monkeypatch):
             pass
 
     monkeypatch.setattr(aiohttp.connector, "DefaultResolver", Resolver)
+
+
+def _stub_backend(hops: list[str], **config):
+    responses = {url: (302, {"location": after}, b"") for url, after in zip(hops, hops[1:])}
+    responses[hops[-1]] = (200, {"Content-Type": "text/html"}, b"ok")
+    return _backend(responses, **config)
 
 
 def _cli_config(url: str, *options: str) -> CrawlConfig:
@@ -104,37 +117,80 @@ async def test_custom_headers_follow_only_within_the_registrable_domain(
 
 
 @pytest.mark.parametrize(
-    ("first", "hop", "kept"),
+    ("hops", "kept"),
     [
-        ("https://example.co.uk/", "https://www.example.co.uk/", True),
-        ("http://example.co.uk/", "https://www.example.co.uk/", True),
-        ("https://example.co.uk/", "http://example.co.uk/", False),
-        ("https://example.co.uk/", "https://other.co.uk/", False),
-        ("https://a.github.io/", "https://b.github.io/", False),
-        ("http://10.0.0.1/", "http://192.168.0.1/", False),
+        (("https://example.co.uk/", "https://www.example.co.uk/"), True),
+        (("http://example.co.uk/", "https://www.example.co.uk/"), True),
+        (("https://example.co.uk/", "http://example.co.uk/"), False),
+        (("https://example.co.uk/", "https://other.co.uk/"), False),
+        (("https://a.github.io/", "https://b.github.io/"), False),
+        (("http://10.0.0.1/", "http://192.168.0.1/"), False),
+        # Once lost, custom headers are never restored later in the chain.
+        (("http://site.test/", "https://site.test/", "http://site.test/"), False),
+        (("http://site.test/", "https://site.test/", "http://site.test/", "https://site.test/"), False),
+        (("https://site.test/", "https://other.test/", "https://site.test/"), False),
     ],
 )
-def test_redirect_scope(first, hop, kept):
-    assert _within_redirect_scope(first, hop) is kept
+def test_redirect_chain_scope(hops, kept):
+    chain = _RedirectChain(hops[0])
+    for hop in hops[1:]:
+        chain.visit(hop)
+    assert chain.custom_allowed is kept
+
+
+CREDENTIALS = {"Authorization": "Bearer t", "Cookie": "s=1", "Proxy-Authorization": "Basic p"}
+
+
+def _sent_credentials(headers) -> set[str]:
+    return {name for name in CREDENTIALS if name in headers}
 
 
 @pytest.mark.parametrize(
-    ("hop", "api_key", "authorization"),
+    ("hops", "custom", "credentials"),
     [
-        ("https://site.test/next", "secret", "Bearer token"),
-        ("https://www.site.test/", "secret", None),
-        ("https://other.test/", None, None),
-        ("http://site.test/", None, None),
+        (("https://site.test/", "https://site.test/next"), True, True),
+        (("https://site.test/", "https://www.site.test/"), True, False),
+        (("https://site.test/", "https://other.test/"), False, False),
+        (("http://site.test/", "https://site.test/", "http://site.test/"), False, False),
     ],
 )
-def test_guarded_and_browser_paths_scope_each_hop(hop, api_key, authorization):
-    first = "https://site.test/"
-    config = _cli_config(first, *HEADERS)
-    guarded = _guarded_request_headers(config, hop, minimal=False, first_url=first)
-    browser = _browser_redirect_headers(config, _guarded_request_headers(config, first, minimal=False), first, hop)
-    for headers in (guarded, browser):
-        assert (headers.get("X-API-Key"), headers.get("Authorization")) == (api_key, authorization)
-        assert headers["User-Agent"] == "agent/1"
+def test_guarded_path_scopes_library_credentials(hops, custom, credentials):
+    config = CrawlConfig(request_headers={**CREDENTIALS, "X-API-Key": "secret"})
+    chain = _RedirectChain(hops[0])
+    for hop in hops[1:]:
+        chain.visit(hop)
+    headers = _guarded_request_headers(config, hops[-1], minimal=False, chain=chain)
+    assert ("X-API-Key" in headers) is custom
+    assert _sent_credentials(headers) == (set(CREDENTIALS) if credentials else set())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_name", ["aiohttp", "curl_cffi"])
+@pytest.mark.parametrize("target", ["www.site.test", "other.test"])
+async def test_library_credentials_stay_on_the_exact_origin(server, local_dns, backend_name, target):
+    port, seen = server
+    config = CrawlConfig(backend=backend_name, destination_guard="off", request_headers=dict(CREDENTIALS))
+    if backend_name == "aiohttp":
+        backend = AiohttpBackend(config)
+    else:
+        backend = CurlCffiBackend(config)
+        resolve = [f"{host}:{port}:127.0.0.1" for host in HOSTS]
+        backend._session = AsyncSession(curl_options={CurlOpt.RESOLVE: resolve})
+    try:
+        await backend.fetch(f"http://site.test:{port}/?to={target}")
+    finally:
+        await backend.close()
+    assert seen["site.test"][1] == "Bearer t"
+    assert seen[target][1] is None
+    assert set(seen.raw[target]) & set(CREDENTIALS) == set()
+
+
+@pytest.mark.asyncio
+async def test_curl_does_not_restore_custom_headers_after_a_downgrade():
+    hops = ["http://e.test/a", "https://e.test/b", "http://e.test/c", "https://e.test/d"]
+    backend, session = _stub_backend(hops, request_headers={"X-API-Key": "secret"})
+    await backend.fetch(hops[0])
+    assert ["X-API-Key" in kwargs["headers"] for _, kwargs in session.calls] == [True, True, False, False]
 
 
 @pytest.mark.asyncio

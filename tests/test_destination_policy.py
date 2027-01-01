@@ -660,7 +660,7 @@ async def test_strict_tier_drives_the_pinned_loop_for_every_hop(monkeypatch):
     backend = AiohttpBackend(CrawlConfig(destination_guard="pinned", challenge_escalate_to_browser=False))
     authorized: list[str] = []
 
-    async def fake_fetch_pinned(url, pinned, requested_url, *, minimal_headers=False):
+    async def fake_fetch_pinned(url, pinned, requested_url, *, minimal_headers=False, chain=None):
         authorized.append(url)
         response = SimpleNamespace(status=200, url=url)
         return response, None

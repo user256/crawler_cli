@@ -207,10 +207,10 @@ async def test_crawl_engine_real_playwright_smoke(playwright_smoke_site: SmokeSi
 
     assert first.status == 200
     assert first.fetch_backend == "playwright"
-    # The authenticated route is fulfilled from route.fetch(); Chromium renders
-    # the redirected SPA response but keeps the navigation URL at the requested
-    # route, so the crawl result must record that actual browser URL.
-    assert first.final_url == playwright_smoke_site.url("/redirect-auth")
+    # Authenticated redirects navigate natively: the crawl records where the
+    # browser ended up and how it got there (it used to report the requested URL).
+    assert first.final_url == playwright_smoke_site.url("/spa")
+    assert first.redirect_chain == [{"url": playwright_smoke_site.url("/redirect-auth"), "status": 302}]
     assert first.raw_html is not None and "Rendered smoke path" in first.raw_html
     assert first.render_raw_html is not None and "loading" in first.render_raw_html
     assert first.extracted is not None and "Rendered smoke path" in first.extracted.text
@@ -304,33 +304,121 @@ async def test_playwright_backend_recovers_after_timeout_and_cleans_up(playwrigh
     assert not backend._tracked_browser_pids
 
 
-@pytest.mark.asyncio
-async def test_browser_scopes_redirected_headers_and_prefers_the_header_user_agent():
-    seen: dict[str, tuple[str | None, str | None]] = {}
+@pytest_asyncio.fixture
+async def redirect_site():
+    """``/old`` -> ``/dir/new`` (setting a cookie) and ``/away`` -> another host."""
+    seen: dict[tuple[str, str], dict[str, str]] = {}
 
     async def handler(request: web.Request) -> web.StreamResponse:
         host = request.host.rsplit(":", 1)[0]
-        seen[host] = (request.headers.get("X-API-Key"), request.headers.get("User-Agent"))
-        if request.path == "/go":
+        seen[host, request.path] = {name.lower(): value for name, value in request.headers.items()}
+        if request.path == "/old":
+            response = web.HTTPFound("/dir/new")
+            response.set_cookie("hop", "1")
+            raise response
+        if request.path == "/away":
             raise web.HTTPFound(f"http://localhost:{request.url.port}/landed")
-        return web.Response(text="<html><body>ok</body></html>", content_type="text/html")
+        if request.path == "/back":
+            raise web.HTTPFound(f"http://127.0.0.1:{request.url.port}/dir/new")
+        if request.path == "/landed" and "return" in request.cookies:
+            raise web.HTTPFound("/back")
+        body = "<html><body><a href='next'>next</a></body></html>"
+        return web.Response(text=body, content_type="text/html")
 
     app = web.Application()
     app.router.add_get("/{tail:.*}", handler)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", 0).start()
-    url = f"http://127.0.0.1:{runner.addresses[0][1]}/go"
-    options = ["--js", "--destination-guard", "off", "--ua", "127.0.0.1=domain-agent/1"]
-    options += ["--header", "X-API-Key: secret", "--header", "User-Agent: header-agent/1"]
-    if executable := os.environ.get("CRAWLER_CLI_TEST_CHROMIUM"):
-        options += ["--playwright-executable-path", executable]
-    backend = PlaywrightBackend(_build_config(_build_parser().parse_args(["crawl", url, *options])))
     try:
-        response = await backend.fetch(url)
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}", seen
+    finally:
+        await runner.cleanup()
+
+
+async def _browser_fetch(url: str, *options: str, **config_overrides):
+    argv = ["crawl", url, "--js", "--destination-guard", "off", *options]
+    if executable := os.environ.get("CRAWLER_CLI_TEST_CHROMIUM"):
+        argv += ["--playwright-executable-path", executable]
+    config = _build_config(_build_parser().parse_args(argv))
+    for name, value in config_overrides.items():
+        setattr(config, name, value)
+    backend = PlaywrightBackend(config)
+    try:
+        return await backend.fetch(url)
     finally:
         await backend.close()
-        await runner.cleanup()
-    assert response.status == 200
-    assert seen["127.0.0.1"] == ("secret", "header-agent/1")
-    assert seen["localhost"] == (None, "header-agent/1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "header", "value"),
+    [
+        (("--header", "X-API-Key: secret"), "x-api-key", "secret"),
+        (("--auth-type", "basic", "--auth-username", "u", "--auth-password", "p"), "authorization", "Basic dTpw"),
+    ],
+    ids=["custom-header", "basic-auth"],
+)
+async def test_browser_redirect_navigates_natively(redirect_site, options, header, value):
+    base, seen = redirect_site
+    response = await _browser_fetch(f"{base}/old", *options)
+
+    assert (response.status, response.url) == (200, f"{base}/dir/new")
+    assert response.redirect_chain == [{"url": f"{base}/old", "status": 302}]
+    assert 'href="next"' in response.text
+    assert seen["127.0.0.1", "/old"][header] == value
+    assert seen["127.0.0.1", "/dir/new"][header] == value
+    assert seen["127.0.0.1", "/dir/new"]["cookie"] == "hop=1"
+
+
+@pytest.mark.asyncio
+async def test_browser_resolves_relative_links_against_the_redirected_url(redirect_site):
+    base, _ = redirect_site
+    response = await _browser_fetch(f"{base}/old", "--header", "X-API-Key: secret", capture_render_link_states=True)
+
+    assert {item["href"] for item in response.render_link_observations} == {f"{base}/dir/next"}
+
+
+@pytest.mark.asyncio
+async def test_browser_sends_no_header_to_another_host_and_prefers_the_header_user_agent(redirect_site):
+    base, seen = redirect_site
+    response = await _browser_fetch(
+        f"{base}/away",
+        "--ua",
+        "127.0.0.1=domain-agent/1",
+        "--header",
+        "X-API-Key: secret",
+        "--header",
+        "User-Agent: header-agent/1",
+    )
+
+    assert response.url.startswith("http://localhost:")
+    assert seen["127.0.0.1", "/away"]["x-api-key"] == "secret"
+    assert seen["127.0.0.1", "/away"]["user-agent"] == "header-agent/1"
+    assert "x-api-key" not in seen["localhost", "/landed"]
+    assert seen["localhost", "/landed"]["user-agent"] == "header-agent/1"
+
+
+@pytest.mark.asyncio
+async def test_browser_does_not_restore_headers_when_a_chain_returns(redirect_site):
+    base, seen = redirect_site
+    port = base.rsplit(":", 1)[1]
+    response = await _browser_fetch(
+        f"{base}/away",
+        "--header",
+        "X-API-Key: secret",
+        scoped_cookies=[Cookie(name="return", value="1", domain="localhost", path="/")],
+    )
+
+    assert response.url == f"http://127.0.0.1:{port}/dir/new"
+    assert "x-api-key" not in seen["127.0.0.1", "/dir/new"]
+
+
+@pytest.mark.asyncio
+async def test_browser_keeps_library_headers_off_other_hosts(redirect_site):
+    base, seen = redirect_site
+    await _browser_fetch(f"{base}/away", request_headers={"X-API-Key": "secret", "Authorization": "Bearer t"})
+
+    assert seen["127.0.0.1", "/away"]["authorization"] == "Bearer t"
+    landed = seen["localhost", "/landed"]
+    assert "authorization" not in landed and "x-api-key" not in landed
