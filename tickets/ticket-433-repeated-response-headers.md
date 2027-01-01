@@ -29,4 +29,5 @@ combined value, so line boundaries cannot be recovered from an old run.
 |---|---|---|---|---|
 | 1 | `4bed9ab` | Codex | FAIL | Rows 5 to 8. |\n| 2 | `c2e9daa` | Codex | FAIL | P1: sitemaps served as binary were sniffed on curl_cffi. P2: a sniff over several chunks was not marked truncated. Both fixed by merging master (#139) and using its purpose-based reads and truncation flags; stored comma-joined `Content-Type` and `Content-Length` are now read by `technical-audit`. Re-review pending. |
 | 3 | `bd37224` | Codex | One P2 | Only the first `Strict-Transport-Security` line was stored, so the report lost `header_instances`. Fixed, and the other first-value fields audited. |
-| 4 | `bdea5af` | Codex | Three findings | All from multi-line `X-Canonical` support, which was reverted (settled decision above). Re-review pending. |
+| 4 | `bdea5af` | Codex | Three findings | All from multi-line `X-Canonical` support, which was reverted (settled decision above). |
+| 5 | `6cb6633` | Codex | One P2 | An analytics cookie with no attributes matched into the next `Set-Cookie` line. Each line is now matched alone. Re-review pending. |

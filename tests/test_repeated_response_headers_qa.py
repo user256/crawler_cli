@@ -13,8 +13,9 @@ import pytest
 from crawler_cli.__main__ import _load_saved_crawl
 from crawler_cli.backends import AiohttpBackend, CurlCffiBackend
 from crawler_cli.config import CrawlConfig
+from crawler_cli.detection.analytics import AnalyticsDetector
 from crawler_cli.extract import extract_page_data
-from crawler_cli.models import CrawlResult
+from crawler_cli.models import CrawlResult, FetchResponse
 from crawler_cli.monitoring import extract_page
 from crawler_cli.response_headers import ResponseHeaders
 from crawler_cli.serialization import serialize_crawl_result
@@ -281,3 +282,22 @@ def test_every_link_canonical_survives_extraction_and_serialization(second: str)
     assert [item["href"] for item in extracted.canonical_evidence] == expected
     result = CrawlResult(_URL, _URL, 200, headers, "text/html", "aiohttp", extracted, "<html></html>")
     assert serialize_crawl_result(result)["headers"]["link"] == f"{first}, {second}"
+
+
+@pytest.mark.parametrize(
+    ("cookie", "vendor"),
+    [
+        ("_ga=GA1.1.123", "universal-analytics"),
+        ("_gid=GA1.1.456", "universal-analytics"),
+        ("s_cc=true", "adobe-analytics"),
+    ],
+)
+@pytest.mark.parametrize("cookie_first", [True, False])
+def test_an_analytics_cookie_match_stays_on_its_own_line(cookie: str, vendor: str, cookie_first: bool) -> None:
+    lines = [cookie, "session=secret; Secure"]
+    headers = ResponseHeaders(("set-cookie", line) for line in (lines if cookie_first else lines[::-1]))
+    response = FetchResponse(_URL, _URL, 200, headers, b"", "")
+
+    (hit,) = AnalyticsDetector().detect(response).hits
+
+    assert (hit.vendor, hit.identifier, hit.evidence_snippet) == (vendor, cookie, cookie)
