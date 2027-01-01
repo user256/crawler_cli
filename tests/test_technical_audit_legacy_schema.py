@@ -22,7 +22,8 @@ from crawler_cli.__main__ import _build_parser, _dispatch, _fetch_report
 from crawler_cli.reports import SNAPSHOT_OPTIONAL_COLUMNS, TECHNICAL_AUDIT_REPORT_CAPABILITIES, CrawlReports
 from crawler_cli.technical_audit import TECHNICAL_AUDIT_REPORTS
 
-_SUPPLIED_REPORTS = {"inventory-interactions", "supplied-search-evidence"}
+# Not read through _fetch_report: operator files and the opt-in current site-file fetch.
+_SUPPLIED_REPORTS = {"inventory-interactions", "supplied-search-evidence", "current-site-files"}
 
 
 class _Store:

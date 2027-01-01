@@ -13,7 +13,15 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from .backends import _proxy_url, build_proxy_pool
+from .backends import (
+    _GUARDED_ACCEPT_ENCODING,
+    _decode_body,
+    _proxy_url,
+    _read_budgeted_body,
+    _response_cap,
+    build_proxy_pool,
+    fetch_purpose,
+)
 from .config import CrawlConfig
 from .models import FetchResponse
 from .portal_policy import ConnectionPurpose
@@ -347,6 +355,8 @@ class RobotsPolicyCache:
         self._fetch_response = fetch_response
         self.cache = RobotsCache(default_ttl=int(config.robots_cache_ttl_seconds))
         self._locks: dict[str, asyncio.Lock] = {}
+        # Origins whose robots.txt was cut off, so callers can say why it is unreadable.
+        self.truncated_origins: set[str] = set()
         self._proxy_pool: ProxyPool | None = build_proxy_pool(config)
 
     def _user_agent_for(self, url: str) -> str:
@@ -462,6 +472,7 @@ class RobotsPolicyCache:
                 # A retained prefix can omit Disallow or Sitemap directives.
                 # Treat it as unreachable rather than caching partial rules.
                 if guarded_response.status == 200 and guarded_response.body_truncated:
+                    self._record_truncated(robots_url)
                     return None, {}, 0
                 return (
                     guarded_response.text if guarded_response.status == 200 else None,
@@ -474,7 +485,9 @@ class RobotsPolicyCache:
         proxy = self._select_proxy(robots_url)
         try:
             timeout = aiohttp.ClientTimeout(total=min(self.config.timeout_seconds, 10.0))
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            # Decompression is done by the bounded reader, so the cap applies to decoded bytes.
+            req_headers["Accept-Encoding"] = _GUARDED_ACCEPT_ENCODING
+            async with aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session:
                 async with session.get(
                     robots_url,
                     headers=req_headers,
@@ -484,12 +497,34 @@ class RobotsPolicyCache:
                 ) as http_response:
                     headers = dict(http_response.headers)
                     status = http_response.status
-                    if status == 200:
-                        return await http_response.text(errors="ignore"), headers, status
-                    return None, headers, status
+                    if status != 200:
+                        return None, headers, status
+                    with fetch_purpose("robots"):
+                        cap = _response_cap(self.config)
+                    body, _wire, _decoded, truncated, _reason = await _read_budgeted_body(
+                        http_response,
+                        budget=None,
+                        reservation=None,
+                        max_response_bytes=cap,
+                        content_type=None,
+                    )
+                    if truncated:
+                        self._record_truncated(robots_url)
+                        return None, {}, 0
+                    return _decode_body(body, http_response.headers.get("Content-Type")), headers, status
         except Exception as exc:
             _log_robots_fetch_failure(robots_url, exc)
             return None, {}, 0
+
+    def _record_truncated(self, robots_url: str) -> None:
+        """A prefix can omit Disallow rules, so a cut-off robots.txt counts as unreachable."""
+        origin = robots_url.removesuffix("/robots.txt").lower()
+        self.truncated_origins.add(origin)
+        logger.warning(
+            "robots.txt at %s is over the response size limit or incomplete; treating the host as unreachable, "
+            "so every URL on it is disallowed",
+            robots_url,
+        )
 
     async def _fetch_and_parse(self, url: str) -> _RobotsRules | None:
         parsed = urlparse(url)
