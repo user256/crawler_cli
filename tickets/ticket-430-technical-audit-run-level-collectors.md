@@ -44,8 +44,10 @@ these controls as never collected.
   write an end-of-crawl record in `crawl_metadata` (page limit, resume, error
   counts, robots-blocked URLs). Runs crawled before this change lack some
   fields and so report `partial`.
-- QA (Codex, on e150cff) failed the first head; the eight findings are fixed on
-  the branch and await re-review.
+- QA (Codex, on e150cff) failed the first head with eight findings; round two
+  confirmed those fixes and raised four more. Those are fixed on the branch and
+  await re-review. Fresh open and list crawls of a local fixture site (redirect,
+  HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and
   `portal_connection_policy_active`. PR #118 had dropped them, which broke

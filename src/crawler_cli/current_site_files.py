@@ -198,7 +198,7 @@ async def collect_current_site_files(
             "url": _safe_url(url),
             "final_url": _safe_url(response.url),
             "http_status": response.status,
-            "content_type": response.headers.get("Content-Type"),
+            "content_type": _header(response.headers, "content-type"),
             "wire_bytes": response.wire_bytes,
             "decoded_bytes": response.decoded_bytes,
             "elapsed_seconds": response.elapsed_seconds,
@@ -220,7 +220,7 @@ async def collect_current_site_files(
                 complete = False
             continue
         try:
-            parsed = parser.parse(url, response.body, response.headers.get("Content-Type"))
+            parsed = parser.parse(url, response.body, _header(response.headers, "content-type"))
         except Exception as exc:
             document["state"] = "parse_error"
             document["parse_error_type"] = type(exc).__name__
