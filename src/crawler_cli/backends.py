@@ -2112,14 +2112,12 @@ class PlaywrightBackend(FetchBackend):
             # default UA; a per-page extra header swaps the sent User-Agent for
             # this domain without recycling the shared context.
             if self.config.ua_map:
-                # Same precedence as the HTTP backends: an explicit header wins.
-                page_headers = {
-                    name: value
-                    for name, value in _request_headers(self.config, url).items()
-                    if name.lower() == "user-agent"
-                }
-                if page_headers:
-                    await page.set_extra_http_headers(page_headers)
+                # Every request of the page carries these, third parties
+                # included, so a host-scoped --header value is left to
+                # _scope_browser_headers.
+                user_agent = self.config.unscoped_user_agent(url)
+                if user_agent:
+                    await page.set_extra_http_headers({"User-Agent": user_agent})
             timeout_ms = self._timeout_ms(self.config.timeout_seconds)
             page.set_default_timeout(timeout_ms)
             page.set_default_navigation_timeout(timeout_ms)

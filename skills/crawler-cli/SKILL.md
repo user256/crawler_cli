@@ -151,7 +151,8 @@ crawler-cli https://shop.example.com --headers-file ./shopify-webbotauth.headers
 # one-off:  --header 'Signature-Agent: "https://shopify.com"' (repeatable)
 ```
 
-The headers go only to the primary seed host, never to `robots.txt`, and the
+The headers go only to the primary seed host; of them only `User-Agent` is also
+sent to `robots.txt`. The
 values are scrubbed from logs. Run from the repo with `uv run crawler-cli`
 until the pipx install is refreshed; the flag landed on 2026-10-08.
 

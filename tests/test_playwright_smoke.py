@@ -322,6 +322,9 @@ async def redirect_site():
             raise web.HTTPFound(f"http://127.0.0.1:{request.url.port}/dir/new")
         if request.path == "/landed" and "return" in request.cookies:
             raise web.HTTPFound("/back")
+        if request.path == "/with-script":
+            script = f"<script src='http://localhost:{request.url.port}/third.js'></script>"
+            return web.Response(text=f"<html><body>{script}</body></html>", content_type="text/html")
         body = "<html><body><a href='next'>next</a></body></html>"
         return web.Response(text=body, content_type="text/html")
 
@@ -693,3 +696,25 @@ async def test_browser_sends_the_header_user_agent_to_robots_and_pages(redirect_
 
     for path in ("/robots.txt", "/old", "/dir/new"):
         assert seen["127.0.0.1", path]["user-agent"] == "MyBot/1", path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "unscoped"),
+    [
+        (("--ua", "127.0.0.1=Mapped/1"), "Mapped/1"),
+        (("--ua", "unrelated.test=Mapped/1", "--custom-ua", "Custom/1"), "Custom/1"),
+        (("--ua", "unrelated.test=Mapped/1"), "canonicalbot/0.1"),
+        ((), "canonicalbot/0.1"),
+    ],
+    ids=["ua-map", "custom-ua", "ua-map-unmatched", "plain"],
+)
+async def test_browser_keeps_a_scoped_header_off_third_party_requests(redirect_site, options, unscoped):
+    base, seen = redirect_site
+    scoped = ("--header", "User-Agent: Seed/1", "--header", "X-API-Key: secret")
+
+    await _browser_fetch(f"{base}/with-script", *options, *scoped)
+
+    assert seen["127.0.0.1", "/with-script"]["user-agent"] == "Seed/1"
+    assert seen["localhost", "/third.js"]["user-agent"] == unscoped
+    assert "x-api-key" not in seen["localhost", "/third.js"]

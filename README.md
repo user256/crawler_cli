@@ -274,7 +274,8 @@ until ticket 129).
 Pre-issued static headers go through the same scoping. `--header 'Name: Value'`
 (repeatable) and `--headers-file PATH` (a JSON object or `Name: Value` lines,
 `#` comments allowed) send them only on requests to the primary seed host and
-never to `robots.txt`; the values are registered with the secret scrubber. A
+never to `robots.txt` (except a `User-Agent`, which is also sent there and
+matched against its rules); the values are registered with the secret scrubber. A
 redirect from such a request keeps them while it stays within the registrable
 domain first requested (apex to `www`, say) and drops them for any other domain
 or a fall from https to http. `Authorization`, `Proxy-Authorization` and

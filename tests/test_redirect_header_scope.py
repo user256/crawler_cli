@@ -15,6 +15,7 @@ from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 from multidict import CIMultiDict
 
+from crawler_cli.auth import AuthConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.archive import discover_historical_urls
@@ -570,3 +571,23 @@ def test_header_flag_replaces_the_file_value_in_any_case(tmp_path):
 
     assert config.auth is not None
     assert config.auth.custom_headers == {"User-Agent": "Flag/1"}
+
+
+def test_headers_file_keeps_one_spelling_of_each_name(tmp_path):
+    path = tmp_path / "headers.txt"
+    path.write_text("User-Agent: First/1\nX-Key: a\nuser-agent: Last/1\nx-key: b\n", encoding="utf-8")
+    config = _cli_config("http://site.test/", "--headers-file", str(path))
+
+    assert config.auth is not None
+    assert config.auth.custom_headers == {"user-agent": "Last/1", "x-key": "b"}
+    assert config.effective_user_agent("http://site.test/") == "Last/1"
+
+
+def test_api_headers_keep_one_spelling_of_each_name():
+    headers = {"User-Agent": "First/1", "X-Key": "a", "user-agent": "Last/1", "x-key": "b"}
+    auth = AuthConfig(custom_headers=dict(headers))
+    config = CrawlConfig(request_headers=dict(headers), auth=auth)
+
+    assert config.auth is not None
+    assert config.request_headers == config.auth.custom_headers == {"user-agent": "Last/1", "x-key": "b"}
+    assert auth.custom_headers == headers  # the caller's object is left alone

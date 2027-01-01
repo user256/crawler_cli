@@ -32,6 +32,7 @@ from .compare_renders import (
 )
 from .comparison import DEFAULT_SIMHASH_THRESHOLD, compare_deep, comparison_rows
 from .config import (
+    set_header,
     CB_ENABLED_DEFAULT,
     CB_RECOVERY_SECONDS_DEFAULT,
     CB_THRESHOLD_DEFAULT,
@@ -275,19 +276,15 @@ def _collect_request_headers(args: argparse.Namespace) -> dict[str, str]:
             ):
                 raise ValueError(f"--headers-file {file_path!r} must be a JSON object of string values")
             for name, value in loaded.items():
-                headers.update([_parse_header_line(f"{name}: {value}", source=f"--headers-file {file_path!r}")])
+                set_header(headers, *_parse_header_line(f"{name}: {value}", source=f"--headers-file {file_path!r}"))
         else:
             for raw in text.splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
-                headers.update([_parse_header_line(line, source=f"--headers-file {file_path!r}")])
+                set_header(headers, *_parse_header_line(line, source=f"--headers-file {file_path!r}"))
     for line in getattr(args, "request_header", None) or []:
-        name, value = _parse_header_line(line, source="--header")
-        # Header names ignore case, so this also replaces the file's spelling.
-        for existing in [key for key in headers if key.lower() == name.lower()]:
-            del headers[existing]
-        headers[name] = value
+        set_header(headers, *_parse_header_line(line, source="--header"))
     return headers
 
 
@@ -1741,7 +1738,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         "Only a User-Agent here is also sent to robots.txt and matched against its rules. Nothing here is "
         "sent on requests addressed to other hosts; a redirect keeps it only "
         "within the registrable domain first requested and never from https to http (User-Agent "
-        "is always kept). Use for pre-issued crawler credentials "
+        "is always kept). With --js, a User-Agent here is sent on requests only: "
+        "navigator.userAgent may differ from it. Use for pre-issued crawler credentials "
         "such as Shopify Web Bot Auth Signature, Signature-Input and Signature-Agent headers.",
     )
     auth.add_argument(
