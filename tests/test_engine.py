@@ -477,6 +477,10 @@ async def test_memory_open_crawl_valid_resume_uses_selected_run_only(monkeypatch
     assert await store.frontier_stats(run_id="resume-run") == (0, 0, 2)
     assert second_job.frontier_coverage["frontier_drained"] is True
     assert second_job.frontier_coverage["resumed"] is True
+    assert [event["event"] for event in store.session_observations] == ["started", "finished", "started", "finished"]
+    assert store.session_observations[0]["session_id"] == store.session_observations[1]["session_id"]
+    assert store.session_observations[2]["session_id"] == store.session_observations[3]["session_id"]
+    assert store.session_observations[0]["session_id"] != store.session_observations[2]["session_id"]
     assert second_job.frontier_coverage["prior_session_evidence"] == "unknown"
     assert second_job.frontier_coverage["robots_sitemap_discovery"] == "unknown"
     assert second_job.frontier_coverage["sitemap_coverage"] == "unknown"
@@ -975,3 +979,19 @@ async def test_static_inventory_is_independent_of_frontier_and_rejects_truncatio
     result = await engine.crawl(url)
     assert result.static_link_inventory["state"] == "partial"
     assert result.static_link_inventory["reason"] == "body_truncated"
+
+
+@pytest.mark.asyncio
+async def test_session_observation_failure_keeps_coverage_unknown(monkeypatch):
+    monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", FakeBackend)
+
+    class BrokenObservations(MemoryStore):
+        async def record_session_observation(self, *args, **kwargs):
+            raise RuntimeError("injected observation write failure")
+
+    config = CrawlConfig(max_concurrency=1, discover_sitemaps=False, respect_robots_txt=False)
+    engine = CrawlEngine(config, store=BrokenObservations())
+    engine.backend = FakeBackend({"https://session.example/": "<html></html>"})
+    job = await engine.crawl_open(["https://session.example/"], max_urls=1, run_id="observation-failure")
+    assert job.frontier_coverage["scope_coverage"] == "unknown"
+    assert job.crawl_run_status == "complete"

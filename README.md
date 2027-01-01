@@ -1556,5 +1556,11 @@ is actually observed; null is not a successful discovery, including when
 sitemap discovery was not requested.
 `sitemap_discovery_limited` is null when discovery did not run or the crawl resumed; otherwise it records observed local limits.
 Resumed output contains this session's observations, not a complete run history;
-prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume.
+prior-session evidence remains unverified even when the run status is complete. Sitemap failure and limit flags are null on resume. PostgreSQL stores best-effort start and finish session
+observations in `crawl_session_observations`, removed with the run. These rows
+are unverified observations: writes can fail, older workers do not record them,
+and crashes or cancellation can leave gaps. A finished event and a complete
+status cannot establish a complete history or certify source scope. The run
+status and observation writes are not atomic; never use them as attestation.
+
 List crawls and older artifacts do not provide this summary.
