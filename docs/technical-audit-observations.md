@@ -240,8 +240,9 @@ runner always leaves Q104 Pending and never drafts a ticket for it.
   search results.
 - A failed Q26 run gate downgrades every observed Yes answer to Needs validation.
 - `host-probe`, `utility-path-probe`, `external-link-recheck`, `render-trace`
-  and `mobile-render` answers are never Healthy, and a Yes is only Needs
-  validation, unless the audit's `audit-run-integrity` check passed.
+  and `mobile-render` answers are never Healthy unless the audit's
+  `audit-run-integrity` check passed. Defects they did observe are still
+  reported.
 - A status of 304, 408, 429, 5xx or below 200 says nothing about the page, as
   in the current site-file checks: such a record is untested, and a probe
   records it as `rate_limited`, `server_error`, `timeout` or `inconclusive`.

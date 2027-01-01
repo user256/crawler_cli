@@ -101,10 +101,8 @@ class _Observed:
                     self.records.append({**record, "_provenance": provenance})
         # As with the current site-file checks, a probe cannot pass for a run that is not whole.
         self.run_gap = kind in _PROBE_KINDS and not _run_is_whole(audit)
-        self.complete = (
-            bool(self.collections)
-            and all(item.get("coverage_state") == "complete" for item in self.collections)
-            and not self.run_gap
+        self.complete = bool(self.collections) and all(
+            item.get("coverage_state") == "complete" for item in self.collections
         )
 
     @property
@@ -171,7 +169,7 @@ def _evaluate(
     return Evidence(
         rows=rows,
         denominator=denominator,
-        scope_complete=not scope_note and not untested,
+        scope_complete=not scope_note and not untested and not observed.run_gap,
         coverage_complete=observed.complete,
         qualification=qualification,
         note=" ".join(notes),
@@ -647,7 +645,7 @@ def _lab_vitals(audit: Json, question: Json, profile: Json | None) -> Evidence:
     return Evidence(
         rows=rows,
         denominator=tested,
-        scope_complete=not unmeasured,
+        scope_complete=not unmeasured and not observed.run_gap,
         coverage_complete=observed.complete,
         note=note,
     )
@@ -842,7 +840,7 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
         return Evidence(
             rows=rows,
             denominator=len(tested),
-            scope_complete=not untested,
+            scope_complete=not untested and not observed.run_gap,
             coverage_complete=observed.complete,
             qualification="review_required" if review else None,
             note=note,
