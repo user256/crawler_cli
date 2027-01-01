@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -14,7 +14,7 @@ from .extract import extract_page_data
 from .authorisation import ScopeDecision, ScopeManifestDenied
 from .redaction import redact_url_without_digest
 from .robots import _path_with_query
-from .sitemap import SitemapParser, discover_sitemap_paths
+from .sitemap import SitemapDocument, SitemapParser, discover_sitemap_paths
 
 if TYPE_CHECKING:
     from .engine import CrawlEngine
@@ -143,22 +143,44 @@ async def collect_current_site_files(
     fetched: set[str] = set()
     documents: list[dict[str, object]] = []
     sitemap_entries: list[dict[str, object]] = []
-    queue = sitemap_urls
     complete = True
+    # One FIFO per priority: what the site declares is read before paths that are
+    # only guessed. Each holds no more than could ever be requested.
+    queues: tuple[deque[tuple[str, str, int]], ...] = (deque(), deque(), deque())
+    queue_limit = 2 * max_sitemaps
+    queued: dict[str, int] = {}
+    omitted = 0
+    document: dict[str, object] | None
     # A document is identified by where its redirects end, and read once.
+    by_requested: dict[str, dict[str, object]] = {}
     by_final_url: dict[str, dict[str, object]] = {}
-    by_content: dict[str, dict[str, object]] = {}
+    parsed_documents: list[tuple[dict[str, object], SitemapDocument, str, str]] = []
+    fingerprints: set[str] = set()
+    retained_urls = 0
     aliases = 0
+
+    def enqueue(url: str, discovery_source: str, depth: int) -> None:
+        nonlocal omitted
+        priority = _SOURCE_PRIORITY[discovery_source]
+        known = by_final_url.get(url) or by_requested.get(url)
+        if known is not None:
+            _add_alias(known, url, discovery_source)
+        elif priority < queued.get(url, len(queues)):
+            queued[url] = priority
+            if len(queues[priority]) < queue_limit:
+                queues[priority].append((url, discovery_source, depth))
+            else:
+                omitted += 1
+
+    for url, discovery_source, depth in sitemap_urls:
+        enqueue(url, discovery_source, depth)
     # An unreadable robots.txt hides whatever sitemaps it declares.
     for seed in seed_origins:
         rules = await get_rules(seed)
         if rules is None or getattr(rules, "http_status", None) == 0:
             complete = False
-    while queue:
-        # What the site declares is read before paths that are only guessed.
-        url, discovery_source, depth = queue.pop(
-            min(range(len(queue)), key=lambda index: (_SOURCE_PRIORITY[queue[index][1]], index))
-        )
+    while any(queues):
+        url, discovery_source, depth = next(queue for queue in queues if queue).popleft()
         if url in fetched:
             continue
         if url in by_final_url:
@@ -166,9 +188,10 @@ async def collect_current_site_files(
             continue
         # Copies are refunded, but requests stay bounded at twice the cap.
         if len(fetched) - min(aliases, max_sitemaps) >= max_sitemaps:
-            complete = False
-            rejected_sitemaps.append({"url": _safe_url(url), "reason": "max_sitemaps_budget"})
-            continue
+            left = [url, *(item[0] for queue in queues for item in queue)]
+            unread = {item for item in left if item not in fetched and item not in by_final_url}
+            omitted += len(unread)
+            break
         fetched.add(url)
         reason = engine._sitemap_url_reject_reason(url, list(seed_origins), check_path=False)
         if reason:
@@ -176,22 +199,22 @@ async def collect_current_site_files(
             continue
         rules = await get_rules(url)
         if rules is None:
-            documents.append(
-                {"url": _safe_url(url), "state": "robots_unavailable", "discovery_source": discovery_source}
-            )
+            document = {"url": _safe_url(url), "state": "robots_unavailable", "discovery_source": discovery_source}
+            documents.append(document)
+            by_requested[url] = document
             complete = False
             continue
         decision = await engine._robots.check(url)
         if not decision.allowed:
-            documents.append(
-                {
-                    "url": _safe_url(url),
-                    "state": "robots_disallowed_not_fetched",
-                    "matched_rule": decision.matched_rule,
-                    "matched_user_agent": decision.matched_user_agent,
-                    "discovery_source": discovery_source,
-                }
-            )
+            document = {
+                "url": _safe_url(url),
+                "state": "robots_disallowed_not_fetched",
+                "matched_rule": decision.matched_rule,
+                "matched_user_agent": decision.matched_user_agent,
+                "discovery_source": discovery_source,
+            }
+            documents.append(document)
+            by_requested[url] = document
             complete = False
             continue
         skipped: list[str] = []
@@ -200,7 +223,9 @@ async def collect_current_site_files(
             # A prefix is not a sitemap: record it and parse nothing from it.
             cut = response is not None or any(reason.startswith("truncated:") for reason in skipped)
             state = "truncated" if cut else "fetch_unavailable"
-            documents.append({"url": _safe_url(url), "state": state, "discovery_source": discovery_source})
+            document = {"url": _safe_url(url), "state": state, "discovery_source": discovery_source}
+            documents.append(document)
+            by_requested[url] = document
             complete = False
             continue
         final_url = urldefrag(response.url or url).url
@@ -225,47 +250,86 @@ async def collect_current_site_files(
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "discovery_source": discovery_source,
         }
-        by_final_url[final_url] = document
+        by_final_url[final_url] = by_requested[url] = document
+        documents.append(document)
         if response.status != 200:
-            document["state"] = (
-                "not_found" if response.status == 404 and discovery_source == "well_known_path" else "http_error"
-            )
-            documents.append(document)
-            if document["state"] != "not_found":
-                complete = False
+            document["state"] = "http_error"
             continue
+        content_type = _header(response.headers, "content-type")
         try:
-            parsed = parser.parse(final_url, response.body, _header(response.headers, "content-type"))
+            parsed = parser.parse(final_url, response.body, content_type)
+            if parsed.kind == "text" and not parsed.urls and response.body.strip():
+                raise ValueError("no URLs in a text sitemap")
         except Exception as exc:
-            document["state"] = "parse_error"
+            parsed = None
             document["parse_error_type"] = type(exc).__name__
-            documents.append(document)
-            complete = False
+        if _is_html_page(response.body, content_type, parsed):
+            document["state"] = "html_page"
+            document.pop("parse_error_type", None)
             continue
-        # The same content again at a guessed path is a copy, not a second sitemap.
-        fingerprint = hashlib.sha256(repr((parsed.kind, parsed.urls, parsed.children)).encode()).hexdigest()
-        first = by_content.get(fingerprint)
-        if first is not None and "well_known_path" in {discovery_source, first["discovery_source"]}:
-            _add_alias(first, url, discovery_source)
-            by_final_url[final_url] = first
-            aliases += 1
+        if parsed is None:
+            document["state"] = "parse_error"
             continue
-        by_content.setdefault(fingerprint, document)
         document["state"] = "parsed"
         document["kind"] = parsed.kind
         document["url_count"] = len(parsed.urls)
         document["child_count"] = len(parsed.children)
         document["content_sha256"] = hashlib.sha256(response.body).hexdigest()
-        documents.append(document)
-        if parsed.kind == "sitemap_index":
-            if depth >= max_depth and parsed.children:
+        fingerprint = hashlib.sha256(repr((parsed.kind, parsed.urls, parsed.children)).encode()).hexdigest()
+        if discovery_source == "well_known_path" and fingerprint in fingerprints:
+            aliases += 1
+        fingerprints.add(fingerprint)
+        # Hold no more URLs than can be reported; a guessed copy may yet be dropped.
+        guessed = discovery_source == "well_known_path"
+        room = max_urls + 1 if guessed else max(0, max_urls + 1 - retained_urls)
+        if len(parsed.urls) > room:
+            complete = False
+        del parsed.urls[room:]
+        retained_urls += 0 if guessed else len(parsed.urls)
+        parsed_documents.append((document, parsed, final_url, fingerprint))
+        if parsed.kind == "sitemap_index" and parsed.children:
+            if depth >= max_depth:
                 complete = False
-                rejected_sitemaps.extend(
-                    {"url": _safe_url(child), "reason": "max_sitemap_depth"} for child in parsed.children
+                rejected_sitemaps.append(
+                    {
+                        "url": _safe_url(parsed.children[0]),
+                        "reason": "max_sitemap_depth",
+                        "omitted_count": len(parsed.children),
+                    }
                 )
             else:
-                # The budget is enforced as each child is taken, after copies are known.
-                queue.extend((child, "sitemap_index_child", depth + 1) for child in parsed.children)
+                for child in parsed.children:
+                    enqueue(child, "sitemap_index_child", depth + 1)
+    if omitted:
+        complete = False
+        rejected_sitemaps.append({"url": None, "reason": "max_sitemaps_budget", "omitted_count": omitted})
+
+    # Every route to each document is now known, so judge what each one was.
+    for document in documents:
+        guessed = document["discovery_source"] == "well_known_path"
+        if guessed and document["state"] == "http_error" and document.get("http_status") == 404:
+            document["state"] = "not_found"
+        if document["state"] in {"http_error", "parse_error"} or (document["state"] == "html_page" and not guessed):
+            complete = False
+    # A guessed path is not a submitted sitemap: its copy of another file is set
+    # aside. Two files the site declares or lists are never merged.
+    originals: dict[str, dict[str, object]] = {}
+    dropped: set[int] = set()
+    for document, _parsed, _final_url, fingerprint in sorted(
+        parsed_documents, key=lambda row: row[0]["discovery_source"] == "well_known_path"
+    ):
+        original = originals.setdefault(fingerprint, document)
+        if original is not document and document["discovery_source"] == "well_known_path":
+            copies = original.setdefault("identical_copies", [])
+            if isinstance(copies, list):
+                routes = document.get("aliases", [])
+                copies.append({"url": document["url"], "discovery_source": document["discovery_source"]})
+                copies.extend(routes if isinstance(routes, list) else [])
+            dropped.add(id(document))
+    documents = [document for document in documents if id(document) not in dropped]
+
+    for document, parsed, final_url, _fingerprint in parsed_documents:
+        if id(document) in dropped:
             continue
         for item in parsed.urls:
             if len(sitemap_entries) >= max_urls:
@@ -595,6 +659,16 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
 
 
 _SOURCE_PRIORITY = {"robots_declared": 0, "malformed_bare_line": 1, "sitemap_index_child": 1, "well_known_path": 2}
+
+
+def _is_html_page(body: bytes, content_type: str | None, parsed: SitemapDocument | None) -> bool:
+    """Whether a 200 response is a web page rather than a sitemap of any kind."""
+    head = body[:4096].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html")):
+        return True
+    if (parsed is not None and (parsed.urls or parsed.children)) or b"<urlset" in head or b"<sitemapindex" in head:
+        return False
+    return "html" in (content_type or "").lower() or b"<!doctype html" in head or b"<html" in head
 
 
 def _add_alias(document: dict[str, object], url: str, discovery_source: str) -> None:

@@ -8,6 +8,7 @@ failed or partial is never reported as a pass (ticket 430).
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -379,6 +380,10 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
                 add(url, "sitemap file lists no URLs")
         elif state == "not_found":
             continue
+        elif state == "html_page":
+            # At a guessed path this means there is no sitemap there.
+            if declared:
+                add(url, "sitemap URL serves an HTML page, not a sitemap")
         elif state == "parse_error":
             # A guessed well-known path often answers with a soft 200 page.
             if declared:
@@ -397,21 +402,27 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         else:
             unknown(f"sitemap file not fetched ({state})")
     for row in rejected:
-        unknown(f"sitemap not fetched ({row.get('reason')})")
+        reason = f"sitemap not fetched ({row.get('reason')})"
+        untested[reason] = untested.get(reason, 0) + (_int(row.get("omitted_count")) or 1)
 
-    seen: dict[str, object] = {}
+    # Where each URL is listed, and how often in each file.
+    listed: dict[str, Counter[str]] = defaultdict(Counter)
+    for entry in entries:
+        listed[str(entry.get("url_digest_sha256") or entry.get("url"))][str(entry.get("source_sitemap"))] += 1
+    seen: set[str] = set()
     uncompared = 0
     for entry in entries:
         url = entry.get("url")
         digest = str(entry.get("url_digest_sha256") or url)
         if digest in seen:
-            same = seen[digest] == entry.get("source_sitemap")
-            add(
-                url,
-                "listed more than once in the same sitemap file" if same else "listed in two different sitemap files",
-            )
             continue
-        seen[digest] = entry.get("source_sitemap")
+        seen.add(digest)
+        files = listed[digest]
+        if len(files) > 1:
+            count = "two" if len(files) == 2 else str(len(files))
+            add(url, f"listed in {count} different sitemap files")
+        if max(files.values()) > 1:
+            add(url, "listed more than once in the same sitemap file")
         if entry.get("lastmod_state") != "credible_or_absent":
             add(url, f"lastmod is {entry.get('lastmod_state') or 'unknown'}")
         if entry.get("admission_state") != "in_scope":
@@ -429,8 +440,10 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         final = _int(entry.get("historical_status"))
         if initial is None:
             unknown("sitemap URL first response status unknown")
-        # A 304 delivered nothing to judge: it is neither a redirect nor a broken page.
-        if initial is not None and 300 <= initial < 400 and not _untested_status(initial):
+        elif _untested_status(initial):
+            unknown("sitemap URL first response was not tested")
+            continue
+        if initial is not None and 300 <= initial < 400:
             add(url, f"redirects (HTTP {initial})")
         elif _untested_status(final):
             unknown("sitemap URL has no saved response")
@@ -472,6 +485,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     if not complete:
         unknown("bounded or incomplete sitemap collection")
 
+    copies = [str(copy.get("url")) for document in documents for copy in _mappings(document.get("identical_copies"))]
     rows: list[dict[str, object]] = [{"url": url, "problem": "; ".join(found)} for url, found in issues.items()]
     gaps: list[dict[str, object]] = [
         {"not_tested": reason, "count": count} for reason, count in sorted(untested.items())
@@ -480,6 +494,12 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         "Current sitemap files and entries, compared with statuses, indexability and canonicals saved by the "
         f"selected run and a bounded live sample of {len(samples):,} URLs."
     )
+    copy_rows: list[dict[str, object]] = []
+    if copies:
+        copy_rows.append({"identical_copies_at_undeclared_paths": len(copies), "urls": copies[:20]})
+        interpretation += (
+            f" Identical copies at undeclared paths, counted once ({len(copies):,}): {', '.join(copies[:20])}."
+        )
     if gaps:
         interpretation += " Not fully tested: " + "; ".join(
             f"{reason} ({number:,})" for reason, number in sorted(untested.items())
@@ -488,7 +508,7 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         status="finding" if rows else "partial" if gaps else "pass",
         interpretation=interpretation,
         evidence=rows,
-        verified_evidence=[*gaps, *documents],
+        verified_evidence=[*gaps, *copy_rows, *documents],
         denominator=_int(coverage.get("unique_sitemap_url_count")),
         tested=max(0, (_int(coverage.get("unique_sitemap_url_count")) or 0) - uncompared),
         coverage_state="partial" if gaps else "complete",

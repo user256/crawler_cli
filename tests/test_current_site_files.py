@@ -737,3 +737,14 @@ async def test_a_huge_index_is_bounded_and_quick():
     assert len(result["rejected_sitemaps"]) <= 5 and len(result["documents"]) <= 40
     omitted = sum(row.get("omitted_count", 1) for row in result["rejected_sitemaps"])
     assert omitted >= 49_900
+
+
+@pytest.mark.asyncio
+async def test_files_that_differ_only_past_the_url_cap_are_not_merged():
+    copy = f"{BASE}/sitemap_index.xml"
+    responses = {
+        _MAIN: _response(_MAIN, _urlset_of(*_LOCS), "application/xml"),
+        copy: _response(copy, _urlset_of(*_LOCS, f"{BASE}/extra"), "application/xml"),
+    }
+    result = await _collect(responses, max_urls=2)
+    assert not any(row.get("identical_copies") for row in result["documents"])

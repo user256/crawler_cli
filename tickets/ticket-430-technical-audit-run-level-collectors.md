@@ -56,7 +56,11 @@ these controls as never collected.
   keyed by final URL, with the other routes listed as aliases); truncation was
   judged before challenge escalation; a configured size cut was labelled a
   sniff; `Charset=` crashed decoding; and 408 could become a finding. All fixed,
-  awaiting re-review. Fresh open and list crawls of a local fixture site (redirect,
+  awaiting re-review. Round six
+  (after the live run passed on 4,061 URLs): the candidate queue is bounded; a
+  guessed path's identical copy is set aside and shown, while declared or listed
+  files are never merged; a guessed path serving HTML means no sitemap there;
+  repeats report both kinds; an untested first response is not judged. Fresh open and list crawls of a local fixture site (redirect,
   HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and
