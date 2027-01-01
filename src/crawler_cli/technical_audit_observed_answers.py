@@ -495,12 +495,15 @@ def _api_requests(record: Json, question: Json, _p: Json | None) -> object:
     if count is None:
         return UNTESTED
     limit = int(dict(question.get("threshold") or {}).get("max_api_requests", 50))
-    uncacheable = list(record.get("uncacheable_api_urls") or [])
+    listed = record.get("uncacheable_api_urls")
+    uncacheable = list(listed) if isinstance(listed, list) else []
     parts = []
     if count > limit:
         parts.append(f"{count} XHR/fetch requests")
     if uncacheable:
         parts.append(f"{len(uncacheable)} uncacheable API responses (first: {uncacheable[0]})")
+    if not parts and not isinstance(listed, list):
+        return UNTESTED
     return "; ".join(parts) or None
 
 
@@ -537,15 +540,16 @@ def _lcp_background(record: Json, _q: Json, _p: Json | None) -> object:
 
 
 def _preconnects(record: Json, _q: Json, _p: Json | None) -> object:
-    if "critical_origins" not in record:
+    critical = record.get("critical_origins")
+    if not isinstance(critical, list):
         return UNTESTED
     origin = _origin(str(record.get("url", "")))
-    hinted = {_origin(str(item)) for item in record.get("preconnect_origins") or []}
-    missing = [
-        str(item)
-        for item in dict.fromkeys(_origin(str(value)) for value in record["critical_origins"] or [])
-        if item and item != origin and item not in hinted
-    ]
+    needed = [item for item in dict.fromkeys(_origin(str(value)) for value in critical) if item and item != origin]
+    hints = record.get("preconnect_origins")
+    if needed and not isinstance(hints, list):
+        return UNTESTED
+    hinted = {_origin(str(item)) for item in hints or []}
+    missing = [item for item in needed if item not in hinted]
     return f"no preconnect for {', '.join(missing)}" if missing else None
 
 
@@ -580,18 +584,27 @@ def _lab_vitals(audit: Json, question: Json, profile: Json | None) -> Evidence:
         measured = False
         for metric, limit in limits.items():
             values = [value for value in (_number(record.get(metric)) for record in members) if value is not None]
-            if not values:
+            if len(values) < len(members):
                 unmeasured.add(metric)
+            if not values:
                 continue
             measured = True
             p75 = _percentile(values, 0.75)
             if p75 > limit:
                 problems.append(f"p75 {metric} {p75:g} > {limit:g} ({len(values)} samples)")
-        images = sum(_int_or_none(record.get("images_total")) or 0 for record in members)
-        missing = sum(_int_or_none(record.get("images_missing_dimensions")) or 0 for record in members)
-        if images:
+        images = missing = counted = 0
+        for record in members:
+            total = _int_or_none(record.get("images_total"))
+            lacking = 0 if total == 0 else _int_or_none(record.get("images_missing_dimensions"))
+            if total is None or lacking is None:
+                unmeasured.add("image dimensions")
+                continue
+            counted += 1
+            images += total
+            missing += lacking
+        if counted:
             measured = True
-            if missing / images > 0.2:
+            if images and missing / images > 0.2:
                 problems.append(f"{missing} of {images} images lack width/height")
         if not measured:
             continue

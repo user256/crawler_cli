@@ -544,3 +544,52 @@ async def test_render_refuses_settings_it_cannot_keep_on_one_origin(setting: dic
         await audit_render_probes.collect_render_observations(
             engine, probe, [("https://example.com/", "home")], eligible_count=1, max_pages=1
         )
+
+
+_VITALS = {"url": "https://example.com/a", "template": "a", "lcp_ms": 100, "cls": 0.0, "inp_ms": 10}
+
+
+def _trace(*records: dict) -> dict:
+    bundle = new_bundle(
+        "qa", [collection("render-trace", list(records), source="t", scope="t", coverage_state="complete")]
+    )
+    return answers(bundle)
+
+
+@pytest.mark.parametrize(
+    "images",
+    [
+        [{}],
+        [{"images_total": 10}],
+        [{"images_missing_dimensions": 0}],
+        [{"images_total": None, "images_missing_dimensions": 0}],
+        [{"images_total": 4, "images_missing_dimensions": 0}, {}],
+    ],
+)
+def test_absent_image_counts_are_never_healthy(images: list[dict]) -> None:
+    assert _trace(*[{**_VITALS, **fields} for fields in images])["Q29"]["status"] != "Healthy"
+
+
+def test_measured_image_counts_decide_q29() -> None:
+    assert _trace({**_VITALS, "images_total": 0})["Q29"]["status"] == "Healthy"
+    broken = {**_VITALS, "images_total": 10, "images_missing_dimensions": 9}
+    assert _trace(broken, _VITALS)["Q29"]["status"] == "Needs validation"
+    assert _trace(broken, _VITALS)["Q29"]["answer"] == "Yes"
+
+
+def test_a_metric_missing_from_some_pages_is_not_healthy() -> None:
+    record = {**_VITALS, "images_total": 0}
+    partial = {key: value for key, value in record.items() if key != "lcp_ms"}
+    assert _trace(record, partial)["Q29"]["status"] != "Healthy"
+
+
+@pytest.mark.parametrize(
+    "qid,fields",
+    [
+        ("Q35", {"api_request_count": 1}),
+        ("Q64", {"critical_origins": None, "preconnect_origins": []}),
+        ("Q64", {"critical_origins": ["https://fonts.example.net"]}),
+    ],
+)
+def test_other_absent_trace_fields_are_untested(qid: str, fields: dict) -> None:
+    assert _trace({**_VITALS, **fields})[qid]["status"] == "Pending"

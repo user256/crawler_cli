@@ -14,6 +14,7 @@ measurements, which the answerers count as untested.
 from __future__ import annotations
 
 import base64
+import contextlib
 import re
 from collections.abc import Mapping, Sequence
 from ipaddress import ip_network
@@ -23,7 +24,7 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 from .auth import AuthConfig
 from .audit_observations import collection
 from .destination_policy import DestinationPolicy
-from .destination_proxy import DestinationProxy
+from .destination_proxy import CHECK_URL, PRIME_URL, USERNAME, DestinationProxy
 from .audit_probes import (
     MAX_REDIRECT_HOPS,
     REFUSED_STATES,
@@ -168,6 +169,7 @@ class PageProbe:
         self.auth_origin: str | None = None
         self._proxy: DestinationProxy | None = None
         self._page: Any = None
+        self.guard_error: str | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -193,7 +195,41 @@ class PageProbe:
             )
         )
         # Chromium skips the proxy for loopback unless told not to.
-        self.context_options["proxy"] = {"server": await self._proxy.start(), "bypass": "<-loopback>"}
+        self.context_options["proxy"] = {
+            "server": await self._proxy.start(),
+            "bypass": "<-loopback>",
+            "username": USERNAME,
+            "password": self._proxy.password,
+        }
+
+    @property
+    def limit_hits(self) -> list[str]:
+        return self._proxy.limit_hits if self._proxy is not None else []
+
+    async def _authenticate(self, page: Any) -> None:
+        """Let the browser authenticate to the proxy without offering the secret to any site.
+
+        Playwright answers every login challenge, a site's 401 included, with the
+        proxy credentials. They are narrowed to a URL only the proxy answers, and
+        the browser keeps them for the proxy once it has used them there.
+        """
+        proxy = self._proxy
+        assert proxy is not None
+        credentials = {"username": USERNAME, "password": proxy.password, "origin": PRIME_URL.rstrip("/")}
+        context = page.context
+        setter = getattr(context, "set_http_credentials", None)
+        if setter is not None:
+            await setter(credentials)
+        else:
+            # Newer Playwright dropped the public method; the protocol call remains.
+            await context._impl_obj._channel.send("setHTTPCredentials", None, {"httpCredentials": credentials})
+        response = await page.goto(PRIME_URL)
+        proxy.secret_offered = None
+        # A refused login may surface as a navigation error; what the proxy saw is the test.
+        with contextlib.suppress(Exception):
+            await page.goto(CHECK_URL)
+        if response is None or response.status != 200 or proxy.secret_offered is not False:
+            raise RuntimeError("the browser's proxy login could not be contained")
 
     async def close(self) -> None:
         if self._proxy is not None:
@@ -227,6 +263,12 @@ class PageProbe:
         self._page = page
         # Context level, so a popup's first request is seen as well.
         await page.context.unroute("**/*", self.route)
+        if self._proxy is not None:
+            try:
+                await self._authenticate(page)
+            except Exception as exc:
+                self.guard_error = f"proxy_login_unavailable: {type(exc).__name__}"
+                raise
         await page.context.route("**/*", self.route)
         await page.add_init_script(_CONTAINMENT_SCRIPT)
         # about:, blob: and javascript: documents make no request, so watch the documents themselves.
@@ -388,9 +430,15 @@ async def _render(engine: Any, probe: PageProbe, url: str) -> tuple[str, str | N
     """Render *url*, admitting each server redirect as a fresh guarded navigation."""
     probe.auth_origin = _auth_origin(probe.auth, url)
     current = url
+    limits_before = len(probe.limit_hits)
+    probe.guard_error = None
     for hop in range(MAX_REDIRECT_HOPS + 1):
         probe.reset()
         fetch = await probe_url(engine, current)
+        if probe.guard_error:
+            return "unavailable", probe.guard_error, None
+        if len(probe.limit_hits) > limits_before:
+            return "capped", f"proxy_limit:{probe.limit_hits[limits_before]}", None
         if probe.refused_navigation:
             return "redirect_refused", probe.refused_navigation, None
         if probe.client_navigation:

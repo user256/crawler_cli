@@ -122,6 +122,14 @@ top-level page.
   private or otherwise denied address and connects to the address it checked.
   This includes each server redirect hop of an iframe or subresource. WebRTC and
   WebTransport, whose UDP the proxy does not carry, are disabled or unusable. The
+  proxy serves only the browser of the current run, which authenticates with a
+  random secret that is never forwarded or stored; a browser that cannot keep it
+  from sites makes the record `unavailable`. Connections (128), heads (64 KiB,
+  10 s), request bodies (10 MiB), responses and each direction of a tunnel
+  (64 MiB), connects (10 s) and unanswered waits (30 s; 120 s for a tunnel,
+  which is longer than a render waits) are bounded; a render during which a
+  bound was reached is `capped` (`proxy_limit:...`). A spare or kept-alive
+  connection that is closed for being quiet loses nothing and is not counted. The
   proxy connects directly, so a render cannot be combined with another proxy,
   Obscura or a CDP endpoint, and an environment proxy is not used.
 - Configured authentication (set through the library; the command has no option
@@ -149,6 +157,8 @@ Limits of these sources:
 - The curl_cffi probes resolve a name to check it before requesting it, but
   connect on their own lookup; the default aiohttp probes and the browser probes
   pin the checked address.
+- A subresource that asks for a login can leave the page loading, so the render
+  is `timeout`.
 - A speculative load is a GET that scope and robots rules do not cover, like any
   other request a page makes for itself. Chromium offers no reliable switch to
   turn speculation rules off.

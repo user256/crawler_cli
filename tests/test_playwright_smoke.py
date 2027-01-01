@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 
+from crawler_cli import destination_proxy
 from crawler_cli.audit_render_probes import PageProbe, collect_render_observations
 from crawler_cli.auth import AuthConfig
 from crawler_cli.backends import PlaywrightBackend
@@ -655,3 +656,70 @@ async def test_credentials_never_leave_their_origin() -> None:
     assert [entry for entry in other_log if entry[2]] == []
     assert {entry[1] for entry in other_log} >= {"/t", "/sub"}
     assert ("GET", "/img", "Bearer smoke-token") in source_log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("challenged", [False, True])
+async def test_render_proxy_login_covers_all_traffic_and_reaches_no_site(challenged: bool) -> None:
+    """A site's own login challenge must not be answered with the proxy secret."""
+    seen: list[str | None] = []
+    paths_seen: set[str] = set()
+    port = 0
+
+    async def handle(request: web.Request) -> web.Response:
+        paths_seen.add(request.path)
+        seen.extend(request.headers.get(name) for name in ("Authorization", "Proxy-Authorization"))
+        if request.path.startswith("/login-"):
+            return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="site"'})
+        if request.path == "/robots.txt":
+            return web.Response(status=404)
+        body = "x"
+        if request.path == "/" and challenged:
+            body = '<main>page</main><img src="/login-image"><script>fetch("/login-fetch")</script>'
+        elif request.path == "/":
+            rules = json.dumps({"prefetch": [{"source": "list", "urls": ["/prefetch"]}]})
+            body = (
+                f'<main>page</main><iframe src="http://localhost:{port}/frame"></iframe>'
+                f'<script type="speculationrules">{rules}</script><script>'
+                "new Worker(URL.createObjectURL(new Blob([`fetch('${location.origin}/worker', {mode: 'no-cors'})`])));"
+                "new WebSocket(`ws://${location.host}/socket`)</script>"
+            )
+        elif request.path == "/frame":
+            body = '<img src="/frame-image">'
+        return web.Response(text=body, content_type="text/html")
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    port = runner.addresses[0][1]
+    probe = PageProbe(mobile=False)
+    try:
+        async with _localhost_engine() as engine:
+            collected = await collect_render_observations(
+                engine, probe, [(f"http://127.0.0.1:{port}/", "home")], eligible_count=1, max_pages=1
+            )
+    finally:
+        await runner.cleanup()
+    record = collected["records"][0]
+    if challenged:
+        # Chromium may leave a challenged subresource pending; that render is then untested.
+        assert record["state"] in {"answered", "timeout"}, record
+        assert paths_seen >= {"/", "/login-image", "/login-fetch"}
+    else:
+        assert record["state"] == "answered", record
+        assert paths_seen >= {"/", "/frame", "/frame-image", "/worker", "/socket", "/prefetch"}
+    assert set(seen) == {None}
+    secret = probe.context_options["proxy"]["password"]
+    encoded = base64.b64encode(f"probe:{secret}".encode()).decode()
+    assert secret not in json.dumps(collected) and encoded not in json.dumps(collected)
+
+
+@pytest.mark.asyncio
+async def test_render_that_loses_a_resource_to_a_proxy_limit_is_untested(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(destination_proxy, "MAX_RESPONSE_BYTES", 2000)
+    routes = {"/": (200, '<main>page</main><script src="/big"></script>', ""), "/big": (200, "x" * 100_000, "")}
+    async with server(routes) as (source, _):
+        record = await _render_one(_render_engine(), f"{source}/", mobile=False)
+    assert (record["state"], record.get("reason")) == ("capped", "proxy_limit:body_size"), record
