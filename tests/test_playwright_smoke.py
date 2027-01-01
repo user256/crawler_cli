@@ -526,9 +526,10 @@ async def test_render_sends_no_udp_past_the_guard() -> None:
     go(window); go(document.getElementById('f').contentWindow);
     </script>"""
     try:
-        async with server({"/": (200, script, "")}) as (source, _):
+        async with server({"/": (200, script, "")}) as (source, log):
             # localhost is a secure context, which WebTransport requires.
-            await _render_one(_render_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+            await _render_one(_localhost_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+            assert "/" in paths(log)
         await asyncio.sleep(0.5)
     finally:
         transport.close()
@@ -569,12 +570,19 @@ async def test_render_sends_no_udp_from_a_worker() -> None:
     </script>"""
     try:
         async with server({"/": (200, top, ""), "/frame": (200, frame, "")}) as (source, log):
-            await _render_one(_render_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
+            await _render_one(_localhost_engine(), source.replace("127.0.0.1", "localhost") + "/", mobile=False)
             assert "/frame" in paths(log)
         await asyncio.sleep(0.5)
     finally:
         transport.close()
     assert received == []
+
+
+def _localhost_engine() -> CrawlEngine:
+    """Permits both loopback addresses "localhost" can resolve to."""
+    engine = _render_engine()
+    engine.config.allow_network_cidrs = ("127.0.0.1/32", "::1/128")
+    return engine
 
 
 def _authenticated(engine: CrawlEngine) -> CrawlEngine:
