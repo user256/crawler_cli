@@ -328,8 +328,7 @@ def _user_agent_headers(config: CrawlConfig, url: str) -> dict[str, str]:
     without ``--custom-ua``). curl_cffi sends an empty header value as given,
     which would blank the impersonated profile's User-Agent.
     """
-    # Per-domain User-Agent override (ticket 080); falls back to config.user_agent.
-    user_agent = config.user_agent_for(url)
+    user_agent = config.effective_user_agent(url)
     return {"User-Agent": user_agent} if user_agent else {}
 
 
@@ -452,6 +451,7 @@ def _merge_header_cookie(header: str, cookies: str) -> str:
     same name, every other name is kept, and no name is sent twice.
     """
     if not cookies:
+        # Sent exactly as typed, a name repeated in it included.
         return header
     by_name = {pair.split("=", 1)[0].strip(): pair.strip() for pair in header.split(";") if pair.strip()}
     return _merge_cookie_header("; ".join(by_name.values()), cookies)

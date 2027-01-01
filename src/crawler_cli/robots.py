@@ -360,7 +360,7 @@ class RobotsPolicyCache:
         self._proxy_pool: ProxyPool | None = build_proxy_pool(config)
 
     def _user_agent_for(self, url: str) -> str:
-        return self.config.user_agent_for(url)
+        return self.config.effective_user_agent(url)
 
     def _select_proxy(self, robots_url: str) -> str | None:
         if self._proxy_pool is not None:
@@ -445,9 +445,10 @@ class RobotsPolicyCache:
         are fetched over http, not https.
 
         Requests go through the configured proxy pool / proxy+auth. Headers
-        carry only the effective per-URL User-Agent — crawl-target cookies,
-        Authorization, and ``request_headers`` are intentionally omitted so
-        site credentials do not leak across hosts on this dedicated session.
+        carry only the effective per-URL User-Agent, whatever option supplied
+        it — crawl-target cookies, Authorization and every other configured
+        header are intentionally omitted so site credentials do not leak across
+        hosts on this dedicated session.
         """
         parsed = urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"

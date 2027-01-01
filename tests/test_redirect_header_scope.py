@@ -15,6 +15,7 @@ from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 from multidict import CIMultiDict
 
+from crawler_cli.engine import CrawlEngine
 from crawler_cli.__main__ import _build_config, _build_parser
 from crawler_cli.archive import discover_historical_urls
 from crawler_cli.backends import (
@@ -492,3 +493,80 @@ def test_guarded_path_merges_header_cookie_by_name(hop, expected):
     chain = _RedirectChain("http://site.test/")
     chain.visit(hop)
     assert _pairs(_guarded_request_headers(config, hop, minimal=False, chain=chain).get("Cookie")) == expected
+
+
+ROBOTS = "User-agent: MyBot\nDisallow: /private\nCrawl-delay: 7\n\nUser-agent: *\nDisallow: /star\n"
+
+
+@pytest_asyncio.fixture
+async def robots_site() -> AsyncIterator[tuple[str, dict[str, str]]]:
+    agents: dict[str, str] = {}
+
+    async def handler(request: web.Request) -> web.Response:
+        agents[request.path] = request.headers.get("User-Agent", "")
+        return web.Response(text=ROBOTS if request.path == "/robots.txt" else "ok")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    try:
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}", agents
+    finally:
+        await runner.cleanup()
+
+
+def _ua_options(source: str, tmp_path) -> tuple[str, ...]:
+    if source == "header":
+        return ("--header", "User-Agent: MyBot/1")
+    path = tmp_path / "headers.txt"
+    path.write_text("user-agent: MyBot/1\n", encoding="utf-8")
+    return ("--headers-file", str(path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["header", "headers-file"])
+@pytest.mark.parametrize(
+    "options",
+    [(), ("--http-backend", "curl_cffi", "--impersonate", "chrome"), ("--custom-ua", "Other/1")],
+    ids=["aiohttp", "impersonate", "over-custom-ua"],
+)
+async def test_robots_uses_the_header_user_agent_that_pages_send(robots_site, tmp_path, options, source):
+    base, agents = robots_site
+    engine = CrawlEngine(_cli_config(f"{base}/", *options, *_ua_options(source, tmp_path)))
+    try:
+        private = await engine._robots.check(f"{base}/private")
+        star = await engine._robots.check(f"{base}/star")
+        delay = await engine._robots.get_crawl_delay(f"{base}/")
+        await engine._bounded_fetch_response(f"{base}/page")
+    finally:
+        await engine.close()
+
+    assert (private.allowed, private.matched_user_agent) == (False, "MyBot")
+    assert star.allowed
+    assert delay == 7
+    assert agents["/robots.txt"] == agents["/page"] == "MyBot/1"
+
+
+@pytest.mark.parametrize("minimal", [True, False])
+def test_guarded_requests_carry_the_header_user_agent_only_to_its_host(minimal):
+    config = _cli_config(
+        "http://site.test/", "--impersonate", "chrome", "--header", "user-agent: MyBot/1", "--header", "X-Key: k"
+    )
+    own = _guarded_request_headers(config, "http://site.test/robots.txt", minimal=minimal)
+    other = _guarded_request_headers(config, "http://other.test/robots.txt", minimal=minimal)
+
+    assert [value for name, value in own.items() if name.lower() == "user-agent"] == ["MyBot/1"]
+    assert ("X-Key" in own) is not minimal
+    assert not [name for name in other if name.lower() in {"user-agent", "x-key"}]
+    # Without an explicit value an impersonated run keeps matching only "*".
+    assert config.effective_user_agent("http://other.test/") == ""
+
+
+def test_header_flag_replaces_the_file_value_in_any_case(tmp_path):
+    options = _ua_options("headers-file", tmp_path)
+    config = _cli_config("http://site.test/", *options, "--header", "User-Agent: Flag/1")
+
+    assert config.auth is not None
+    assert config.auth.custom_headers == {"User-Agent": "Flag/1"}

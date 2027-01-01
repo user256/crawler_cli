@@ -630,6 +630,20 @@ class CrawlConfig:
                 return ua
         return self.user_agent
 
+    def effective_user_agent(self, url: str) -> str:
+        """The User-Agent a request for *url* carries; empty when none is configured.
+
+        Page requests, robots.txt and rule matching all use this. In rising
+        precedence: ``user_agent_for``, ``request_headers`` (``--custom-ua``),
+        then ``--header``/``--headers-file`` on the hosts they are scoped to.
+        """
+        value = self.user_agent_for(url)
+        auth = self.auth
+        scoped = auth.custom_headers if auth and auth.applies_to(url) else {}
+        for headers in (self.request_headers, scoped):
+            value = next((v for name, v in headers.items() if name.lower() == "user-agent"), value)
+        return value
+
     def path_skip_detail(self, url: str) -> str:
         """Return the provenance detail for a URL that was not admitted.
 

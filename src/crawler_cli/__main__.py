@@ -283,7 +283,11 @@ def _collect_request_headers(args: argparse.Namespace) -> dict[str, str]:
                     continue
                 headers.update([_parse_header_line(line, source=f"--headers-file {file_path!r}")])
     for line in getattr(args, "request_header", None) or []:
-        headers.update([_parse_header_line(line, source="--header")])
+        name, value = _parse_header_line(line, source="--header")
+        # Header names ignore case, so this also replaces the file's spelling.
+        for existing in [key for key in headers if key.lower() == name.lower()]:
+            del headers[existing]
+        headers[name] = value
     return headers
 
 
@@ -334,7 +338,8 @@ def _build_auth(args: argparse.Namespace) -> AuthConfig | None:
         password = token
     # Static per-request headers (ticket: Shopify Web Bot Auth signatures and
     # similar pre-issued credentials). They ride on AuthConfig so the existing
-    # host scoping and redirect-stripping apply; they are never sent to robots.txt.
+    # host scoping and redirect-stripping apply; only a User-Agent among them is
+    # sent to robots.txt.
     custom_headers = _collect_request_headers(args)
     if not auth_type and not username and not token:
         if password_flag is not None:
@@ -1733,7 +1738,8 @@ def _add_crawl_args(parser: argparse.ArgumentParser) -> None:
         default=[],
         metavar="'Name: Value'",
         help="Extra request header to send on requests to the primary seed host (repeatable). "
-        "Not sent to robots.txt or to requests addressed to other hosts; a redirect keeps it only "
+        "Only a User-Agent here is also sent to robots.txt and matched against its rules. Nothing here is "
+        "sent on requests addressed to other hosts; a redirect keeps it only "
         "within the registrable domain first requested and never from https to http (User-Agent "
         "is always kept). Use for pre-issued crawler credentials "
         "such as Shopify Web Bot Auth Signature, Signature-Input and Signature-Agent headers.",

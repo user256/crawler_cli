@@ -103,7 +103,7 @@ def build_run_metadata(
     ua = "canonicalbot/0.1"
     if config:
         if job.seed_urls:
-            ua = config.user_agent_for(job.seed_urls[0])
+            ua = config.effective_user_agent(job.seed_urls[0])
         else:
             ua = config.user_agent
 

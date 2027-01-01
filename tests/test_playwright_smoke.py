@@ -676,3 +676,20 @@ async def test_browser_merges_header_cookie_and_cookies_by_name(redirect_site):
 
     await _browser_fetch(f"{base}/away", *options)
     assert "cookie" not in seen["localhost", "/landed"]
+
+
+@pytest.mark.asyncio
+async def test_browser_sends_the_header_user_agent_to_robots_and_pages(redirect_site):
+    base, seen = redirect_site
+    argv = ["crawl", f"{base}/old", "--js", "--destination-guard", "off", "--header", "user-agent: MyBot/1"]
+    if executable := os.environ.get("CRAWLER_CLI_TEST_CHROMIUM"):
+        argv += ["--playwright-executable-path", executable]
+    engine = CrawlEngine(_build_config(_build_parser().parse_args(argv)))
+    try:
+        await engine._robots.check(f"{base}/old")
+        await engine._bounded_fetch_response(f"{base}/old")
+    finally:
+        await engine.close()
+
+    for path in ("/robots.txt", "/old", "/dir/new"):
+        assert seen["127.0.0.1", path]["user-agent"] == "MyBot/1", path
