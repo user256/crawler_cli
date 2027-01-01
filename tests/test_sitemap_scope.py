@@ -233,10 +233,13 @@ async def test_sitemap_rejects_external_page_urls_under_same_host():
 async def test_malformed_sitemap_locations_are_incomplete(monkeypatch):
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
     root = "https://example.com/"
-    pages = {root + "sitemap.xml": (_urlset("https://", "https://example.com:bad/page"), "application/xml"),
-             root: (b"<html>home</html>", "text/html")}
-    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
-                                     respect_robots_txt=False), store=TrackingStore())
+    pages = {
+        root + "sitemap.xml": (_urlset("https://", "https://example.com:bad/page"), "application/xml"),
+        root: (b"<html>home</html>", "text/html"),
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
     engine.backend = TrackingBackend(pages)
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
@@ -248,10 +251,13 @@ async def test_malformed_sitemap_locations_are_incomplete(monkeypatch):
 async def test_html_interstitial_for_declared_sitemap_is_incomplete(monkeypatch):
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TrackingBackend)
     root = "https://example.com/"
-    pages = {root + "sitemap.xml": (b"<html><body>interstitial</body></html>", "text/html"),
-             root: (b"<html>home</html>", "text/html")}
-    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
-                                     respect_robots_txt=False), store=TrackingStore())
+    pages = {
+        root + "sitemap.xml": (b"<html><body>interstitial</body></html>", "text/html"),
+        root: (b"<html>home</html>", "text/html"),
+    }
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
     engine.backend = TrackingBackend(pages)
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
@@ -268,10 +274,10 @@ async def test_later_robots_declaration_upgrades_guessed_sitemap_failure(monkeyp
         async def sitemaps(self, url):
             return ["https://example.com/sitemap.xml"] if url == second else []
 
-    pages = {first: (b"<html>a</html>", "text/html"),
-             second: (b"<html>b</html>", "text/html")}
-    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
-                                     respect_robots_txt=False), store=TrackingStore())
+    pages = {first: (b"<html>a</html>", "text/html"), second: (b"<html>b</html>", "text/html")}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
     engine.backend = TrackingBackend(pages)
     engine._robots = LaterDeclaration()
     job = await engine.crawl_open([first, second], max_urls=10)
@@ -290,10 +296,10 @@ async def test_truncated_declared_sitemap_is_reported_as_incomplete(monkeypatch)
 
     monkeypatch.setattr("crawler_cli.engine.AiohttpBackend", TruncatedSitemapBackend)
     root = "https://example.com/"
-    pages = {root + "sitemap.xml": (_urlset(root + "a"), "application/xml"),
-             root: (b"<html>home</html>", "text/html")}
-    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True,
-                                     respect_robots_txt=False), store=TrackingStore())
+    pages = {root + "sitemap.xml": (_urlset(root + "a"), "application/xml"), root: (b"<html>home</html>", "text/html")}
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, respect_robots_txt=False), store=TrackingStore()
+    )
     engine.backend = TruncatedSitemapBackend(pages)
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)
@@ -311,8 +317,10 @@ async def test_sitemap_depth_limit_is_reported_as_incomplete(monkeypatch):
         root + "child.xml": (_sitemap_index(root + "grandchild.xml"), "application/xml"),
         root: (b"<html>home</html>", "text/html"),
     }
-    engine = CrawlEngine(CrawlConfig(max_concurrency=1, discover_sitemaps=True, sitemap_max_depth=1,
-                                     respect_robots_txt=False), store=TrackingStore())
+    engine = CrawlEngine(
+        CrawlConfig(max_concurrency=1, discover_sitemaps=True, sitemap_max_depth=1, respect_robots_txt=False),
+        store=TrackingStore(),
+    )
     engine.backend = TrackingBackend(pages)
     engine._robots = FakeRobots(sitemaps=[root + "sitemap.xml"])
     job = await engine.crawl_open([root], max_urls=10)

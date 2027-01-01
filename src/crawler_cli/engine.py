@@ -14,7 +14,14 @@ from urllib.parse import urlparse
 
 from .amp import is_amp_url_shape
 from .archive import discover_historical_urls
-from .backends import AiohttpBackend, CurlCffiBackend, ObscuraFetchBackend, PlaywrightBackend, RateLimiter, build_backend
+from .backends import (
+    AiohttpBackend,
+    CurlCffiBackend,
+    ObscuraFetchBackend,
+    PlaywrightBackend,
+    RateLimiter,
+    build_backend,
+)
 from .budget import RunBudget, RunBudgetExhausted
 from .challenge import detect_challenge
 from .circuit_breaker import CircuitBreaker, CircuitBreakerRegistry, CircuitState
@@ -413,8 +420,12 @@ class CrawlEngine:
                     # A partial-content response is not a complete
                     # representation even when the transport read all bytes.
                     static_link_inventory.update(state="partial", reason="partial_content", truncated=True)
-                elif (challenge_kind is None and response.status == 200 and raw_html is not None
-                      and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"):
+                elif (
+                    challenge_kind is None
+                    and response.status == 200
+                    and raw_html is not None
+                    and (content_type or "").split(";", 1)[0].strip().lower() == "text/html"
+                ):
                     if (
                         type(self.backend) not in (AiohttpBackend, CurlCffiBackend)
                         or self.config.backend == "playwright"
@@ -632,9 +643,13 @@ class CrawlEngine:
             job.crawl_run_status = "interrupted"
         elif job.budget_stop_reason is not None:
             job.crawl_run_status = "partial_budget_exhausted"
-        elif (len(job.results) != len(job.seed_urls)
-              or any(not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results)
-              or job.persist_error_count):
+        elif (
+            len(job.results) != len(job.seed_urls)
+            or any(
+                not r.static_link_inventory or r.static_link_inventory.get("state") != "complete" for r in job.results
+            )
+            or job.persist_error_count
+        ):
             job.crawl_run_status = "complete_with_errors"
         else:
             job.crawl_run_status = "complete"
@@ -830,8 +845,9 @@ class CrawlEngine:
             if page_budget is not None and len(all_page_urls) >= page_budget:
                 limited = True
                 break
-            if any(sm_url not in fetched and depth > self.config.sitemap_max_depth
-                   for sm_url, _, depth in current_level):
+            if any(
+                sm_url not in fetched and depth > self.config.sitemap_max_depth for sm_url, _, depth in current_level
+            ):
                 limited = True
             # Filter out already-fetched or too-deep items.
             to_fetch_now = [
@@ -1451,8 +1467,18 @@ class CrawlEngine:
                 else "partial_budget_exhausted"
                 if job.budget_stop_reason is not None
                 else "complete_with_errors"
-                if (resume or job.persist_error_count or job.frontier_mark_done_error_count or enqueue_failed_batches
-                    or budget_omitted_candidates or sitemap_limited or sitemap_failed or noncomplete_pages or queued_count or pending_count)
+                if (
+                    resume
+                    or job.persist_error_count
+                    or job.frontier_mark_done_error_count
+                    or enqueue_failed_batches
+                    or budget_omitted_candidates
+                    or sitemap_limited
+                    or sitemap_failed
+                    or noncomplete_pages
+                    or queued_count
+                    or pending_count
+                )
                 else "complete"
             )
             job.crawl_run_status = crawl_run_status

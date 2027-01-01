@@ -212,6 +212,7 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
     soup = parse_html(html)
     base = document_url
     base_tag = soup.find("base", href=True)
+
     # urllib's URL join/parser erase a syntactically present empty query. Portal
     # identity distinguishes it, so refusing completeness avoids a false green.
     def has_empty_query(value: str) -> bool:
@@ -222,8 +223,11 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
         if base_tag is not None:
             base = urljoin(document_url, str(base_tag.get("href", "")))
         parsed_base = urlparse(base)
-        if (parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname
-            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)):
+        if (
+            parsed_base.scheme not in {"http", "https"}
+            or not parsed_base.hostname
+            or any(ch.isspace() or ord(ch) < 32 for ch in parsed_base.hostname)
+        ):
             raise ValueError("unsupported base")
         # urllib parses a malformed or out-of-range port lazily.
         _ = parsed_base.port
@@ -258,8 +262,7 @@ def extract_static_anchor_inventory(html: str, document_url: str) -> dict[str, o
             if has_empty_query(href):
                 reason = "ambiguous_empty_query"
                 continue
-            if (not parsed.netloc or not parsed.hostname
-                or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname)):
+            if not parsed.netloc or not parsed.hostname or any(ch.isspace() or ord(ch) < 32 for ch in parsed.hostname):
                 reason = "invalid_destination"
                 continue
             _ = parsed.port
