@@ -678,3 +678,26 @@ def test_a_304_live_sample_is_untested_not_a_finding() -> None:
 def test_a_redirect_that_ends_in_304_is_still_a_redirect_finding() -> None:
     page = {**_GOOD_PAGE, "initial_status_code": 301, "final_status_code": 304}
     assert _check(_site_audit(pages={_PAGE: page}), "sitemap-integrity")["status"] == "finding"
+
+
+def test_a_repeated_sitemap_url_says_which_kind_of_repeat_it_is() -> None:
+    within = _check(_site_audit(locs=(_PAGE, _PAGE)), "sitemap-integrity")
+    assert "listed more than once in the same sitemap file" in str(within["evidence"])
+    other = f"{BASE}/other.xml"
+    across = _site_audit(
+        robots=f"User-agent: *\nSitemap: {_SITEMAP}\nSitemap: {other}\n",
+        responses={other: _response(other, _urlset(_PAGE, f"{BASE}/only-here"), "application/xml")},
+    )
+    assert "listed in two different sitemap files" in str(_check(across, "sitemap-integrity")["evidence"])
+
+
+@pytest.mark.parametrize("status", [0, 304, 408, 429, 500, 502, 524])
+def test_untested_statuses_are_never_findings(status) -> None:
+    saved = _site_audit(pages={_PAGE: {**_GOOD_PAGE, "initial_status_code": status, "final_status_code": status}})
+    live = _site_audit(responses={_PAGE: _response(_PAGE, b"", "text/html", status=status)})
+    declared = _site_audit(sitemap_status=status)
+    for audit in (saved, live, declared):
+        check = _check(audit, "sitemap-integrity")
+        assert check["status"] == "partial" and check["affected_count"] == 0, check["evidence"]
+    robots = _check(_site_audit(robots="", robots_status=status), "robots-controls")
+    assert robots["status"] == "partial"

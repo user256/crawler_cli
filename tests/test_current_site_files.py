@@ -10,7 +10,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _read_budgeted_body, fetch_purpose
+from crawler_cli.backends import AiohttpBackend, CurlCffiBackend, _decode_body, _read_budgeted_body, fetch_purpose
 from crawler_cli.config import CrawlConfig
 from crawler_cli.engine import CrawlEngine
 from crawler_cli.current_site_files import build_site_file_scope, collect_current_site_files, project_current_site_files
@@ -463,3 +463,141 @@ async def test_a_chunked_binary_body_after_a_redirect_is_marked_or_read_whole(ba
     finally:
         await backend.close()
         await server.close()
+
+
+def _urlset_of(*locs: str) -> bytes:
+    body = "".join(f"<url><loc>{loc}</loc></url>" for loc in locs)
+    return f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{body}</urlset>'.encode()
+
+
+def _redirected(source: str, target: str, body: bytes) -> FetchResponse:
+    response = _response(target, body, "application/xml")
+    response.requested_url = source
+    response.redirect_chain = [{"url": source, "status": 301}]
+    return response
+
+
+async def _collect(responses, robots_sitemaps=(), **bounds):
+    rules = _RobotsRules(
+        "example.com", "User-agent: *\n" + "".join(f"Sitemap: {url}\n" for url in robots_sitemaps), status=200
+    )
+    missing = {path: _response(path, b"", "text/plain", status=404) for path in discover_sitemap_paths(BASE)}
+    return await collect_current_site_files(
+        _Engine({**missing, **responses}, rules),  # type: ignore[arg-type]
+        seed_origins=[BASE],
+        allowed_hosts=set(),
+        historical_pages={},
+        max_live_samples=0,
+        **bounds,
+    )
+
+
+_MAIN = f"{BASE}/sitemap.xml"
+_LOCS = (f"{BASE}/a", f"{BASE}/b", f"{BASE}/c")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declared", [True, False])
+async def test_guessed_paths_redirecting_to_a_sitemap_read_it_once(declared):
+    body = _urlset_of(*_LOCS)
+    aliases = [f"{BASE}/sitemap_index.xml", f"{BASE}/wp-sitemap.xml"]
+    responses = {_MAIN: _response(_MAIN, body, "application/xml")}
+    responses.update({url: _redirected(url, _MAIN, body) for url in aliases})
+    # The caps allow exactly one copy.
+    result = await _collect(responses, [_MAIN] if declared else [], max_urls=4)
+
+    assert result["sitemap_entry_count"] == 3 and result["duplicate_sitemap_url_count"] == 0
+    assert result["complete"] is True
+    [document] = [row for row in result["documents"] if row["state"] == "parsed"]
+    assert document["discovery_source"] == ("robots_declared" if declared else "well_known_path")
+    assert document["url"] == _MAIN
+    assert {row["url"] for row in document["aliases"]} == set(aliases)
+
+
+@pytest.mark.asyncio
+async def test_aliases_do_not_use_up_the_sitemap_budget():
+    body = _urlset_of(f"{BASE}/a")
+    first, second = f"{BASE}/one.xml", f"{BASE}/two.xml"
+    other = f"{BASE}/other.xml"
+    responses = {
+        first: _response(first, body, "application/xml"),
+        second: _redirected(second, first, body),
+        other: _response(other, _urlset_of(f"{BASE}/z"), "application/xml"),
+    }
+    result = await _collect(responses, [first, second, other], max_sitemaps=2)
+    assert [row["url"] for row in result["entries"]] == [f"{BASE}/a", f"{BASE}/z"]
+
+
+@pytest.mark.asyncio
+async def test_identical_copies_at_guessed_paths_are_read_once():
+    body = _urlset_of(*_LOCS)
+    copy = f"{BASE}/wp-sitemap.xml"
+    responses = {url: _response(url, body, "application/xml") for url in (_MAIN, copy)}
+    result = await _collect(responses)
+    assert result["sitemap_entry_count"] == 3 and result["duplicate_sitemap_url_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_identical_files_that_are_both_declared_are_still_two_files():
+    body = _urlset_of(f"{BASE}/a")
+    first, second = f"{BASE}/one.xml", f"{BASE}/two.xml"
+    result = await _collect({url: _response(url, body, "application/xml") for url in (first, second)}, [first, second])
+    assert result["duplicate_sitemap_url_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_declared_index_child_is_preferred_to_a_guessed_path():
+    index, child = f"{BASE}/index.xml", f"{BASE}/child.xml"
+    body = _urlset_of(f"{BASE}/a")
+    index_body = (
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"<sitemap><loc>{child}</loc></sitemap></sitemapindex>"
+    ).encode()
+    responses = {
+        index: _response(index, index_body, "application/xml"),
+        child: _response(child, body, "application/xml"),
+        _MAIN: _response(_MAIN, body, "application/xml"),
+    }
+    result = await _collect(responses, [index])
+    [entry] = result["entries"]
+    assert entry["source_sitemap"] == child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_class", [AiohttpBackend, CurlCffiBackend])
+async def test_a_cut_by_the_configured_limit_is_not_called_a_sniff(backend_class):
+    server = await _serve({"/file": (b"x" * 2000, _BINARY)})
+    backend = backend_class(CrawlConfig(destination_guard="off", max_response_bytes=100))
+    try:
+        response = await backend.fetch(str(server.make_url("/file")))
+        assert len(response.body) == 100 and response.body_truncated is True
+        assert response.body_sniffed is False
+    finally:
+        await backend.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_policy_path_does_not_call_a_configured_cut_a_sniff():
+    server = await _serve({"/file": (b"x" * 2000, _BINARY)})
+    backend = AiohttpBackend(_local_config("pinned", max_response_bytes=100, challenge_escalate_to_browser=False))
+    try:
+        response = await backend.fetch_for_purpose(str(server.make_url("/file")), "initial")
+        assert response.body_truncated is True and response.body_sniffed is False
+    finally:
+        await backend.close()
+        await server.close()
+
+
+@pytest.mark.parametrize(
+    ("content_type", "expected"),
+    [
+        ("text/html; Charset=ISO-8859-1", "café"),
+        ('text/html; CHARSET="iso-8859-1"; x=y', "café"),
+        ("text/html; charset=no-such-codec", "caf\ufffd"),
+        ("text/html; charset=hex", "caf\ufffd"),
+        ("text/html; charset=", "caf\ufffd"),
+    ],
+)
+def test_the_charset_parameter_is_read_in_any_case_and_quoting(content_type, expected):
+    assert _decode_body(b"caf\xe9", content_type) == expected
