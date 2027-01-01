@@ -402,5 +402,7 @@ def test_host_with_port_is_not_read_as_credentials(name: str) -> None:
         f"{USER}:1234=5@example.test=robots.txt",
         "https://first.last:1234=5@example.test=robots.txt",
         f"{USER}:{USER}@example.test:8080=robots.txt",
+        "abc:def:123=secret@example.test",
+        "[abc:def]:123=secret@example.test",
     ):
         assert refused(value), value

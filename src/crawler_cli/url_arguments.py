@@ -7,6 +7,7 @@ choices or numbers need no entry.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Callable
 
@@ -14,12 +15,20 @@ from .url_credentials import has_userinfo
 
 # A scheme or a leading ``//``; the bound keeps the match linear.
 _URL_PREFIX = re.compile(r"\s*(?:[a-zA-Z][a-zA-Z0-9+.\-]{0,31}:)?//")
-# A complete host: a dotted name, localhost or a bracketed IPv6 address, each with
-# an optional port, or a bare IPv6 address.
-_PLAIN_HOST = re.compile(
-    r"(?:(?:[\w\-]+(?:\.[\w\-]+)+|localhost|\[[0-9a-f:.]+\])(?::\d{1,5})?|[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})",
-    re.IGNORECASE,
-)
+# A dotted name, localhost or a bracketed IPv6 address, each with an optional port.
+_PLAIN_HOST = re.compile(r"(?:[\w\-]+(?:\.[\w\-]+)+|localhost|\[([0-9a-f:.]+)\])(?::\d{1,5})?", re.IGNORECASE)
+
+
+def _is_plain_host(text: str) -> bool:
+    """Whether *text* is a complete host, with or without a port."""
+    match = _PLAIN_HOST.fullmatch(text)
+    if match and not match[1]:
+        return True
+    try:
+        ipaddress.IPv6Address(match[1] if match else text)
+    except ValueError:
+        return False
+    return True
 
 
 def split_pair(item: str) -> tuple[str, str, str]:
@@ -51,7 +60,7 @@ def _host_value(item: str) -> bool:
     # A plain host or file name may hold an "@" after the "="; only a head that
     # has a scheme, "//" or ":" can be the start of "user:password". A complete
     # "host:port" is read as a host, not as a dotted user name and a numeric password.
-    if _PLAIN_HOST.fullmatch(head.strip()):
+    if _is_plain_host(head.strip()):
         return False
     return has_userinfo(head) or (":" in head or head.startswith("//")) and _cut_userinfo(head, tail)
 
