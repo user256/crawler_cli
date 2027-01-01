@@ -1416,6 +1416,19 @@ _OVERLAY_CASES: list[tuple[str, float, str | None]] = [
         _CARD_SHARE,
         "cookie-consent",
     ),
+    # A dimmer that has not faded in yet is not seen.
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;opacity:0}</style>"
+        '<div id=w style="position:fixed;inset:0;pointer-events:none"></div>',
+        0.0,
+        None,
+    ),
+    (
+        "<style>#w::before{content:'';position:fixed;inset:0;background:#000;visibility:hidden}</style>"
+        '<div id=w style="position:fixed;inset:0;pointer-events:none"></div>',
+        0.0,
+        None,
+    ),
     # 10340 of 20678 points: just above half, where rounding would lose the finding.
     (
         '<div style="position:fixed;left:0;right:0;bottom:0;height:420px;background:#eee">Offer</div>'

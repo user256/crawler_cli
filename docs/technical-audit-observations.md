@@ -198,8 +198,8 @@ when there are several. It is 0 with a null kind when there is none.
   paints there (a background of at least 5% alpha, an image or other replaced
   content, or a dimming pseudo-element). A positioned, painted `::before` or
   `::after` counts only as a dimmer, when its used width times height is at least
-  half the viewport's area; a smaller one is decoration, and its host counts only
-  if it paints by itself. Clear wrappers cover nothing;
+  half the viewport's area and it is visible at 10% opacity or more; a smaller one
+  is decoration, and its host counts only if it paints by itself. Clear wrappers cover nothing;
   click-through (`pointer-events: none`) overlays still count. Layers behind the
   page or under 10% opacity do not.
 - A backdrop, the dialog over it and any other bar all add to the share. A modal
