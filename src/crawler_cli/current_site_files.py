@@ -166,11 +166,11 @@ async def collect_current_site_files(
         if known is not None:
             _add_alias(known, url, discovery_source)
         elif priority < queued.get(url, len(queues)):
-            queued[url] = priority
             if len(queues[priority]) < queue_limit:
+                queued[url] = priority
                 queues[priority].append((url, discovery_source, depth))
-            else:
-                omitted += 1
+            elif url not in queued:
+                omitted += 1  # a reference: the URL is not remembered, so repeats count again
 
     for url, discovery_source, depth in sitemap_urls:
         enqueue(url, discovery_source, depth)
@@ -200,6 +200,7 @@ async def collect_current_site_files(
         rules = await get_rules(url)
         if rules is None:
             document = {"url": _safe_url(url), "state": "robots_unavailable", "discovery_source": discovery_source}
+            document["url_digest_sha256"] = _digest(url)
             documents.append(document)
             by_requested[url] = document
             complete = False
@@ -212,6 +213,7 @@ async def collect_current_site_files(
                 "matched_rule": decision.matched_rule,
                 "matched_user_agent": decision.matched_user_agent,
                 "discovery_source": discovery_source,
+                "url_digest_sha256": _digest(url),
             }
             documents.append(document)
             by_requested[url] = document
@@ -224,6 +226,7 @@ async def collect_current_site_files(
             cut = response is not None or any(reason.startswith("truncated:") for reason in skipped)
             state = "truncated" if cut else "fetch_unavailable"
             document = {"url": _safe_url(url), "state": state, "discovery_source": discovery_source}
+            document["url_digest_sha256"] = _digest(url)
             documents.append(document)
             by_requested[url] = document
             complete = False
@@ -235,6 +238,7 @@ async def collect_current_site_files(
             continue
         document = {
             "url": _safe_url(url),
+            "url_digest_sha256": _digest(url),
             "final_url": _safe_url(response.url),
             "http_status": response.status,
             "content_type": _header(response.headers, "content-type"),
@@ -300,6 +304,7 @@ async def collect_current_site_files(
             else:
                 for child in parsed.children:
                     enqueue(child, "sitemap_index_child", depth + 1)
+            parsed.children.clear()  # queued or counted; child_count keeps the total
     if omitted:
         complete = False
         rejected_sitemaps.append({"url": None, "reason": "max_sitemaps_budget", "omitted_count": omitted})
@@ -340,8 +345,9 @@ async def collect_current_site_files(
                 {
                     "url": _safe_url(item.loc),
                     "_raw_url": item.loc,
-                    "url_digest_sha256": hashlib.sha256(item.loc.encode()).hexdigest(),
+                    "url_digest_sha256": _digest(item.loc),
                     "source_sitemap": _safe_url(final_url),
+                    "source_sitemap_digest_sha256": _digest(final_url),
                     "lastmod": item.lastmod,
                     "lastmod_state": _lastmod_state(item.lastmod),
                     "hreflang": [
@@ -594,13 +600,16 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
     for (crawl_state, locale, template), url, entry in selected:
         rules = await get_rules(url)
         if rules is None:
-            samples.append({"url": _safe_url(url), "state": "robots_unavailable_no_fetch"})
+            samples.append(
+                {"url": _safe_url(url), "url_digest_sha256": _digest(url), "state": "robots_unavailable_no_fetch"}
+            )
             continue
         decision = await engine._robots.check(url)
         if not decision.allowed:
             samples.append(
                 {
                     "url": _safe_url(url),
+                    "url_digest_sha256": _digest(url),
                     "state": "robots_disallowed_not_fetched",
                     "matched_rule": decision.matched_rule,
                     "matched_user_agent": decision.matched_user_agent,
@@ -611,6 +620,7 @@ async def _fetch_live_samples(engine, entries, *, historical_pages, max_samples,
         response = await engine._bounded_fetch_response(url, on_skip=skipped.append)
         sample = {
             "url": _safe_url(url),
+            "url_digest_sha256": _digest(url),
             "crawl_state": crawl_state,
             "locale_stratum": locale,
             "template_path_stratum": template,
@@ -671,11 +681,17 @@ def _is_html_page(body: bytes, content_type: str | None, parsed: SitemapDocument
     return "html" in (content_type or "").lower() or b"<!doctype html" in head or b"<html" in head
 
 
+def _digest(url: str) -> str:
+    """Identify a URL whose redacted display may match another's."""
+    return hashlib.sha256(url.encode()).hexdigest()
+
+
 def _add_alias(document: dict[str, object], url: str, discovery_source: str) -> None:
     """Record another route to a document already read."""
     aliases = document.setdefault("aliases", [])
-    alias = {"url": _safe_url(url), "discovery_source": discovery_source}
-    if isinstance(aliases, list) and alias["url"] != document.get("url") and alias not in aliases:
+    digest = _digest(url)
+    alias = {"url": _safe_url(url), "url_digest_sha256": digest, "discovery_source": discovery_source}
+    if isinstance(aliases, list) and digest != document.get("url_digest_sha256") and alias not in aliases:
         aliases.append(alias)
     # A document the site declares by any route is a declared one.
     if _SOURCE_PRIORITY[discovery_source] < _SOURCE_PRIORITY[str(document["discovery_source"])]:

@@ -62,6 +62,10 @@ these controls as never collected.
   files are never merged; a guessed path serving HTML means no sitemap there;
   repeats report both kinds; an untested first response is not judged. Fresh open and list crawls of a local fixture site (redirect,
   HTML and plain-text 404s, PDF, robots-blocked URL) pass run integrity in CI.
+- Round seven: only URLs admitted to a queue are remembered (the rest are
+  counted as omitted references) and indexes drop their child lists; sitemap and
+  page identity uses a digest of the full URL, so query variants stay distinct
+  while displayed redacted; `lastmod` is checked on every occurrence.
 - `technical_audit_context()` again returns `seed_origins`,
   `authorization_scope_active`, `authorization_scope_digest` and
   `portal_connection_policy_active`. PR #118 had dropped them, which broke

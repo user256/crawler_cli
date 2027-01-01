@@ -354,11 +354,12 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     documents = _mappings(inventory.get("documents"))
     entries = _mappings(inventory.get("entries"))
     rejected = _mappings(inventory.get("rejected_sitemaps"))
-    issues: dict[str, list[str]] = {}
+    # Keyed by the full URL's digest: redacted displays of different URLs can match.
+    issues: dict[str, tuple[str, list[str]]] = {}
     untested: dict[str, int] = {}
 
-    def add(url: object, issue: str) -> None:
-        found = issues.setdefault(str(url), [])
+    def add(url: object, issue: str, digest: object = None) -> None:
+        _, found = issues.setdefault(str(digest or url), (str(url), []))
         if issue not in found:
             found.append(issue)
 
@@ -374,62 +375,67 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
     for document in documents:
         state = document.get("state")
         url = document.get("url")
+        identity = document.get("url_digest_sha256")
         declared = document.get("discovery_source") != "well_known_path"
         if state == "parsed":
             if declared and not document.get("url_count") and not document.get("child_count"):
-                add(url, "sitemap file lists no URLs")
+                add(url, "sitemap file lists no URLs", identity)
         elif state == "not_found":
             continue
         elif state == "html_page":
             # At a guessed path this means there is no sitemap there.
             if declared:
-                add(url, "sitemap URL serves an HTML page, not a sitemap")
+                add(url, "sitemap URL serves an HTML page, not a sitemap", identity)
         elif state == "parse_error":
             # A guessed well-known path often answers with a soft 200 page.
             if declared:
-                add(url, "sitemap file does not parse")
+                add(url, "sitemap file does not parse", identity)
         elif state == "http_error":
             status = _int(document.get("http_status"))
             if status is not None and 400 <= status < 500 and status not in {401, 403} and not _untested_status(status):
                 # A guessed path answering 4xx is not a sitemap the site claims.
                 if declared:
-                    add(url, f"sitemap file returns HTTP {status}")
+                    add(url, f"sitemap file returns HTTP {status}", identity)
             else:
                 unknown(f"sitemap file answered HTTP {status}")
         elif state == "robots_disallowed_not_fetched":
             if declared:
-                add(url, "declared sitemap is disallowed by robots.txt")
+                add(url, "declared sitemap is disallowed by robots.txt", identity)
         else:
             unknown(f"sitemap file not fetched ({state})")
     for row in rejected:
-        reason = f"sitemap not fetched ({row.get('reason')})"
+        what = "sitemap references omitted" if row.get("omitted_count") else "sitemap not fetched"
+        reason = f"{what} ({row.get('reason')})"
         untested[reason] = untested.get(reason, 0) + (_int(row.get("omitted_count")) or 1)
 
     # Where each URL is listed, and how often in each file.
     listed: dict[str, Counter[str]] = defaultdict(Counter)
     for entry in entries:
-        listed[str(entry.get("url_digest_sha256") or entry.get("url"))][str(entry.get("source_sitemap"))] += 1
+        listed[str(entry.get("url_digest_sha256") or entry.get("url"))][
+            str(entry.get("source_sitemap_digest_sha256") or entry.get("source_sitemap"))
+        ] += 1
     seen: set[str] = set()
     uncompared = 0
     for entry in entries:
         url = entry.get("url")
         digest = str(entry.get("url_digest_sha256") or url)
+        # Per-entry metadata belongs to the occurrence, so check it before counting the URL once.
+        if entry.get("lastmod_state") != "credible_or_absent":
+            add(url, f"lastmod is {entry.get('lastmod_state') or 'unknown'}", digest)
         if digest in seen:
             continue
         seen.add(digest)
         files = listed[digest]
         if len(files) > 1:
             count = "two" if len(files) == 2 else str(len(files))
-            add(url, f"listed in {count} different sitemap files")
+            add(url, f"listed in {count} different sitemap files", digest)
         if max(files.values()) > 1:
-            add(url, "listed more than once in the same sitemap file")
-        if entry.get("lastmod_state") != "credible_or_absent":
-            add(url, f"lastmod is {entry.get('lastmod_state') or 'unknown'}")
+            add(url, "listed more than once in the same sitemap file", digest)
         if entry.get("admission_state") != "in_scope":
-            add(url, "outside the crawl scope")
+            add(url, "outside the crawl scope", digest)
             continue
         if entry.get("robots_allowed") is False:
-            add(url, "disallowed by robots.txt")
+            add(url, "disallowed by robots.txt", digest)
         elif entry.get("robots_allowed") is None:
             unknown("sitemap URL not evaluated against robots.txt")
         if entry.get("historical_crawl") != "crawled":
@@ -444,18 +450,18 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
             unknown("sitemap URL first response was not tested")
             continue
         if initial is not None and 300 <= initial < 400:
-            add(url, f"redirects (HTTP {initial})")
+            add(url, f"redirects (HTTP {initial})", digest)
         elif _untested_status(final):
             unknown("sitemap URL has no saved response")
         elif final != 200:
-            add(url, f"returned HTTP {final} in the crawl")
+            add(url, f"returned HTTP {final} in the crawl", digest)
         else:
             if entry.get("historical_indexable") is False:
-                add(url, "not indexable in the crawl")
+                add(url, "not indexable in the crawl", digest)
             elif entry.get("historical_indexable") is not True:
                 unknown("sitemap URL indexability unknown")
             if entry.get("historical_canonical_state") == "noncanonical":
-                add(url, "canonicalises to another URL")
+                add(url, "canonicalises to another URL", digest)
             elif entry.get("historical_canonical_state") not in {"declared_self", "implicit_self"}:
                 unknown("sitemap URL canonical unknown")
     samples = _mappings(inventory.get("live_samples"))
@@ -466,11 +472,11 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         if sample.get("state") != "fetched" or status in {401, 403} or _untested_status(status):
             unknown("live sample could not be checked")
         elif status != 200:
-            add(sample.get("url"), f"returns HTTP {status} live")
+            add(sample.get("url"), f"returns HTTP {status} live", sample.get("url_digest_sha256"))
         elif sample.get("redirect_chain"):
-            add(sample.get("url"), "redirects live")
+            add(sample.get("url"), "redirects live", sample.get("url_digest_sha256"))
         elif sample.get("indexable_by_saved_directives") is False:
-            add(sample.get("url"), "noindex live")
+            add(sample.get("url"), "noindex live", sample.get("url_digest_sha256"))
         elif sample.get("body_truncated"):
             unknown("live sample cut off by the size limit")
         elif sample.get("indexable_by_saved_directives") is not True:
@@ -486,7 +492,11 @@ def _sitemap_integrity(coverage: Mapping[str, object], inventory: Mapping[str, o
         unknown("bounded or incomplete sitemap collection")
 
     copies = [str(copy.get("url")) for document in documents for copy in _mappings(document.get("identical_copies"))]
-    rows: list[dict[str, object]] = [{"url": url, "problem": "; ".join(found)} for url, found in issues.items()]
+    shown = Counter(url for url, _found in issues.values())
+    rows: list[dict[str, object]] = [
+        {"url": url, "problem": "; ".join(found), **({"url_digest_sha256": digest} if shown[url] > 1 else {})}
+        for digest, (url, found) in issues.items()
+    ]
     gaps: list[dict[str, object]] = [
         {"not_tested": reason, "count": count} for reason, count in sorted(untested.items())
     ]

@@ -18,7 +18,7 @@ from crawler_cli.current_site_files import build_site_file_scope, collect_curren
 from crawler_cli.technical_audit_run_checks import current_site_checks
 from crawler_cli.models import FetchResponse
 from crawler_cli.robots import RobotsPolicyCache, _RobotsRules
-from crawler_cli.sitemap import discover_sitemap_paths
+from crawler_cli.sitemap import SitemapParser, discover_sitemap_paths
 
 
 BASE = "https://example.com"
@@ -748,3 +748,84 @@ async def test_files_that_differ_only_past_the_url_cap_are_not_merged():
     }
     result = await _collect(responses, max_urls=2)
     assert not any(row.get("identical_copies") for row in result["documents"])
+
+
+@pytest.mark.asyncio
+async def test_overflow_counts_references_and_indexes_release_their_children(monkeypatch):
+    documents = []
+    parse = SitemapParser.parse
+
+    def capture(self, *args):
+        documents.append(parse(self, *args))
+        return documents[-1]
+
+    monkeypatch.setattr(SitemapParser, "parse", capture)
+    kids = [f"{BASE}/kid-{number}.xml" for number in range(6)]
+    result = await _collect(
+        {url: _response(url, _index_of(*kids), "application/xml") for url in (_MAIN, _OTHER)},
+        [_MAIN, _OTHER],
+        max_sitemaps=2,
+    )
+
+    assert documents and all(document.children == [] for document in documents)
+    assert [row["child_count"] for row in result["documents"] if row["url"] == _MAIN] == [6]
+    # Four admitted, two turned away from each index: four references, not two files.
+    overflow = [row for row in result["rejected_sitemaps"] if row["reason"] == "max_sitemaps_budget"]
+    assert overflow[0]["omitted_count"] >= 4 + 4
+    records, _ = project_current_site_files(result)
+    check = current_site_checks(records)["sitemap-integrity"]
+    assert "sitemap references omitted (max_sitemaps_budget)" in check.interpretation
+
+
+@pytest.mark.asyncio
+async def test_sitemaps_differing_only_by_query_value_stay_two_files():
+    english, french = f"{BASE}/sitemap.xml?lang=en", f"{BASE}/sitemap.xml?lang=fr"
+    page = f"{BASE}/a"
+    result = await _collect(
+        {url: _response(url, _urlset_of(page), "application/xml") for url in (english, french)},
+        [english, french],
+    )
+    findings = _findings(result)
+    assert findings == {page: "listed in two different sitemap files"}
+
+    broken = await _collect(
+        {url: _response(url, b"<urlset", "application/xml") for url in (english, french)}, [english, french]
+    )
+    records, _ = project_current_site_files(broken)
+    rows = current_site_checks(records)["sitemap-integrity"].evidence
+    assert [row["problem"] for row in rows] == ["sitemap file does not parse"] * 2
+    assert rows[0]["url"] == rows[1]["url"]
+    assert rows[0]["url_digest_sha256"] != rows[1]["url_digest_sha256"]
+    assert "=en" not in str(rows) and "=fr" not in str(rows)
+
+
+@pytest.mark.asyncio
+async def test_query_variants_keep_their_own_aliases_and_page_rows():
+    english, french = f"{BASE}/sitemap.xml?lang=en", f"{BASE}/sitemap.xml?lang=fr"
+    pages = (f"{BASE}/p?id=1", f"{BASE}/p?id=2")
+    body = _urlset_of(*pages).replace(b"</loc>", b"</loc><lastmod>not-a-date</lastmod>")
+    result = await _collect(
+        {english: _response(english, body, "application/xml"), french: _redirected(french, english, body)},
+        [english, french],
+    )
+    read = [row for row in result["documents"] if row["state"] == "parsed"]
+    assert len(read) == 1 and len(read[0]["aliases"]) == 1
+    assert len({row["url_digest_sha256"] for row in result["entries"]}) == 2
+
+    records, _ = project_current_site_files(result)
+    check = current_site_checks(records)["sitemap-integrity"]
+    # Two pages that display the same stay two findings.
+    assert [row["problem"] for row in check.evidence] == ["lastmod is malformed"] * 2
+    assert len({row["url_digest_sha256"] for row in check.evidence}) == 2
+
+
+@pytest.mark.asyncio
+async def test_every_occurrence_has_its_lastmod_checked():
+    page = f"{BASE}/a"
+    body = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f"<url><loc>{page}</loc></url><url><loc>{page}</loc><lastmod>not-a-date</lastmod></url></urlset>"
+    ).encode()
+    result = await _collect({_MAIN: _response(_MAIN, body, "application/xml")}, [_MAIN])
+
+    assert "lastmod is malformed" in _findings(result)[page]
