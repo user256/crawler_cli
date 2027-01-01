@@ -361,7 +361,8 @@ def collection_from_exposure_inventory(artifact: Mapping[str, object]) -> dict[s
         records,
         source="crawler-cli exposure-inventory",
         scope=f"{requested} of {len(records)} declared candidate hosts requested at /",
-        coverage_state="complete" if records and requested == len(records) else "partial",
+        # The inventory only derives candidate names; it does not discover hosts.
+        coverage_state="partial",
         collected_at=_text(artifact.get("observed_at")) or None,
     )
 

@@ -24,6 +24,7 @@ from .audit_observations import observation_collections
 from .audit_observation_adapters import LLMS_TXT_UNREAD_STATES
 from .robots import _RobotsRules
 from .transport_security import HSTS_PRELOAD_MIN_MAX_AGE, parse_strict_transport_security
+from .technical_audit_run_checks import _untested_status
 from .technical_audit_evidence import (
     Answerer,
     Evidence,
@@ -70,6 +71,18 @@ _RECORD_UNITS = {
 _NO_ROBOTS_STATUSES = frozenset({404, 410})
 
 
+# Kinds collected by live probes of a run's pages and links (ticket 409).
+_PROBE_KINDS = frozenset({"host-probe", "utility-path-probe", "external-link-recheck", "render-trace", "mobile-render"})
+
+
+def _run_is_whole(audit: Json) -> bool:
+    return any(
+        check.get("id") == "audit-run-integrity" and check.get("status") == "pass"
+        for check in audit.get("checks", []) or []
+        if isinstance(check, Mapping)
+    )
+
+
 class _Observed:
     """Records of one observation kind with their collection provenance."""
 
@@ -86,6 +99,8 @@ class _Observed:
             for record in item["records"]:
                 if isinstance(record, Mapping):
                     self.records.append({**record, "_provenance": provenance})
+        # As with the current site-file checks, a probe cannot pass for a run that is not whole.
+        self.run_gap = kind in _PROBE_KINDS and not _run_is_whole(audit)
         self.complete = bool(self.collections) and all(
             item.get("coverage_state") == "complete" for item in self.collections
         )
@@ -98,7 +113,8 @@ class _Observed:
         )
 
     def scopes(self) -> str:
-        return "; ".join(f"{item.get('source')}: {item.get('scope')}" for item in self.collections)
+        scopes = "; ".join(f"{item.get('source')}: {item.get('scope')}" for item in self.collections)
+        return f"{scopes}; the run did not pass audit-run-integrity" if self.run_gap else scopes
 
 
 def _row(record: Json, fields: Iterable[str], finding: object) -> dict[str, object]:
@@ -153,7 +169,7 @@ def _evaluate(
     return Evidence(
         rows=rows,
         denominator=denominator,
-        scope_complete=not scope_note and not untested,
+        scope_complete=not scope_note and not untested and not observed.run_gap,
         coverage_complete=observed.complete,
         qualification=qualification,
         note=" ".join(notes),
@@ -476,13 +492,14 @@ def _interstitial(record: Json, _q: Json, _p: Json | None) -> object:
     raw = _number(record.get("raw_primary_words"))
     rendered = _number(record.get("rendered_primary_words"))
     ratio = rendered / raw if raw and rendered is not None else None
-    if share is None and ratio is None:
-        return UNTESTED
     parts = []
     if share is not None and share > 0.5:
         parts.append(f"{record.get('overlay_kind') or 'overlay'} covers {share:.0%} of the viewport")
     if ratio is not None and ratio < 0.5:
         parts.append(f"rendered primary content is {ratio:.0%} of the raw HTML")
+    # One clean half is not a clean page: both measurements are needed.
+    if not parts and (share is None or ratio is None):
+        return UNTESTED
     return "; ".join(parts) or None
 
 
@@ -494,12 +511,15 @@ def _api_requests(record: Json, question: Json, _p: Json | None) -> object:
     if count is None:
         return UNTESTED
     limit = int(dict(question.get("threshold") or {}).get("max_api_requests", 50))
-    uncacheable = list(record.get("uncacheable_api_urls") or [])
+    listed = record.get("uncacheable_api_urls")
+    uncacheable = list(listed) if isinstance(listed, list) else []
     parts = []
     if count > limit:
         parts.append(f"{count} XHR/fetch requests")
     if uncacheable:
         parts.append(f"{len(uncacheable)} uncacheable API responses (first: {uncacheable[0]})")
+    if not parts and not isinstance(listed, list):
+        return UNTESTED
     return "; ".join(parts) or None
 
 
@@ -536,15 +556,16 @@ def _lcp_background(record: Json, _q: Json, _p: Json | None) -> object:
 
 
 def _preconnects(record: Json, _q: Json, _p: Json | None) -> object:
-    if "critical_origins" not in record:
+    critical = record.get("critical_origins")
+    if not isinstance(critical, list):
         return UNTESTED
     origin = _origin(str(record.get("url", "")))
-    hinted = {_origin(str(item)) for item in record.get("preconnect_origins") or []}
-    missing = [
-        str(item)
-        for item in dict.fromkeys(_origin(str(value)) for value in record["critical_origins"] or [])
-        if item and item != origin and item not in hinted
-    ]
+    needed = [item for item in dict.fromkeys(_origin(str(value)) for value in critical) if item and item != origin]
+    hints = record.get("preconnect_origins")
+    if needed and not isinstance(hints, list):
+        return UNTESTED
+    hinted = {_origin(str(item)) for item in hints or []}
+    missing = [item for item in needed if item not in hinted]
     return f"no preconnect for {', '.join(missing)}" if missing else None
 
 
@@ -579,18 +600,27 @@ def _lab_vitals(audit: Json, question: Json, profile: Json | None) -> Evidence:
         measured = False
         for metric, limit in limits.items():
             values = [value for value in (_number(record.get(metric)) for record in members) if value is not None]
-            if not values:
+            if len(values) < len(members):
                 unmeasured.add(metric)
+            if not values:
                 continue
             measured = True
             p75 = _percentile(values, 0.75)
             if p75 > limit:
                 problems.append(f"p75 {metric} {p75:g} > {limit:g} ({len(values)} samples)")
-        images = sum(_int_or_none(record.get("images_total")) or 0 for record in members)
-        missing = sum(_int_or_none(record.get("images_missing_dimensions")) or 0 for record in members)
-        if images:
+        images = missing = counted = 0
+        for record in members:
+            total = _int_or_none(record.get("images_total"))
+            lacking = 0 if total == 0 else _int_or_none(record.get("images_missing_dimensions"))
+            if total is None or lacking is None:
+                unmeasured.add("image dimensions")
+                continue
+            counted += 1
+            images += total
+            missing += lacking
+        if counted:
             measured = True
-            if missing / images > 0.2:
+            if images and missing / images > 0.2:
                 problems.append(f"{missing} of {images} images lack width/height")
         if not measured:
             continue
@@ -615,7 +645,7 @@ def _lab_vitals(audit: Json, question: Json, profile: Json | None) -> Evidence:
     return Evidence(
         rows=rows,
         denominator=tested,
-        scope_complete=not unmeasured,
+        scope_complete=not unmeasured and not observed.run_gap,
         coverage_complete=observed.complete,
         note=note,
     )
@@ -778,7 +808,7 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
         for record in observed.records:
             host = str(record["host"]).casefold()
             status = _int_or_none(record.get("status"))
-            if status is None:
+            if status is None or _untested_status(status):
                 continue
             tested.add(host)
             content_type = record.get("content_type")
@@ -810,7 +840,7 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
         return Evidence(
             rows=rows,
             denominator=len(tested),
-            scope_complete=not untested,
+            scope_complete=not untested and not observed.run_gap,
             coverage_complete=observed.complete,
             qualification="review_required" if review else None,
             note=note,
@@ -821,8 +851,9 @@ def _host_exposure(*, mitigations: tuple[str, ...]) -> Callable[..., Evidence]:
 
 def _external_links(record: Json, _q: Json, profile: Json | None) -> object:
     status = _int_or_none(record.get("status"))
-    if status is None:
+    if _untested_status(status):
         return UNTESTED
+    assert status is not None
     problems = []
     if status >= 400:
         problems.append(f"returns {status}")
@@ -883,7 +914,7 @@ def _hsts_ocsp_answer(audit: Json, question: Json, profile: Json | None) -> Evid
 def _utility_paths(record: Json, _q: Json, _p: Json | None) -> object:
     path_class = record.get("path_class")
     status = _int_or_none(record.get("status"))
-    if path_class not in {"protected", "public-utility"} or status is None:
+    if path_class not in {"protected", "public-utility"} or _untested_status(status):
         return UNTESTED
     if path_class == "protected":
         if "exposes_content" not in record:
